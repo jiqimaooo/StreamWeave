@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from adapters.quark.direct import DirectQuarkAdapter
+from internal.catalog.importer import DemoCatalogImporter
+from internal.config.settings import get_settings
+from internal.db.models import (
+    CatalogTarget,
+    CatalogTargetStatus,
+    MediaFile,
+    MediaItem,
+    MediaSource,
+    SearchIndexEntry,
+    SourceStatus,
+)
+from internal.discovery.search_index import (
+    SearchCandidate,
+    search_local_candidates,
+    store_candidates,
+)
+from internal.discovery.supplement import (
+    IndependentSearchClient,
+    prefetch_search_index,
+    supplement_catalog,
+)
+from internal.discovery.tmdb import TMDBClient
+from internal.generator.catalog_generator import CatalogGenerator
+from internal.transfer.service import TransferService
+
+
+@pytest.mark.asyncio
+async def test_local_inverted_index_finds_chinese_title(session):
+    candidate = SearchCandidate(
+        title="狂飙 2023 4K HDR 完整版",
+        share_url="https://pan.quark.cn/s/indexed1",
+        source_channel="example",
+        message_id=123,
+    )
+    assert await store_candidates(session, [candidate]) == 1
+    rows = await search_local_candidates(session, "狂飙", 2023)
+    assert [row.share_url for row in rows] == [candidate.share_url]
+
+
+@pytest.mark.asyncio
+async def test_public_page_prefetch_populates_local_index(session, tmp_path):
+    channels = tmp_path / "channels.json"
+    channels.write_text(
+        json.dumps([{"name": "测试", "channel_id": "test_channel"}]),
+        encoding="utf-8",
+    )
+    settings = get_settings().model_copy(
+        update={
+            "search_channel_seed_path": channels,
+            "search_index_prefetch_pages_per_channel": 1,
+            "search_index_prefetch_concurrency": 1,
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text='''<div class="tgme_widget_message_wrap"><div data-post="test_channel/321"><div class="tgme_widget_message_text">流浪地球2 2023 4K https://pan.quark.cn/s/prefetched</div></div></div>''',
+        )
+
+    seen, inserted = await prefetch_search_index(
+        session,
+        settings,
+        IndependentSearchClient(settings, httpx.MockTransport(handler)),
+    )
+    assert (seen, inserted) == (1, 1)
+    rows = await search_local_candidates(session, "流浪地球2", 2023)
+    assert [row.share_url for row in rows] == [
+        "https://pan.quark.cn/s/prefetched"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_expired_source_is_invalidated_and_requeued(session):
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    source = (
+        await session.execute(
+            select(MediaSource)
+            .options(
+                selectinload(MediaSource.media_file).selectinload(MediaFile.media_item)
+            )
+            .where(MediaSource.media_file_id == "mf_test_001")
+        )
+    ).scalar_one()
+    source.share_id = "INVALID_EXPIRED"
+    source.status = SourceStatus.available
+    target = CatalogTarget(
+        id="repair-target",
+        source="xiaoya",
+        media_type=source.media_file.media_item.media_type,
+        title=source.media_file.media_item.title,
+        year=source.media_file.media_item.year,
+        tmdb_id=source.media_file.media_item.tmdb_id,
+        status=CatalogTargetStatus.matched,
+        matched_media_item_id=source.media_file.media_item.id,
+    )
+    session.add(target)
+    await session.flush()
+
+    copy, job, error = await TransferService(session, settings=settings).ensure_transferred(
+        "mf_test_001"
+    )
+    assert copy is None
+    assert job is not None
+    assert error
+    assert source.status == SourceStatus.invalid
+    assert target.status == CatalogTargetStatus.pending
+    assert target.next_search_at is not None
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_uses_local_candidate_and_keeps_strm_path(session):
+    settings = get_settings().model_copy(
+        update={
+            "quark_cookie": "cookie",
+            "tmdb_api_key": "tmdb",
+            "search_index_local_candidate_limit": 8,
+        }
+    )
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    item = (
+        await session.execute(
+            select(MediaItem)
+            .options(selectinload(MediaItem.files).selectinload(MediaFile.sources))
+            .where(MediaItem.id == "mi_demo_tv_001")
+        )
+    ).scalar_one()
+    before = await CatalogGenerator(session, settings).generate_all()
+    original_path = next(
+        path.relative_to(Path(settings.media_library_path))
+        for path in Path(settings.media_library_path).rglob("*.strm")
+        if "Demo Example Show" in str(path) and "S01E01" in path.name
+    )
+    for media_file in item.files:
+        for source in media_file.sources:
+            source.status = SourceStatus.invalid
+    target = CatalogTarget(
+        id="hybrid-repair-target",
+        source="repair",
+        media_type=item.media_type,
+        title=item.title,
+        year=item.year,
+        tmdb_id=item.tmdb_id,
+        status=CatalogTargetStatus.pending,
+        matched_media_item_id=item.id,
+    )
+    session.add(target)
+    await store_candidates(
+        session,
+        [
+            SearchCandidate(
+                title=f"{item.title} {item.year} 2160P",
+                share_url="https://pan.quark.cn/s/localrepair",
+                source_channel="local",
+                message_id=456,
+            )
+        ],
+    )
+
+    class LocalOnlyClient(IndependentSearchClient):
+        async def search_remote(self, title, year):
+            raise AssertionError("live search must not run when local candidate verifies")
+
+    def quark_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"code": 0, "data": {"stoken": "st"}})
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "list": [
+                        {
+                            "fid": "replacement-e01",
+                            "file_name": "Demo.Example.Show.S01E01.2160p.mkv",
+                            "size": 1_000_000_000,
+                        }
+                    ]
+                },
+                "metadata": {"_total": 1},
+            },
+        )
+
+    result = await supplement_catalog(
+        session,
+        settings,
+        LocalOnlyClient(settings),
+        DirectQuarkAdapter(settings, transport=httpx.MockTransport(quark_handler)),
+        TMDBClient(settings),
+        limit=1,
+    )
+    assert result.matched == 1
+    await CatalogGenerator(session, settings).generate_all()
+    after_paths = {
+        path.relative_to(Path(settings.media_library_path))
+        for path in Path(settings.media_library_path).rglob("*.strm")
+    }
+    assert original_path in after_paths
+    indexed = (
+        await session.execute(
+            select(SearchIndexEntry).where(
+                SearchIndexEntry.share_url == "https://pan.quark.cn/s/localrepair"
+            )
+        )
+    ).scalar_one()
+    assert indexed.last_verified_at is not None
+    assert before.strm_files > 0

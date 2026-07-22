@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "description": "Synthetic test catalog for StreamWeave automated tests. Not real media resources.",
+  "demo_data": true,
+  "items": [
+    {
+      "id": "mi_demo_movie_001",
+      "media_type": "movie",
+      "title": "Demo Interstellar",
+      "original_title": "Demo Interstellar",
+      "year": 2014,
+      "overview": "[DEMO DATA] Synthetic test movie for architecture validation. Not a real resource.",
+      "tmdb_id": "demo-tmdb-157336",
+      "status": "active",
+      "demo_data": true,
+      "metadata": {
+        "genre": ["Sci-Fi", "Drama"],
+        "note": "demo_data"
+      },
+      "files": [
+        {
+          "id": "mf_test_001",
+          "filename": "Demo.Interstellar.2014.1080p.mkv",
+          "file_size": 2147483648,
+          "resolution": "1080p",
+          "codec": "H.264",
+          "hdr_type": null,
+          "status": "active",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_001_primary",
+              "provider": "quark",
+              "share_url": "https://pan.quark.cn/s/DEMO_SHARE_PRIMARY_001",
+              "share_id": "DEMO_SHARE_PRIMARY_001",
+              "share_file_id": "demo_share_file_001",
+              "share_parent_id": "0",
+              "share_password": "",
+              "priority": 10,
+              "status": "available",
+              "demo_data": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mi_demo_movie_002",
+      "media_type": "movie",
+      "title": "Demo Arrival",
+      "original_title": "Demo Arrival",
+      "year": 2016,
+      "overview": "[DEMO DATA] Second synthetic test movie. Dual backup sources for failover testing.",
+      "tmdb_id": "demo-tmdb-329865",
+      "status": "active",
+      "demo_data": true,
+      "files": [
+        {
+          "id": "mf_test_002",
+          "filename": "Demo.Arrival.2016.2160p.HDR.mkv",
+          "file_size": 8589934592,
+          "resolution": "2160p",
+          "codec": "HEVC",
+          "hdr_type": "HDR10",
+          "status": "active",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_002_primary",
+              "provider": "quark",
+              "share_url": "https://pan.quark.cn/s/DEMO_SHARE_PRIMARY_002",
+              "share_id": "DEMO_SHARE_PRIMARY_002",
+              "share_file_id": "demo_share_file_002a",
+              "priority": 10,
+              "status": "invalid",
+              "demo_data": true
+            },
+            {
+              "id": "ms_demo_002_backup",
+              "provider": "quark",
+              "share_url": "https://pan.quark.cn/s/DEMO_SHARE_BACKUP_002",
+              "share_id": "DEMO_SHARE_BACKUP_002",
+              "share_file_id": "demo_share_file_002b",
+              "priority": 20,
+              "status": "available",
+              "demo_data": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mi_demo_tv_001",
+      "media_type": "tv",
+      "title": "Demo Example Show",
+      "original_title": "Demo Example Show",
+      "year": 2025,
+      "overview": "[DEMO DATA] Synthetic TV series with 3 episodes for season/episode path tests.",
+      "tmdb_id": "demo-tmdb-tv-90001",
+      "status": "active",
+      "demo_data": true,
+      "episodes": [
+        {
+          "id": "me_demo_s01e01",
+          "season_number": 1,
+          "episode_number": 1,
+          "title": "Pilot",
+          "overview": "[DEMO] Episode 1"
+        },
+        {
+          "id": "me_demo_s01e02",
+          "season_number": 1,
+          "episode_number": 2,
+          "title": "The Setup",
+          "overview": "[DEMO] Episode 2"
+        },
+        {
+          "id": "me_demo_s01e03",
+          "season_number": 1,
+          "episode_number": 3,
+          "title": "The Resolution",
+          "overview": "[DEMO] Episode 3"
+        }
+      ],
+      "files": [
+        {
+          "id": "mf_test_tv_s01e01",
+          "season_number": 1,
+          "episode_number": 1,
+          "filename": "Demo.Example.Show.S01E01.1080p.mkv",
+          "file_size": 1073741824,
+          "resolution": "1080p",
+          "codec": "H.264",
+          "status": "active",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_tv_e01",
+              "provider": "quark",
+              "share_id": "DEMO_TV_E01",
+              "share_file_id": "demo_tv_file_e01",
+              "priority": 10,
+              "status": "available",
+              "demo_data": true
+            }
+          ]
+        },
+        {
+          "id": "mf_test_tv_s01e02",
+          "season_number": 1,
+          "episode_number": 2,
+          "filename": "Demo.Example.Show.S01E02.1080p.mkv",
+          "file_size": 1100000000,
+          "resolution": "1080p",
+          "codec": "H.264",
+          "status": "active",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_tv_e02",
+              "provider": "quark",
+              "share_id": "DEMO_TV_E02",
+              "share_file_id": "demo_tv_file_e02",
+              "priority": 10,
+              "status": "available",
+              "demo_data": true
+            }
+          ]
+        },
+        {
+          "id": "mf_test_tv_s01e03",
+          "season_number": 1,
+          "episode_number": 3,
+          "filename": "Demo.Example.Show.S01E03.1080p.mkv",
+          "file_size": 1050000000,
+          "resolution": "1080p",
+          "codec": "H.264",
+          "status": "active",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_tv_e03",
+              "provider": "quark",
+              "share_id": "DEMO_TV_E03",
+              "share_file_id": "demo_tv_file_e03",
+              "priority": 10,
+              "status": "available",
+              "demo_data": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mi_demo_anime_001",
+      "media_type": "anime",
+      "title": "Demo Cosmic Cadets",
+      "original_title": "Demo Cosmic Cadets",
+      "year": 2024,
+      "overview": "[DEMO DATA] Synthetic anime entry for Anime library path validation.",
+      "tmdb_id": "demo-tmdb-anime-70001",
+      "status": "active",
+      "demo_data": true,
+      "episodes": [
+        {
+          "id": "me_demo_anime_s01e01",
+          "season_number": 1,
+          "episode_number": 1,
+          "title": "Launch",
+          "overview": "[DEMO] Anime episode 1"
+        }
+      ],
+      "files": [
+        {
+          "id": "mf_test_anime_s01e01",
+          "season_number": 1,
+          "episode_number": 1,
+          "filename": "Demo.Cosmic.Cadets.S01E01.1080p.mkv",
+          "file_size": 900000000,
+          "resolution": "1080p",
+          "codec": "HEVC",
+          "status": "active",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_anime_e01",
+              "provider": "quark",
+              "share_id": "DEMO_ANIME_E01",
+              "share_file_id": "demo_anime_file_e01",
+              "priority": 10,
+              "status": "available",
+              "demo_data": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mi_demo_invalid_001",
+      "media_type": "movie",
+      "title": "Demo Broken Link Film",
+      "original_title": "Demo Broken Link Film",
+      "year": 2020,
+      "overview": "[DEMO DATA] Resource intentionally marked invalid for failure-path testing.",
+      "tmdb_id": "demo-tmdb-invalid-1",
+      "status": "invalid",
+      "demo_data": true,
+      "files": [
+        {
+          "id": "mf_test_invalid_001",
+          "filename": "Demo.Broken.Link.2020.mkv",
+          "file_size": 500000000,
+          "resolution": "720p",
+          "codec": "H.264",
+          "status": "invalid",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_invalid_001",
+              "provider": "quark",
+              "share_id": "DEMO_INVALID_SHARE",
+              "share_file_id": "demo_invalid_file",
+              "priority": 10,
+              "status": "invalid",
+              "demo_data": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mi_demo_unmatched_001",
+      "media_type": "movie",
+      "title": "Demo Unmatched Mystery",
+      "original_title": null,
+      "year": null,
+      "overview": "[DEMO DATA] Unmatched resource with incomplete metadata for catalog edge cases.",
+      "tmdb_id": null,
+      "status": "unmatched",
+      "demo_data": true,
+      "files": [
+        {
+          "id": "mf_test_unmatched_001",
+          "filename": "unknown_demo_file.mkv",
+          "file_size": 100000000,
+          "resolution": null,
+          "codec": null,
+          "status": "unmatched",
+          "demo_data": true,
+          "sources": [
+            {
+              "id": "ms_demo_unmatched_001",
+              "provider": "quark",
+              "share_id": "DEMO_UNMATCHED",
+              "share_file_id": "demo_unmatched_file",
+              "priority": 50,
+              "status": "unknown",
+              "demo_data": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

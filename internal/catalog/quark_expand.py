@@ -1,0 +1,392 @@
+"""Expand user-owned Quark share directories into file-level catalog rows."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from adapters.quark.base import Source
+from adapters.quark.direct import DirectQuarkAdapter
+from internal.db.models import (
+    MediaEpisode,
+    MediaFile,
+    MediaItem,
+    MediaSource,
+    MediaType,
+    SourceStatus,
+)
+from internal.failures.registry import FailureRegistry
+
+EPISODE_RE = re.compile(r"S(\d{1,2})E(\d{1,3})", re.I)
+CHINESE_EPISODE_RE = re.compile(r"第\s*(\d{1,3})\s*[集话期]")
+NUMBER_EPISODE_RE = re.compile(r"^(\d{1,3})(?:\D|$)")
+
+
+@dataclass
+class ExpandResult:
+    items_scanned: int = 0
+    items_expanded: int = 0
+    files_created: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+def _stable_id(prefix: str, source_id: str, fid: str) -> str:
+    digest = hashlib.sha1(f"{source_id}:{fid}".encode()).hexdigest()[:24]
+    return f"{prefix}_{digest}"
+
+
+def _episode_numbers(filename: str, fallback: int) -> tuple[int, int]:
+    match = EPISODE_RE.search(filename)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    match = CHINESE_EPISODE_RE.search(filename)
+    if match:
+        return 1, int(match.group(1))
+    match = NUMBER_EPISODE_RE.search(filename)
+    if match:
+        return 1, int(match.group(1))
+    return 1, fallback
+
+
+def _is_short_drama(item: MediaItem) -> bool:
+    try:
+        meta = json.loads(item.extra_meta or "{}")
+    except (TypeError, ValueError):
+        return False
+    blob = f"{meta.get('content_kind', '')} {meta.get('channel_id', '')} {meta.get('channel_name', '')}"
+    return "short_drama" in blob.lower() or "短剧" in blob or "短劇" in blob
+
+
+def _short_show_name(relative_path: str) -> str:
+    parts = PurePosixPath(relative_path).parts
+    raw = parts[-2] if len(parts) >= 2 else PurePosixPath(relative_path).stem
+    raw = re.sub(r"^\s*\d+\s*[.、_-]\s*", "", raw)
+    raw = re.sub(r"\s*[（(]\s*\d+\s*集\s*[）)].*$", "", raw)
+    raw = re.sub(r"\s*AI短剧\s*$", "", raw, flags=re.I)
+    return raw.strip(" .-_—") or "未命名短剧"
+
+
+async def _find_or_create_episode(
+    session: AsyncSession, item: MediaItem, filename: str, fallback: int
+) -> MediaEpisode:
+    season, episode = _episode_numbers(filename, fallback)
+    existing = (
+        await session.execute(
+            select(MediaEpisode).where(
+                MediaEpisode.media_item_id == item.id,
+                MediaEpisode.season_number == season,
+                MediaEpisode.episode_number == episode,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        existing = MediaEpisode(
+            id=_stable_id("qme", item.id, f"{season}:{episode}"),
+            media_item_id=item.id,
+            season_number=season,
+            episode_number=episode,
+            title=filename.rsplit(".", 1)[0],
+        )
+        session.add(existing)
+        await session.flush()
+    return existing
+
+
+async def _expand_short_drama_share(
+    session: AsyncSession,
+    adapter: DirectQuarkAdapter,
+    item: MediaItem,
+    placeholder: MediaFile,
+    source: MediaSource,
+    videos: list[dict],
+    result: ExpandResult,
+) -> None:
+    grouped: dict[str, list[dict]] = {}
+    for video in videos:
+        grouped.setdefault(_short_show_name(video["relative_path"]), []).append(video)
+
+    first_file = True
+    for show_name in sorted(grouped):
+        show_item = item
+        if show_name != sorted(grouped)[0]:
+            show_item_id = _stable_id("qmi", source.id, show_name)
+            show_item = await session.get(MediaItem, show_item_id)
+            if show_item is None:
+                show_item = MediaItem(
+                    id=show_item_id,
+                    media_type=MediaType.tv,
+                    title=show_name,
+                    status=item.status,
+                    demo_data=item.demo_data,
+                    extra_meta=item.extra_meta,
+                )
+                session.add(show_item)
+                await session.flush()
+        else:
+            item.title = show_name
+            item.year = None
+            item.media_type = MediaType.tv
+
+        best_by_episode: dict[tuple[int, int], dict] = {}
+        ordered = sorted(grouped[show_name], key=lambda row: row["relative_path"])
+        for index, video in enumerate(ordered, start=1):
+            key = _episode_numbers(video["file_name"], index)
+            current = best_by_episode.get(key)
+            if current is None or adapter.video_quality_score(video) > adapter.video_quality_score(current):
+                best_by_episode[key] = video
+
+        for index, key in enumerate(sorted(best_by_episode), start=1):
+            video = best_by_episode[key]
+            if first_file:
+                media_file = placeholder
+                media_source = source
+                media_file.media_item_id = show_item.id
+                first_file = False
+            else:
+                media_file = MediaFile(
+                    id=_stable_id("qmf", source.id, video["fid"]),
+                    media_item_id=show_item.id,
+                    filename=video["file_name"],
+                    file_size=video.get("size"),
+                    status=placeholder.status,
+                    demo_data=placeholder.demo_data,
+                )
+                session.add(media_file)
+                await session.flush()
+                media_source = MediaSource(
+                    id=_stable_id("qms", source.id, video["fid"]),
+                    media_file_id=media_file.id,
+                    provider="quark",
+                    share_url=source.share_url,
+                    share_id=source.share_id,
+                    share_password=source.share_password,
+                    priority=source.priority,
+                    status=source.status,
+                    demo_data=source.demo_data,
+                )
+                session.add(media_source)
+
+            media_file.filename = video["file_name"]
+            media_file.file_size = video.get("size")
+            media_source.share_file_id = video["fid"]
+            media_source.share_parent_id = video["parent_id"]
+            episode = await _find_or_create_episode(
+                session, show_item, video["file_name"], index
+            )
+            media_file.episode_id = episode.id
+            result.files_created += 1
+
+
+async def materialize_verified_share(
+    session: AsyncSession,
+    adapter: DirectQuarkAdapter,
+    item: MediaItem,
+    placeholder: MediaFile,
+    source: MediaSource,
+    videos: list[dict],
+    result: ExpandResult | None = None,
+) -> ExpandResult:
+    """Turn an already verified video listing into file-level catalog rows."""
+    result = result or ExpandResult()
+    videos = sorted(videos, key=lambda row: row["relative_path"])
+    if item.media_type in {MediaType.movie, MediaType.documentary}:
+        videos = [max(videos, key=adapter.video_quality_score)]
+    elif len(videos) > 1:
+        best_by_episode: dict[tuple[int, int], dict] = {}
+        for index, video in enumerate(videos, start=1):
+            key = _episode_numbers(video["file_name"], index)
+            current = best_by_episode.get(key)
+            if current is None or adapter.video_quality_score(
+                video
+            ) > adapter.video_quality_score(current):
+                best_by_episode[key] = video
+        videos = [best_by_episode[key] for key in sorted(best_by_episode)]
+
+    for index, video in enumerate(videos, start=1):
+        if index == 1:
+            media_file = placeholder
+            media_source = source
+        else:
+            media_file = MediaFile(
+                id=_stable_id("qmf", source.id, video["fid"]),
+                media_item_id=item.id,
+                filename=video["file_name"],
+                file_size=video.get("size"),
+                status=placeholder.status,
+                demo_data=placeholder.demo_data,
+            )
+            session.add(media_file)
+            await session.flush()
+            media_source = MediaSource(
+                id=_stable_id("qms", source.id, video["fid"]),
+                media_file_id=media_file.id,
+                provider="quark",
+                share_url=source.share_url,
+                share_id=source.share_id,
+                share_password=source.share_password,
+                priority=source.priority,
+                status=source.status,
+                demo_data=source.demo_data,
+            )
+            session.add(media_source)
+
+        media_file.filename = video["file_name"]
+        media_file.file_size = video.get("size")
+        media_source.share_file_id = video["fid"]
+        media_source.share_parent_id = video["parent_id"]
+        if item.media_type in {MediaType.tv, MediaType.anime}:
+            episode = await _find_or_create_episode(
+                session, item, video["file_name"], index
+            )
+            media_file.episode_id = episode.id
+        result.files_created += 1
+    result.items_expanded += 1
+    await session.flush()
+    return result
+
+
+async def expand_quark_shares(
+    session: AsyncSession,
+    adapter: DirectQuarkAdapter,
+    *,
+    limit: int = 100,
+    concurrency: int = 8,
+    timeout_seconds: int = 180,
+    failure_registry: FailureRegistry | None = None,
+    progress_callback: Callable[[int, int], Awaitable[None]] | None = None,
+) -> ExpandResult:
+    result = ExpandResult()
+    query = (
+        select(MediaItem)
+        .join(MediaItem.files)
+        .join(MediaFile.sources)
+        .where(
+            MediaSource.provider == "quark",
+            MediaSource.status != SourceStatus.invalid,
+            MediaSource.share_url.is_not(None),
+            or_(
+                MediaSource.share_file_id.is_(None),
+                MediaSource.share_file_id == "",
+            ),
+        )
+        .options(selectinload(MediaItem.files).selectinload(MediaFile.sources))
+        .distinct()
+        .order_by(MediaItem.created_at)
+    )
+    items = (await session.execute(query)).scalars().all()
+    items.sort(key=lambda item: (not _is_short_drama(item), str(item.created_at or "")))
+    pending: list[tuple[MediaItem, MediaFile, MediaSource]] = []
+    for item in items:
+        unresolved = [
+            (media_file, source)
+            for media_file in item.files
+            for source in media_file.sources
+            if (
+                source.provider == "quark"
+                and source.status != SourceStatus.invalid
+                and not source.share_file_id
+                and source.share_url
+            )
+        ]
+        if not unresolved:
+            continue
+        if result.items_scanned >= limit:
+            break
+        result.items_scanned += 1
+        placeholder, source = unresolved[0]
+        pending.append((item, placeholder, source))
+
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def inspect(entry: tuple[MediaItem, MediaFile, MediaSource]):
+        item, placeholder, source = entry
+        try:
+            async with semaphore:
+                videos = await asyncio.wait_for(
+                    adapter.list_share_video_files(
+                        Source(
+                            share_id=source.share_id,
+                            share_url=source.share_url,
+                            share_parent_id=source.share_parent_id,
+                            share_password=source.share_password,
+                        )
+                    ),
+                    timeout=max(1, timeout_seconds),
+                )
+            if not videos:
+                raise FileNotFoundError("No video files found in share")
+            return item, placeholder, source, videos, None
+        except TimeoutError:
+            return (
+                item,
+                placeholder,
+                source,
+                [],
+                TimeoutError(
+                    f"Share directory expansion exceeded {timeout_seconds} seconds"
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return item, placeholder, source, [], exc
+
+    tasks = [asyncio.create_task(inspect(entry)) for entry in pending]
+    for completed, task in enumerate(asyncio.as_completed(tasks), start=1):
+        item, placeholder, source, videos, error = await task
+        if progress_callback:
+            await progress_callback(completed, len(tasks))
+        try:
+            if error:
+                raise error
+            videos.sort(key=lambda row: row["relative_path"])
+            if _is_short_drama(item):
+                await _expand_short_drama_share(
+                    session, adapter, item, placeholder, source, videos, result
+                )
+                result.items_expanded += 1
+                await session.flush()
+                if failure_registry:
+                    failure_registry.resolve("share_expand", f"media_item:{item.id}")
+                continue
+            if item.media_type not in {
+                MediaType.movie,
+                MediaType.documentary,
+                MediaType.tv,
+                MediaType.anime,
+            }:
+                item.media_type = MediaType.tv
+            await materialize_verified_share(
+                session, adapter, item, placeholder, source, videos, result
+            )
+            if failure_registry:
+                failure_registry.resolve("share_expand", f"media_item:{item.id}")
+        except (FileNotFoundError, TimeoutError) as exc:
+            source.status = SourceStatus.invalid
+            result.errors.append(f"{item.title}: {exc}")
+            if failure_registry:
+                failure_registry.record(
+                    "share_expand",
+                    f"media_item:{item.id}",
+                    item.title,
+                    str(exc),
+                    detail={"media_item_id": item.id, "source_id": source.id},
+                )
+        except Exception as exc:
+            result.errors.append(f"{item.title}: {exc}")
+            if failure_registry:
+                failure_registry.record(
+                    "share_expand",
+                    f"media_item:{item.id}",
+                    item.title,
+                    str(exc),
+                    detail={"media_item_id": item.id, "source_id": source.id},
+                )
+    return result

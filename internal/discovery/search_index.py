@@ -1,0 +1,201 @@
+"""Persistent local index for public Quark search results."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from internal.db.models import SearchIndexEntry, SearchIndexTerm
+
+
+def normalize_search_text(value: str) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())[:1024]
+
+
+def index_terms(value: str, *, limit: int = 96) -> list[str]:
+    """Generate compact bigram terms; exact text is checked after DB lookup."""
+    normalized = normalize_search_text(value)
+    if not normalized:
+        return []
+    if len(normalized) == 1:
+        return [normalized]
+    seen: set[str] = set()
+    terms: list[str] = []
+    for index in range(len(normalized) - 1):
+        term = normalized[index : index + 2]
+        if term not in seen:
+            seen.add(term)
+            terms.append(term)
+        if len(terms) >= limit:
+            break
+    return terms
+
+
+def quality_score(title: str) -> int:
+    value = title.lower()
+    resolution = 400 if ("2160" in value or re.search(r"(?:^|\W)4k(?:\W|$)", value)) else 300 if "1080" in value else 200 if "720" in value else 0
+    hdr = 20 if any(tag in value for tag in ("hdr", "dolby", "杜比", "dv")) else 0
+    remux = 10 if "remux" in value else 0
+    return resolution + hdr + remux
+
+
+@dataclass(frozen=True)
+class SearchCandidate:
+    title: str
+    share_url: str
+    source_channel: str | None = None
+    message_id: int | None = None
+
+
+def _entry_id(share_url: str) -> str:
+    return f"qsi_{hashlib.sha1(share_url.encode()).hexdigest()[:24]}"
+
+
+def _year(title: str) -> int | None:
+    values = [int(value) for value in re.findall(r"(?:19|20)\d{2}", title)]
+    return values[0] if values else None
+
+
+async def store_candidates(
+    session: AsyncSession, candidates: list[SearchCandidate]
+) -> int:
+    """Upsert candidates and their n-gram terms. Returns newly inserted rows."""
+    unique = {candidate.share_url: candidate for candidate in candidates}
+    if not unique:
+        return 0
+    existing_rows = (
+        await session.execute(
+            select(SearchIndexEntry).where(SearchIndexEntry.share_url.in_(unique))
+        )
+    ).scalars().all()
+    existing = {row.share_url: row for row in existing_rows}
+    inserted = 0
+    now = datetime.now(timezone.utc)
+    for share_url, candidate in unique.items():
+        normalized = normalize_search_text(candidate.title)
+        row = existing.get(share_url)
+        if row is None:
+            row = SearchIndexEntry(
+                id=_entry_id(share_url),
+                share_url=share_url,
+                raw_title=candidate.title,
+                normalized_text=normalized,
+                year=_year(candidate.title),
+                quality_score=quality_score(candidate.title),
+                source_channel=candidate.source_channel,
+                message_id=candidate.message_id,
+                status="available",
+                last_seen_at=now,
+            )
+            session.add(row)
+            await session.flush()
+            for term in index_terms(candidate.title):
+                session.add(SearchIndexTerm(term=term, entry_id=row.id))
+            inserted += 1
+            continue
+        row.raw_title = candidate.title
+        row.last_seen_at = now
+        row.source_channel = candidate.source_channel or row.source_channel
+        row.message_id = candidate.message_id or row.message_id
+        if row.normalized_text != normalized:
+            row.normalized_text = normalized
+            row.year = _year(candidate.title)
+            row.quality_score = quality_score(candidate.title)
+            await session.execute(
+                delete(SearchIndexTerm).where(SearchIndexTerm.entry_id == row.id)
+            )
+            for term in index_terms(candidate.title):
+                session.add(SearchIndexTerm(term=term, entry_id=row.id))
+        if row.status != "invalid":
+            row.status = "available"
+    await session.flush()
+    return inserted
+
+
+async def search_local_candidates(
+    session: AsyncSession,
+    title: str,
+    year: int | None,
+    *,
+    limit: int = 16,
+) -> list[SearchCandidate]:
+    target = normalize_search_text(title)
+    terms = index_terms(title, limit=16)
+    if not target or not terms:
+        return []
+    minimum = max(1, int(len(terms) * 0.6))
+    ids = (
+        await session.execute(
+            select(SearchIndexTerm.entry_id)
+            .join(SearchIndexEntry, SearchIndexEntry.id == SearchIndexTerm.entry_id)
+            .where(
+                SearchIndexTerm.term.in_(terms),
+                SearchIndexEntry.status == "available",
+            )
+            .group_by(SearchIndexTerm.entry_id)
+            .having(func.count(SearchIndexTerm.term) >= minimum)
+            .limit(max(limit * 8, limit))
+        )
+    ).scalars().all()
+    if not ids:
+        return []
+    rows = (
+        await session.execute(
+            select(SearchIndexEntry)
+            .where(SearchIndexEntry.id.in_(ids))
+            .order_by(SearchIndexEntry.quality_score.desc(), SearchIndexEntry.last_seen_at.desc())
+        )
+    ).scalars().all()
+    result = []
+    for row in rows:
+        if target not in row.normalized_text:
+            continue
+        if year and row.year and row.year != year:
+            continue
+        result.append(
+            SearchCandidate(
+                title=row.raw_title,
+                share_url=row.share_url,
+                source_channel=row.source_channel,
+                message_id=row.message_id,
+            )
+        )
+        if len(result) >= limit:
+            break
+    return result
+
+
+async def mark_index_invalid(
+    session: AsyncSession, share_urls: set[str], error: str | None = None
+) -> int:
+    if not share_urls:
+        return 0
+    rows = (
+        await session.execute(
+            select(SearchIndexEntry).where(SearchIndexEntry.share_url.in_(share_urls))
+        )
+    ).scalars().all()
+    for row in rows:
+        row.status = "invalid"
+        row.last_error = (error or "verified unavailable")[:1000]
+        row.last_verified_at = datetime.now(timezone.utc)
+    await session.flush()
+    return len(rows)
+
+
+async def mark_index_verified(session: AsyncSession, share_url: str) -> None:
+    row = (
+        await session.execute(
+            select(SearchIndexEntry).where(SearchIndexEntry.share_url == share_url)
+        )
+    ).scalar_one_or_none()
+    if row:
+        row.status = "available"
+        row.last_error = None
+        row.last_verified_at = datetime.now(timezone.utc)
+        await session.flush()

@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+from sqlalchemy import select
+
+from adapters.quark.direct import DirectQuarkAdapter
+from apps.api.deps import CurrentAdmin, DbSession
+from internal.config.runtime import EDITABLE_KEYS, SECRET_KEYS, get_effective_settings
+from internal.db.models import SystemSetting
+from internal.emby.client import EmbyClient
+from internal.monitoring import add_event
+from internal.openlist.client import OpenListClient
+from internal.security.auth import encrypt_secret
+
+router = APIRouter(prefix="/settings", tags=["settings"])
+
+GROUPS = {
+    "quark": ["quark_cookie", "play_url_cache_ttl", "quark_min_video_size_mb"],
+    "tmdb": [
+        "tmdb_read_access_token", "tmdb_api_key", "tmdb_language",
+        "trending_source", "tmdb_movie_release_delay_days",
+    ],
+    "emby": ["emby_url", "emby_api_key"],
+    "openlist": [
+        "openlist_url", "openlist_username", "openlist_password", "webdav_url",
+        "openlist_webdav_user", "openlist_webdav_password",
+    ],
+    "playback": [
+        "playback_mode", "playback_proxy_chunk_size_mb", "transfer_wait_timeout",
+        "transfer_poll_interval",
+    ],
+    "tasks": [
+        "catalog_supplement_target_concurrency", "quark_share_candidate_concurrency",
+        "catalog_supplement_batch_size", "search_index_prefetch_concurrency",
+        "search_index_prefetch_interval_minutes",
+        "tmdb_sync_interval_hours", "catalog_target_sync_interval_hours",
+    ],
+}
+
+
+class SettingsPatch(BaseModel):
+    values: dict[str, Any]
+
+
+class ValidateRequest(BaseModel):
+    target: Literal["quark", "tmdb", "emby", "openlist"]
+    values: dict[str, Any] = {}
+
+
+def _public_value(key: str, value: Any) -> dict[str, Any]:
+    if key in SECRET_KEYS:
+        return {"value": None, "configured": bool(value), "secret": True}
+    return {"value": value, "configured": bool(value), "secret": False}
+
+
+@router.get("")
+async def get_public_settings(db: DbSession, admin: CurrentAdmin):
+    settings = await get_effective_settings(db)
+    return {
+        "groups": {
+            group: {key: _public_value(key, getattr(settings, key)) for key in keys}
+            for group, keys in GROUPS.items()
+        }
+    }
+
+
+@router.patch("")
+async def update_settings(payload: SettingsPatch, db: DbSession, admin: CurrentAdmin):
+    unknown = set(payload.values) - EDITABLE_KEYS
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"不可修改的配置项: {', '.join(sorted(unknown))}")
+    base = await get_effective_settings(db)
+    candidate = base.model_dump()
+    for key, value in payload.values.items():
+        if key in SECRET_KEYS and (value is None or value == ""):
+            continue
+        candidate[key] = value
+    try:
+        validated = type(base).model_validate(candidate)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    for key, raw in payload.values.items():
+        if key in SECRET_KEYS and (raw is None or raw == ""):
+            continue
+        value = str(getattr(validated, key))
+        row = await db.get(SystemSetting, key)
+        if row is None:
+            row = SystemSetting(key=key)
+            db.add(row)
+        row.is_secret = key in SECRET_KEYS
+        row.value = encrypt_secret(value) if row.is_secret else value
+    changed = sorted(payload.values)
+    await add_event(
+        db, level="info", module="settings", event_type="settings.updated",
+        message=f"更新了 {len(changed)} 项系统配置", detail={"keys": changed},
+    )
+    await db.flush()
+    return await get_public_settings(db, admin)
+
+
+@router.post("/validate")
+async def validate_settings(payload: ValidateRequest, db: DbSession, admin: CurrentAdmin):
+    settings = await get_effective_settings(db)
+    candidate = settings.model_dump()
+    for key, value in payload.values.items():
+        if key in EDITABLE_KEYS and value not in (None, ""):
+            candidate[key] = value
+    try:
+        candidate_settings = type(settings).model_validate(candidate)
+        if payload.target == "emby":
+            result = await EmbyClient(candidate_settings).test_connection()
+            return {"ok": result.ok, "message": result.message}
+        if payload.target == "openlist":
+            result = await OpenListClient(candidate_settings).ping()
+            return {"ok": result.ok, "message": result.message}
+        if payload.target == "quark":
+            info = await DirectQuarkAdapter(candidate_settings).get_account_info()
+            return {"ok": True, "message": f"已连接：{info.nickname or '夸克账号'}"}
+        from internal.discovery.douban import DoubanClient
+        from internal.discovery.tmdb import TMDBClient
+        client = TMDBClient(candidate_settings)
+        if not client.configured:
+            return {"ok": False, "message": "TMDB 令牌未配置"}
+        if candidate_settings.trending_source == "douban":
+            douban = DoubanClient(candidate_settings)
+            movies = await douban.hot("movie", limit=1)
+            shows = await douban.hot("tv", limit=1)
+            if not movies or not shows:
+                return {"ok": False, "message": "豆瓣热门榜单未返回数据"}
+            return {"ok": True, "message": "豆瓣榜单与 TMDB 映射服务正常"}
+        await client.trending("movie", pages=1)
+        return {"ok": True, "message": "TMDB 连接正常"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": str(exc)}

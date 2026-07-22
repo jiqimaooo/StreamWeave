@@ -1,0 +1,75 @@
+"""Database-backed runtime settings with environment defaults."""
+
+from __future__ import annotations
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from internal.config.settings import Settings, get_settings
+from internal.db.models import SystemSetting
+from internal.security.auth import decrypt_secret
+
+SECRET_KEYS = {
+    "quark_cookie",
+    "tmdb_read_access_token",
+    "tmdb_api_key",
+    "emby_api_key",
+    "openlist_password",
+    "openlist_webdav_password",
+}
+
+EDITABLE_KEYS = {
+    "quark_cookie",
+    "play_url_cache_ttl",
+    "quark_min_video_size_mb",
+    "tmdb_read_access_token",
+    "tmdb_api_key",
+    "tmdb_language",
+    "trending_source",
+    "tmdb_movie_release_delay_days",
+    "emby_url",
+    "emby_api_key",
+    "openlist_url",
+    "openlist_username",
+    "openlist_password",
+    "webdav_url",
+    "openlist_webdav_user",
+    "openlist_webdav_password",
+    "playback_mode",
+    "playback_proxy_chunk_size_mb",
+    "transfer_wait_timeout",
+    "transfer_poll_interval",
+    "catalog_supplement_target_concurrency",
+    "quark_share_candidate_concurrency",
+    "catalog_supplement_batch_size",
+    "search_index_prefetch_concurrency",
+    "search_index_prefetch_interval_minutes",
+    "tmdb_sync_interval_hours",
+    "catalog_target_sync_interval_hours",
+}
+
+
+async def get_effective_settings(session: AsyncSession) -> Settings:
+    base = get_settings()
+    rows = (
+        await session.execute(
+            select(SystemSetting).where(SystemSetting.key.in_(EDITABLE_KEYS))
+        )
+    ).scalars().all()
+    updates: dict[str, object] = {}
+    for row in rows:
+        value = row.value or ""
+        if row.is_secret and value:
+            value = decrypt_secret(value)
+        updates[row.key] = value
+    return Settings.model_validate({**base.model_dump(), **updates})
+
+
+def settings_fingerprint(settings: Settings) -> tuple[str, ...]:
+    return (
+        settings.quark_adapter_mode,
+        settings.quark_cookie,
+        settings.quark_api_base,
+        settings.quark_cache_root,
+        str(settings.mock_quark_cache_path),
+    )

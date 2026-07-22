@@ -1,0 +1,155 @@
+# StreamWeave core stack
+# OpenList WebDAV: http://openlist:5244/dav/  (official path /dav/)
+# Do not claim WebDAV mount success without actually mounting.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: qm-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-streamweave}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamweave}
+      POSTGRES_DB: ${POSTGRES_DB:-streamweave}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-streamweave} -d ${POSTGRES_DB:-streamweave}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: qm-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - ./data/redis:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  streamweave-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: sw-api
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-streamweave}:${POSTGRES_PASSWORD:-streamweave}@postgres:5432/${POSTGRES_DB:-streamweave}
+      REDIS_URL: redis://redis:6379/0
+      MEDIA_LIBRARY_PATH: /data/media-library
+      MOCK_QUARK_CACHE_PATH: /data/mock-quark-cache
+      LOGS_PATH: /data/logs
+      SEED_PATH: /app/seed/catalog.sample.json
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-http://localhost:8080}
+      OPENLIST_URL: http://openlist:5244
+      WEBDAV_URL: http://openlist:5244/dav
+      # Jellyfin keeps Emby's compatible API contract for refresh integration.
+      EMBY_URL: ${EMBY_URL:-}
+    volumes:
+      - ./data/media-library:/data/media-library
+      - ./data/mock-quark-cache:/data/mock-quark-cache
+      - ./data/logs:/data/logs
+      - ./seed:/app/seed:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  streamweave-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: sw-worker
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-streamweave}:${POSTGRES_PASSWORD:-streamweave}@postgres:5432/${POSTGRES_DB:-streamweave}
+      REDIS_URL: redis://redis:6379/0
+      MEDIA_LIBRARY_PATH: /data/media-library
+      MOCK_QUARK_CACHE_PATH: /data/mock-quark-cache
+      LOGS_PATH: /data/logs
+      XIAOYA_CATALOG_PATH: /xiaoya/strm.txt
+    volumes:
+      - ./data/media-library:/data/media-library
+      - ./data/mock-quark-cache:/data/mock-quark-cache
+      - ./data/logs:/data/logs
+      - ${XIAOYA_DATA_PATH:-./data/xiaoya}:/xiaoya:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      streamweave-api:
+        condition: service_started
+    restart: unless-stopped
+
+  streamweave-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    container_name: sw-web
+    ports:
+      - "${WEB_PORT:-3001}:80"
+    depends_on:
+      - streamweave-api
+    restart: unless-stopped
+
+  openlist:
+    image: openlistteam/openlist:latest
+    container_name: qm-openlist
+    user: "0:0"
+    environment:
+      UMASK: "022"
+    volumes:
+      - ./data/openlist:/opt/openlist/data
+      # Host media library → container; STRM tree is /Media/STRM
+      - ./data/media-library:/srv/media-library:ro
+    ports:
+      - "5244:5244"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5244/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # Jellyfin is optional. Configure EMBY_URL + EMBY_API_KEY for its
+  # Emby-compatible refresh API; the variable names remain backward compatible.
+  # Library path: /media/STRM
+  #
+  # Start with: docker compose --profile bundled-jellyfin up -d
+  emby:
+    profiles: ["bundled-jellyfin"]
+    image: jellyfin/jellyfin:latest
+    container_name: qm-jellyfin
+    user: "${JELLYFIN_UID:-1000}:${JELLYFIN_GID:-1000}"
+    group_add:
+      - "${JELLYFIN_VIDEO_GID:-44}"
+      - "${JELLYFIN_RENDER_GID:-993}"
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      JELLYFIN_PublishedServerUrl: ${JELLYFIN_PUBLISHED_SERVER_URL:-http://192.168.100.112:8096}
+    volumes:
+      - ./data/jellyfin/config:/config
+      - ./data/jellyfin/cache:/cache
+      - ./data/media-library:/media:ro
+    ports:
+      - "8096:8096/tcp"
+      - "7359:7359/udp"
+    restart: unless-stopped
+
+volumes: {}

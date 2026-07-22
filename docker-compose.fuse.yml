@@ -1,0 +1,40 @@
+# Optional FUSE-based rclone mount inside Docker.
+# WARNING: Requires privileged or /dev/fuse + SYS_ADMIN. Not always shareable to Emby.
+# Preferred approach on Linux/macOS host: scripts/mount-webdav.sh
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.fuse.yml --profile fuse up -d rclone-mount
+
+services:
+  rclone-mount:
+    image: rclone/rclone:latest
+    container_name: qm-rclone
+    profiles: ["fuse"]
+    cap_add:
+      - SYS_ADMIN
+    devices:
+      - /dev/fuse
+    security_opt:
+      - apparmor:unconfined
+    # privileged: true  # uncomment if mount still fails
+    environment:
+      RCLONE_CONFIG: /config/rclone.conf
+    volumes:
+      - ./data/rclone:/config
+      - ./data/webdav-mount:/mount:rshared
+      - ./scripts/rclone.conf.example:/config/rclone.conf.template:ro
+    # Command expects a prepared rclone.conf with remote "openlist"
+    command:
+      - mount
+      - openlist:Media
+      - /mount
+      - --vfs-cache-mode=full
+      - --dir-cache-time=30s
+      - --poll-interval=30s
+      - --read-only
+      - --allow-other
+      - --allow-non-empty
+      - --uid=1000
+      - --gid=1000
+      - -vv
+    restart: unless-stopped

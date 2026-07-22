@@ -1,0 +1,117 @@
+"""StreamWeave API entrypoint."""
+
+from __future__ import annotations
+
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+# Ensure project root on path
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import httpx
+
+from internal.common.logging import setup_logging
+from internal.config.settings import get_settings
+from internal.db.base import get_session_factory, init_db
+from internal.db.models import AdminUser
+from internal.security.auth import hash_password
+from sqlalchemy import select
+
+from apps.api.routes import (
+    auth,
+    catalog,
+    dashboard,
+    playback,
+    settings as settings_routes,
+    system,
+    tasks,
+)
+
+
+setup_logging()
+app_settings = get_settings()
+
+
+async def ensure_admin() -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        result = await session.execute(
+            select(AdminUser).where(AdminUser.username == app_settings.admin_username)
+        )
+        user = result.scalar_one_or_none()
+        if not user:
+            session.add(
+                AdminUser(
+                    username=app_settings.admin_username,
+                    password_hash=hash_password(app_settings.admin_password),
+                )
+            )
+            await session.commit()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app_settings.media_library_path.mkdir(parents=True, exist_ok=True)
+    app_settings.mock_quark_cache_path.mkdir(parents=True, exist_ok=True)
+    app_settings.logs_path.mkdir(parents=True, exist_ok=True)
+    await init_db()
+    await ensure_admin()
+    app.state.playback_http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(60, read=None),
+        # Quark CDN range responses are not reliably reusable: a completed
+        # request can leave the pooled connection stalled for the next range.
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=0),
+    )
+    try:
+        yield
+    finally:
+        await app.state.playback_http_client.aclose()
+
+
+app = FastAPI(
+    title="StreamWeave API",
+    version="0.1.0",
+    description="Cloud-drive STRM discovery, publishing, and playback service",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=app_settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth.router, prefix="/api/v1")
+app.include_router(dashboard.router, prefix="/api/v1")
+app.include_router(catalog.router, prefix="/api/v1")
+app.include_router(playback.router, prefix="/api/v1")
+app.include_router(settings_routes.router, prefix="/api/v1")
+app.include_router(system.router, prefix="/api/v1")
+app.include_router(tasks.router, prefix="/api/v1")
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "app": app_settings.app_name,
+        "quark_mode": app_settings.quark_adapter_mode,
+        "version": "0.1.0",
+    }
+
+
+@app.get("/")
+async def root():
+    return {
+        "name": "StreamWeave",
+        "docs": "/docs",
+        "health": "/health",
+        "quark_adapter_mode": app_settings.quark_adapter_mode,
+    }

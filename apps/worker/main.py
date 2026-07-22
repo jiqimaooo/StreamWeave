@@ -1,0 +1,431 @@
+"""Background worker with persistent progress and runtime controls."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Awaitable, Callable
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from sqlalchemy import func, or_, select
+
+from adapters.quark.direct import DirectQuarkAdapter
+from adapters.quark.factory import get_quark_adapter
+from internal.catalog.quark_expand import expand_quark_shares
+from internal.common.logging import get_logger, setup_logging
+from internal.config.runtime import get_effective_settings
+from internal.config.settings import get_settings
+from internal.db.base import get_session_factory, init_db
+from internal.db.models import (
+    CatalogTarget,
+    CatalogTargetStatus,
+    MediaSource,
+    SourceStatus,
+    TaskState,
+)
+from internal.discovery.hot_targets import sync_hot_targets
+from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index, supplement_catalog
+from internal.discovery.tmdb import TMDBClient
+from internal.discovery.xiaoya_catalog import sync_xiaoya_targets
+from internal.emby.client import EmbyClient
+from internal.failures.registry import FailureRegistry
+from internal.generator.catalog_generator import CatalogGenerator
+from internal.monitoring import add_event, ensure_task_states, prune_events, update_task_progress
+
+setup_logging()
+logger = get_logger("worker")
+base_settings = get_settings()
+expand_lock = asyncio.Lock()
+search_index_lock = asyncio.Lock()
+running_tasks: set[str] = set()
+
+Operation = Callable[[], Awaitable[dict]]
+
+
+async def _settings():
+    factory = get_session_factory()
+    async with factory() as session:
+        return await get_effective_settings(session)
+
+
+async def _task_paused(key: str) -> bool:
+    factory = get_session_factory()
+    async with factory() as session:
+        await ensure_task_states(session)
+        state = await session.get(TaskState, key)
+        await session.commit()
+        return bool(state and state.paused)
+
+
+async def run_monitored(key: str, operation: Operation) -> dict:
+    if key in running_tasks or await _task_paused(key):
+        return {"skipped": True}
+    running_tasks.add(key)
+    started = time.monotonic()
+    factory = get_session_factory()
+    try:
+        async with factory() as session:
+            state = await session.get(TaskState, key)
+            if state is None:
+                await ensure_task_states(session)
+                state = await session.get(TaskState, key)
+            assert state is not None
+            state.status = "running"
+            state.phase = "正在启动"
+            state.last_started_at = datetime.now(timezone.utc)
+            state.last_error = None
+            state.run_requested = False
+            state.retry_requested = False
+            await add_event(
+                session, level="info", module="worker", event_type="task.started",
+                task_key=key, message=f"{state.label}开始运行",
+            )
+            await session.commit()
+        result = await operation()
+        duration = max(0.001, time.monotonic() - started)
+        completed = int(result.get("completed", 0))
+        async with factory() as session:
+            state = await update_task_progress(
+                session, key, status="success", phase="已完成",
+                completed=completed, total=int(result.get("total", completed)),
+                success_count=int(result.get("success", completed)),
+                failure_count=int(result.get("failed", 0)), duration_seconds=duration,
+                finished=True,
+            )
+            if key == "catalog_supplement" and state.rate_per_hour:
+                queue_remaining = int(result.get("queue_remaining", 0))
+                state.eta_seconds = int(queue_remaining * 3600 / state.rate_per_hour)
+            await add_event(
+                session, level="info", module="worker", event_type="task.completed",
+                task_key=key, message=f"{state.label if state else key}运行完成",
+                detail={**result, "duration_seconds": round(duration, 1)},
+            )
+            await session.commit()
+        return result
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("task failed key=%s", key)
+        async with factory() as session:
+            await update_task_progress(
+                session, key, status="failed", phase="运行失败", last_error=str(exc), finished=True,
+            )
+            state = await session.get(TaskState, key)
+            await add_event(
+                session, level="error", module="worker", event_type="task.failed",
+                task_key=key, message=f"{state.label if state else key}运行失败", detail=str(exc),
+            )
+            await session.commit()
+        return {"failed": 1, "error": str(exc)}
+    finally:
+        running_tasks.discard(key)
+
+
+async def op_tmdb_sync() -> dict:
+    settings = await _settings()
+    client = TMDBClient(settings)
+    if not client.configured:
+        return {"completed": 0, "total": 0}
+    factory = get_session_factory()
+    async with factory() as session:
+        result = await sync_hot_targets(session, settings, client)
+        await session.commit()
+        return {
+            "completed": result.fetched,
+            "total": result.fetched,
+            "success": result.created + result.reprioritized,
+            "resolved": result.resolved,
+            "created": result.created,
+            "reprioritized": result.reprioritized,
+            "already_matched": result.already_matched,
+            "source": settings.trending_source,
+        }
+
+
+async def op_target_sync() -> dict:
+    settings = await _settings()
+    if not settings.xiaoya_catalog_path.is_file():
+        raise RuntimeError("目标库文件不可用")
+    factory = get_session_factory()
+    async with factory() as session:
+        result = await sync_xiaoya_targets(session, settings.xiaoya_catalog_path)
+        await session.commit()
+        return {"completed": result.parsed, "total": result.parsed, "success": result.created + result.already_known}
+
+
+async def op_search_index() -> dict:
+    settings = await _settings()
+    client = IndependentSearchClient(settings)
+    if not settings.search_index_prefetch_enabled or not client.configured:
+        return {"completed": 0, "total": 0}
+    if search_index_lock.locked() or expand_lock.locked():
+        return {"completed": 0, "total": 0}
+    async with search_index_lock, expand_lock:
+        factory = get_session_factory()
+        async with factory() as session:
+            seen, inserted = await prefetch_search_index(session, settings, client)
+            await session.commit()
+            return {"completed": seen, "total": seen, "success": inserted}
+
+
+async def op_supplement() -> dict:
+    settings = await _settings()
+    search_client = IndependentSearchClient(settings)
+    tmdb = TMDBClient(settings)
+    adapter = get_quark_adapter(settings)
+    if not isinstance(adapter, DirectQuarkAdapter):
+        return {"completed": 0, "total": 0}
+    if expand_lock.locked():
+        return {"completed": 0, "total": 0}
+    now = datetime.now(timezone.utc)
+    factory = get_session_factory()
+    async with factory() as counter_session:
+        ready_total = int((await counter_session.execute(
+            select(func.count()).select_from(CatalogTarget).where(
+                CatalogTarget.status.in_([CatalogTargetStatus.pending, CatalogTargetStatus.not_found]),
+                or_(CatalogTarget.next_search_at.is_(None), CatalogTarget.next_search_at <= now),
+            )
+        )).scalar() or 0)
+        queue_total = int((await counter_session.execute(
+            select(func.count()).select_from(CatalogTarget).where(
+                CatalogTarget.status.in_([CatalogTargetStatus.pending, CatalogTargetStatus.not_found])
+            )
+        )).scalar() or 0)
+        unresolved_share_total = int((await counter_session.execute(
+            select(func.count()).select_from(MediaSource).where(
+                MediaSource.provider == "quark",
+                MediaSource.status != SourceStatus.invalid,
+                MediaSource.share_url.is_not(None),
+                or_(
+                    MediaSource.share_file_id.is_(None),
+                    MediaSource.share_file_id == "",
+                ),
+            )
+        )).scalar() or 0)
+
+    search_enabled = search_client.configured and tmdb.configured
+    planned_search_total = (
+        min(ready_total, max(1, settings.catalog_supplement_batch_size))
+        if search_enabled else 0
+    )
+    current_batch_total = planned_search_total
+    expansion_attempted = 0
+
+    async def expansion_progress(done: int, expansion_total: int) -> None:
+        nonlocal current_batch_total
+        current_batch_total = expansion_total + planned_search_total
+        async with factory() as progress_session:
+            await update_task_progress(
+                progress_session, "catalog_supplement", status="running",
+                phase=f"正在展开历史分享 {done}/{expansion_total}",
+                completed=done,
+                total=current_batch_total,
+            )
+            await progress_session.commit()
+
+    async def progress(done: int, batch_total: int) -> None:
+        nonlocal current_batch_total
+        current_batch_total = expansion_attempted + batch_total
+        async with factory() as progress_session:
+            await update_task_progress(
+                progress_session, "catalog_supplement", status="running",
+                phase=f"正在验证本批资源 {done}/{batch_total}",
+                completed=expansion_attempted + done,
+                total=current_batch_total,
+            )
+            await progress_session.commit()
+
+    async with expand_lock:
+        async with factory() as session:
+            expanded = await expand_quark_shares(
+                session,
+                adapter,
+                limit=max(
+                    1,
+                    settings.quark_expand_batch_size,
+                    settings.catalog_supplement_batch_size,
+                ),
+                concurrency=max(1, settings.catalog_supplement_target_concurrency),
+                failure_registry=FailureRegistry(settings),
+                progress_callback=expansion_progress,
+            )
+            expansion_attempted = expanded.items_scanned
+            result = None
+            if search_enabled:
+                result = await supplement_catalog(
+                    session, settings, search_client,
+                    DirectQuarkAdapter(settings, authenticated=False), tmdb,
+                    limit=max(1, settings.catalog_supplement_batch_size),
+                    progress_callback=progress,
+                )
+            matched = result.matched if result else 0
+            if expanded.items_expanded or matched:
+                await CatalogGenerator(session, settings).generate_all()
+            await session.commit()
+            if expanded.items_expanded or matched:
+                await EmbyClient(settings).refresh_all_configured()
+            target_processed = (
+                result.matched + result.not_found + result.skipped if result else 0
+            )
+            processed = expansion_attempted + target_processed
+            search_errors = result.errors if result else []
+            return {
+                "completed": processed,
+                "total": max(current_batch_total, processed),
+                "queue_remaining": max(0, queue_total - matched)
+                + max(0, unresolved_share_total - expanded.items_expanded),
+                "ready_at_start": ready_total,
+                "success": expanded.items_expanded + matched,
+                "failed": len(expanded.errors) + len(search_errors),
+                "not_found": result.not_found if result else 0,
+                "shares_scanned": expanded.items_scanned,
+                "shares_expanded": expanded.items_expanded,
+                "share_files_created": expanded.files_created,
+            }
+
+
+async def op_emby_refresh() -> dict:
+    settings = await _settings()
+    client = EmbyClient(settings)
+    audit = await client.audit_metadata(FailureRegistry(settings))
+    featured_order = await client.order_featured_libraries()
+    result = await client.refresh_all_configured()
+    if not result.get("ok"):
+        raise RuntimeError(str(result.get("message") or result))
+    return {
+        "completed": int(audit.get("checked") or 0),
+        "total": int(audit.get("checked") or 0),
+        "success": int(audit.get("checked") or 0) - int(audit.get("failed") or 0),
+        "failed": int(audit.get("failed") or 0),
+        "metadata_audit": audit,
+        "featured_library_order": featured_order,
+    }
+
+
+async def sync_featured_library_order() -> None:
+    """Finish mounting and ordering featured libraries after active scans end."""
+    settings = await _settings()
+    client = EmbyClient(settings)
+    result = await client.order_featured_libraries()
+    if result.get("ready"):
+        if result.get("updated_users"):
+            logger.info(
+                "Jellyfin featured libraries ordered users=%s",
+                result["updated_users"],
+            )
+        return
+    await client.refresh_library()
+
+
+OPERATIONS: dict[str, Operation] = {
+    "catalog_supplement": op_supplement,
+    "search_index_prefetch": op_search_index,
+    "tmdb_sync": op_tmdb_sync,
+    "catalog_target_sync": op_target_sync,
+    "emby_refresh": op_emby_refresh,
+}
+
+
+async def control_loop() -> None:
+    while True:
+        factory = get_session_factory()
+        async with factory() as session:
+            await ensure_task_states(session)
+            rows = (await session.execute(select(TaskState).where(TaskState.run_requested.is_(True), TaskState.paused.is_(False)))).scalars().all()
+            keys = [row.key for row in rows if row.key not in running_tasks]
+            await session.commit()
+        for key in keys:
+            operation = OPERATIONS.get(key)
+            if operation:
+                asyncio.create_task(run_monitored(key, operation))
+        await asyncio.sleep(5)
+
+
+async def schedule_monitor(scheduler: AsyncIOScheduler) -> None:
+    """Apply interval changes and publish the next scheduled run within five seconds."""
+    while True:
+        settings = await _settings()
+        desired = {
+            "tmdb_sync": max(3600, settings.tmdb_sync_interval_hours * 3600),
+            "catalog_target_sync": max(3600, settings.catalog_target_sync_interval_hours * 3600),
+            "search_index_prefetch": max(60, settings.search_index_prefetch_interval_minutes * 60),
+            "emby_refresh": 6 * 3600,
+        }
+        for key, seconds in desired.items():
+            job = scheduler.get_job(key)
+            current = getattr(getattr(job, "trigger", None), "interval", None)
+            if job and current and int(current.total_seconds()) != seconds:
+                scheduler.reschedule_job(key, trigger="interval", seconds=seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            for key in desired:
+                state = await session.get(TaskState, key)
+                job = scheduler.get_job(key)
+                if state and job:
+                    state.next_run_at = job.next_run_time
+            await session.commit()
+        await asyncio.sleep(5)
+
+
+async def supplement_forever() -> None:
+    while True:
+        result = await run_monitored("catalog_supplement", op_supplement)
+        delay = 1 if result.get("completed") else 60
+        factory = get_session_factory()
+        async with factory() as session:
+            state = await session.get(TaskState, "catalog_supplement")
+            if state:
+                state.next_run_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+            await session.commit()
+        await asyncio.sleep(delay)
+
+
+async def heartbeat() -> None:
+    logger.info("worker heartbeat media_library=%s", base_settings.media_library_path)
+
+
+async def cleanup() -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        await prune_events(session)
+        await session.commit()
+
+
+async def run_scheduled(key: str) -> None:
+    await run_monitored(key, OPERATIONS[key])
+
+
+async def main() -> None:
+    base_settings.media_library_path.mkdir(parents=True, exist_ok=True)
+    await init_db()
+    factory = get_session_factory()
+    async with factory() as session:
+        await ensure_task_states(session)
+        await session.commit()
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(heartbeat, "interval", minutes=5, id="heartbeat")
+    scheduler.add_job(
+        sync_featured_library_order,
+        "interval",
+        minutes=5,
+        id="featured_library_order",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(cleanup, "interval", hours=6, id="cleanup")
+    scheduler.add_job(run_scheduled, "interval", args=["tmdb_sync"], hours=max(1, base_settings.tmdb_sync_interval_hours), id="tmdb_sync")
+    scheduler.add_job(run_scheduled, "interval", args=["catalog_target_sync"], hours=max(1, base_settings.catalog_target_sync_interval_hours), id="catalog_target_sync")
+    scheduler.add_job(run_scheduled, "interval", args=["search_index_prefetch"], minutes=max(1, base_settings.search_index_prefetch_interval_minutes), id="search_index_prefetch")
+    scheduler.add_job(run_scheduled, "interval", args=["emby_refresh"], hours=6, id="emby_refresh")
+    scheduler.start()
+    logger.info("StreamWeave worker started")
+    await asyncio.gather(control_loop(), schedule_monitor(scheduler), supplement_forever())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,11 @@
+# Example rclone WebDAV remote for OpenList
+# Official docs: WebDAV Url = http[s]://domain:port/dav/
+#
+# Generate password with: rclone obscure 'your-password'
+#
+# [openlist]
+# type = webdav
+# url = http://localhost:5244/dav
+# vendor = other
+# user = emby
+# pass = <rclone-obscured-password>
