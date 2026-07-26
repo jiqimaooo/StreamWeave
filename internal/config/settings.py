@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     transfer_wait_timeout: int = 90
     transfer_poll_interval: float = 2.0
     playback_mode: str = "redirect"  # redirect | proxy
-    playback_proxy_chunk_size_mb: int = 64
+    playback_proxy_chunk_size_mb: int = 8
 
     # Quark
     quark_adapter_mode: str = "mock"  # mock | direct | real
@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     tmdb_api_key: str = ""
     tmdb_language: str = "zh-CN"
     trending_source: Literal["tmdb", "douban"] = "douban"
-    tmdb_sync_interval_hours: int = 6
+    tmdb_sync_interval_hours: int = 24
     tmdb_movie_release_delay_days: int = 60
 
     # Metadata-only Xiaoya catalog -> independent public-channel search -> Quark
@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     quark_share_candidate_concurrency: int = 192
     quark_candidates_per_target: int = 8
     catalog_supplement_batch_size: int = 200
-    catalog_target_sync_interval_hours: int = 24
+    catalog_target_sync_interval_hours: int = 168
 
     # OpenList
     openlist_url: str = "http://openlist:5244"

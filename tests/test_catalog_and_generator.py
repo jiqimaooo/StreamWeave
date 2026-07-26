@@ -89,7 +89,7 @@ async def test_movie_and_tv_generation(session):
     assert result.movies >= 2
     assert result.shows >= 2
     assert result.strm_files >= 5
-    assert result.nfo_files == 0
+    assert result.nfo_files >= 4
     assert result.images == 0
 
     lib = Path(settings.media_library_path)
@@ -97,13 +97,14 @@ async def test_movie_and_tv_generation(session):
     assert movie_strm, "movie strm missing"
     tv_strm = list((lib / "STRM" / "电视剧").rglob("*.strm"))
     assert tv_strm, "tv strm missing"
-    assert not list((lib / "STRM").rglob("*.nfo"))
+    assert list((lib / "STRM").rglob("*.nfo"))
     assert not list((lib / "STRM").rglob("*.jpg"))
     assert any((lib / "STRM" / "动漫").rglob("*.strm"))
     assert all(path.is_symlink() for path in movie_strm + tv_strm)
     assert all(not Path(path.readlink()).is_absolute() for path in movie_strm + tv_strm)
-    assert any("{tmdb-" in str(path) for path in movie_strm + tv_strm)
+    assert not any("{tmdb-" in str(path) for path in movie_strm + tv_strm)
     assert not any("{streamweave-" in str(path) for path in movie_strm + tv_strm)
+    assert all("其他" in path.parts for path in movie_strm + tv_strm)
     assert any("Season 1" in str(path) for path in tv_strm)
 
 
@@ -197,19 +198,71 @@ async def test_unchanged_strm_keeps_mtime(session):
 
 
 @pytest.mark.asyncio
+async def test_generation_repairs_canonical_strm_symlink_loop(session):
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    media_file = (await session.execute(select(MediaFile))).scalars().first()
+    assert media_file is not None
+    link_root = Path(settings.media_library_path) / ".strm-links"
+    link_root.mkdir(parents=True, exist_ok=True)
+    canonical = link_root / f"{media_file.id}.strm"
+    canonical.unlink(missing_ok=True)
+    canonical.symlink_to(canonical.name)
+
+    await CatalogGenerator(session, settings).generate_all()
+
+    assert canonical.is_file()
+    assert not canonical.is_symlink()
+
+
+@pytest.mark.asyncio
+async def test_unchanged_generation_does_not_mark_catalog_dirty(session):
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    gen = CatalogGenerator(session, settings)
+    await gen.generate_all()
+    await session.commit()
+
+    await gen.generate_all()
+
+    assert not session.dirty
+
+
+@pytest.mark.asyncio
+async def test_incremental_generation_only_processes_requested_items(session):
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+    stale = Path(settings.media_library_path) / "STRM" / "电影" / "keep.strm"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text("keep\n", encoding="utf-8")
+
+    result = await CatalogGenerator(session, settings).generate_all(
+        item_ids={"mi_demo_movie_001"}
+    )
+
+    assert result.movies == 1
+    assert result.shows == 0
+    assert stale.exists()
+
+
+@pytest.mark.asyncio
 async def test_generation_removes_non_strm_files(session):
     settings = get_settings()
     importer = DemoCatalogImporter(session, settings.seed_path)
     await importer.import_data()
     stale = Path(settings.media_library_path) / "STRM" / "电影" / "stale.jpg"
+    imported = Path(settings.media_library_path) / "STRM" / "电影" / "poster.jpg"
     stale.parent.mkdir(parents=True, exist_ok=True)
     stale.write_bytes(b"stale")
+    imported.write_bytes(b"imported")
     gen = CatalogGenerator(session, settings)
     await gen.generate_all()
     published = Path(settings.media_library_path) / "STRM"
     assert not stale.exists()
+    assert imported.read_bytes() == b"imported"
     assert all(
-        path.suffix.lower() == ".strm"
+        path.suffix.lower() in {".strm", ".nfo", ".jpg"}
         for path in published.rglob("*")
         if path.is_file() or path.is_symlink()
     )
@@ -276,7 +329,7 @@ def test_clean_short_drama_title_removes_cast_and_release_copy():
 
 
 @pytest.mark.asyncio
-async def test_short_drama_uses_separate_root(session):
+async def test_disabled_short_drama_stays_in_tv_root(session):
     payload = {
         "items": [
             {
@@ -303,7 +356,9 @@ async def test_short_drama_uses_separate_root(session):
     }
     await ManualJSONImporter(session, payload).import_data()
     await CatalogGenerator(session, get_settings()).generate_all()
-    assert list((Path(get_settings().media_library_path) / "STRM" / "短剧").rglob("*.strm"))
+    root = Path(get_settings().media_library_path) / "STRM"
+    assert list((root / "电视剧").rglob("*.strm"))
+    assert not list((root / "短剧").rglob("*.strm"))
 
 
 def test_obvious_non_media_posts_are_not_publishable():

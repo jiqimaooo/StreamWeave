@@ -71,12 +71,17 @@ async def test_direct_quark_transfer_and_playback_contract():
                     }
                 ],
             }
+            return httpx.Response(
+                200,
+                json=payload,
+                headers={"Set-Cookie": "__puus=fresh-download-session; Path=/"},
+            )
         else:
             return httpx.Response(404, json={"code": 404, "message": path})
         return httpx.Response(200, json=payload)
 
     settings = get_settings().model_copy()
-    settings.quark_cookie = "test-cookie"
+    settings.quark_cookie = "__uid=account-user; __puus=stale-session"
     settings.quark_min_video_size_mb = 0
     adapter = DirectQuarkAdapter(settings, transport=httpx.MockTransport(handler))
     source = Source(
@@ -94,6 +99,9 @@ async def test_direct_quark_transfer_and_playback_contract():
     assert status.target_file_id == "personal-1"
     play = await adapter.get_playback_url(None, "personal-1")
     assert play.url.startswith("https://download.example/")
+    assert "__uid=account-user" in play.headers["Cookie"]
+    assert "__puus=fresh-download-session" in play.headers["Cookie"]
+    assert "stale-session" not in play.headers["Cookie"]
     assert "/1/clouddrive/share/sharepage/save" in seen
     assert "/1/clouddrive/file/download" in seen
 

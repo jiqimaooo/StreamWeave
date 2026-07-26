@@ -109,6 +109,7 @@ function SettingsSection({ section, group, values, onChange }: {
   return (
     <Card title={section.title} action={section.test ? <Button variant="secondary" disabled={test.isPending} onClick={() => test.mutate()}>{test.isPending ? "检测中…" : "测试连接"}</Button> : undefined}>
       <p className="mb-4 text-xs text-slate-500">{section.desc}</p>
+      {section.key === "quark" && <div className="mb-4 rounded-xl border border-dashed border-blue-200 bg-blue-50/60 p-3"><p className="text-xs text-slate-500">请手动从浏览器获取夸克网盘 Cookie 后填入上方输入框。打开 <a href="https://pan.quark.cn" target="_blank" rel="noreferrer" className="text-blue-600 underline">pan.quark.cn</a> 登录后，通过开发者工具 → Application → Cookies 复制。</p></div>}
       <div className="space-y-3">
         {section.fields.map((field) => {
           const meta = group[field.key];
@@ -126,5 +127,6 @@ function SettingsSection({ section, group, values, onChange }: {
     </Card>
   );
 }
+
 
 const inputClass = "min-h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 outline-none transition placeholder:text-slate-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-100";

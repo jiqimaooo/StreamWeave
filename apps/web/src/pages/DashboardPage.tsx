@@ -16,7 +16,7 @@ type Task = {
   key: string; label: string; status: string; phase?: string; completed: number; total: number;
   success_count: number; failure_count: number; rate_per_hour?: number; eta_seconds?: number;
   last_error?: string; last_started_at?: string; last_finished_at?: string; next_run_at?: string;
-  catalog?: { total: number; matched: number; pending: number; ready: number; unresolved_shares: number };
+  catalog?: { total: number; matched: number; pending: number; not_found: number; processed: number; ready: number; unresolved_shares: number; waiting_retry: number };
 };
 
 export default function DashboardPage() {
@@ -63,6 +63,7 @@ function TaskRow({ task }: { task: Task }) {
     onSuccess: () => client.invalidateQueries({ queryKey: ["tasks"] }),
   });
   const running = task.status === "running";
+  const cleanup = task.key === "catalog_cleanup";
   return (
     <div className="py-4 first:pt-0 last:pb-0">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -75,29 +76,35 @@ function TaskRow({ task }: { task: Task }) {
           <div className="mt-3 space-y-2.5">
             {task.catalog && (
               <ProgressLine
-                label="全量匹配进度"
-                completed={task.catalog.matched}
+                label="全量处理进度"
+                completed={task.catalog.processed}
                 total={task.catalog.total}
                 color="bg-emerald-500"
               />
             )}
-            <ProgressLine
-              label={task.catalog ? "本批任务进度" : "本次任务进度"}
-              completed={task.completed}
-              total={task.total}
-              color="bg-blue-600"
-            />
+            {!task.catalog && (
+              <ProgressLine
+                label="本次任务进度"
+                completed={task.completed}
+                total={task.total}
+                color="bg-blue-600"
+              />
+            )}
           </div>
           <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-2xs text-slate-500">
-            <span>成功 {task.success_count.toLocaleString()}</span>
-            <span>失败 {task.failure_count.toLocaleString()}</span>
-            <span>速度 {task.rate_per_hour ? `${task.rate_per_hour.toLocaleString()}/小时` : "—"}</span>
-            <span>剩余 {formatDuration(task.eta_seconds)}</span>
+            {!cleanup && <span className="text-emerald-600">成功 {task.success_count.toLocaleString()}</span>}
+            {!cleanup && <span className="text-red-500">失败 {task.failure_count.toLocaleString()}</span>}
+            {!cleanup && task.catalog && <span className="text-amber-600">未找到 {task.catalog.not_found.toLocaleString()}</span>}
+            {!cleanup && <span>速度 {task.rate_per_hour ? `${task.rate_per_hour.toLocaleString()}/小时` : "—"}</span>}
+            {!cleanup && <span>剩余 {formatDuration(task.eta_seconds)}</span>}
+            {cleanup && <span>已清理 {task.success_count.toLocaleString()}</span>}
           </div>
           {task.catalog && (
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 rounded-md bg-slate-50 px-2.5 py-2 text-2xs text-slate-600">
-              <span>待补库 {task.catalog.pending.toLocaleString()}</span>
-              <span>当前可处理 {task.catalog.ready.toLocaleString()}</span>
+              <span>匹配 {task.catalog.matched.toLocaleString()}</span>
+              <span>未找到 {task.catalog.not_found.toLocaleString()}</span>
+              <span>待处理 {task.catalog.pending.toLocaleString()}</span>
+              <span>退避等待 {task.catalog.waiting_retry.toLocaleString()}</span>
               <span>待展开分享 {task.catalog.unresolved_shares.toLocaleString()}</span>
             </div>
           )}

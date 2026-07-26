@@ -5,7 +5,7 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: qm-postgres
+    container_name: sw-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-streamweave}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamweave}
@@ -23,7 +23,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: qm-redis
+    container_name: sw-redis
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - ./data/redis:/data
@@ -108,7 +108,7 @@ services:
 
   openlist:
     image: openlistteam/openlist:latest
-    container_name: qm-openlist
+    container_name: sw-openlist
     user: "0:0"
     environment:
       UMASK: "022"
@@ -134,7 +134,7 @@ services:
   emby:
     profiles: ["bundled-jellyfin"]
     image: jellyfin/jellyfin:latest
-    container_name: qm-jellyfin
+    container_name: sw-jellyfin
     user: "${JELLYFIN_UID:-1000}:${JELLYFIN_GID:-1000}"
     group_add:
       - "${JELLYFIN_VIDEO_GID:-44}"

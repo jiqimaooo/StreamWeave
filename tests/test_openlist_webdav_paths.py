@@ -28,8 +28,8 @@ async def test_openlist_media_library_structure_visible(session):
     gen = CatalogGenerator(session, settings)
     await gen.generate_all()
     lib = Path(settings.media_library_path)
-    for name in ("Movies", "TV Shows", "Anime", "Documentary"):
-        assert (lib / name).is_dir()
+    for name in ("电影", "电视剧", "动漫", "纪录片"):
+        assert (lib / "STRM" / name).is_dir()
     # OpenList should NOT expose mock quark cache or personal cache
     assert "StreamWeaveCache" not in str(lib)
     assert not any(lib.rglob("*.mkv"))  # no real video in virtual library

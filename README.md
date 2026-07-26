@@ -138,10 +138,10 @@ data/media-library/
 | `streamweave-api` | `sw-api` | `8080` | 管理 API、认证、Playback Resolver |
 | `streamweave-worker` | `sw-worker` | 无 | 补库、搜索预抓取、目录生成 |
 | `streamweave-web` | `sw-web` | `3001` | React 管理后台 |
-| `postgres` | `qm-postgres` | `5432` | Catalog、索引和任务数据 |
-| `redis` | `qm-redis` | `6379` | 转存锁和短期缓存 |
-| `openlist` | `qm-openlist` | `5244` | 公开 STRM 目录及 WebDAV |
-| `emby` | `qm-jellyfin` | `8096` | 可选的内置 Jellyfin，需启用 profile；服务键保留 `emby` 以兼容现有配置 |
+| `postgres` | `sw-postgres` | `5432` | Catalog、索引和任务数据 |
+| `redis` | `sw-redis` | `6379` | 转存锁和短期缓存 |
+| `openlist` | `sw-openlist` | `5244` | 公开 STRM 目录及 WebDAV |
+| `emby` | `sw-jellyfin` | `8096` | 可选的内置 Jellyfin，需启用 profile；服务键保留 `emby` 以兼容现有配置 |
 
 ## 环境要求
 
@@ -177,7 +177,7 @@ TMDB_READ_ACCESS_TOKEN=TMDB_API_Read_Access_Token
 TRENDING_SOURCE=douban
 
 PLAYBACK_MODE=proxy
-PLAYBACK_PROXY_CHUNK_SIZE_MB=64
+PLAYBACK_PROXY_CHUNK_SIZE_MB=8
 ```
 
 完整变量和默认值见 [`.env.example`](.env.example)。
@@ -256,7 +256,7 @@ find data/media-library/STRM -name '*.strm' -print0 -quit | xargs -0 head -1
 然后从 Jellyfin 容器探测某条 STRM：
 
 ```bash
-docker exec qm-jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error \
+docker exec sw-jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error \
   -show_entries format=format_name,duration \
   -of default=noprint_wrappers=1 \
   "$(head -1 /path/to/example.strm)"
@@ -313,7 +313,7 @@ Worker 持续补库，并按计划执行以下任务。管理后台可查看进�
 | `PUBLIC_API_BASE` | `http://localhost:8080` | 写入 STRM 的 API 地址，必须能被 Jellyfin 访问 |
 | `PLAY_TOKEN` | 示例值 | STRM 独立播放令牌，生产环境必须更换 |
 | `PLAYBACK_MODE` | `redirect` | 推荐生产环境显式设为 `proxy` |
-| `PLAYBACK_PROXY_CHUNK_SIZE_MB` | `64` | 无界 Range 转换后的块大小 |
+| `PLAYBACK_PROXY_CHUNK_SIZE_MB` | `8` | 无界 Range 转换后的块大小 |
 | `QUARK_ADAPTER_MODE` | `mock` | `mock`、`direct` 或 `real` |
 | `QUARK_COOKIE` | 空 | `direct` 模式个人账号 Cookie |
 | `QUARK_CACHE_ROOT` | `/StreamWeaveCache` | 当前夸克 provider 的个人网盘转存目录 |

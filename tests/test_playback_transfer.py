@@ -112,6 +112,46 @@ async def test_resolver_302(session):
 
 
 @pytest.mark.asyncio
+async def test_proxy_resolver_reuses_and_invalidates_playback_session(session):
+    settings = get_settings().model_copy(
+        update={"playback_mode": "proxy", "play_url_cache_ttl": 240}
+    )
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+
+    playback_cache = {}
+    resolver = PlaybackResolver(
+        session,
+        redis=None,
+        settings=settings,
+        playback_cache=playback_cache,
+    )
+    original_get_playback_url = resolver.adapter.get_playback_url
+    playback_url_calls = 0
+
+    async def counted_get_playback_url(ctx, file_id):
+        nonlocal playback_url_calls
+        playback_url_calls += 1
+        return await original_get_playback_url(ctx, file_id)
+
+    resolver.adapter.get_playback_url = counted_get_playback_url
+
+    first = await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
+    await session.commit()
+    second = await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
+    await session.commit()
+
+    assert first.location == second.location
+    assert second.mode == "proxy"
+    assert playback_url_calls == 1
+
+    resolver.invalidate_playback_cache("mf_test_001")
+    await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
+    await session.commit()
+    assert playback_url_calls == 2
+
+
+@pytest.mark.asyncio
 async def test_resolver_bad_token(session):
     settings = get_settings()
     await DemoCatalogImporter(session, settings.seed_path).import_data()
@@ -235,6 +275,75 @@ async def test_proxy_reuses_client_and_forwards_range(client, monkeypatch):
     assert all(stream for _, stream in fake_client.requests)
     assert all(request.headers["range"] == "bytes=8-11" for request, _ in fake_client.requests)
     assert all(request.headers["cookie"] == "private-cookie" for request, _ in fake_client.requests)
+
+
+@pytest.mark.asyncio
+async def test_proxy_refreshes_download_session_after_auth_rejection(
+    client, monkeypatch
+):
+    class FakeUpstream:
+        def __init__(self, status_code):
+            self.status_code = status_code
+            self.headers = (
+                {
+                    "accept-ranges": "bytes",
+                    "content-length": "4",
+                    "content-range": "bytes 0-3/100",
+                    "content-type": "video/mp4",
+                }
+                if status_code == 206
+                else {}
+            )
+
+        async def aiter_raw(self):
+            if self.status_code == 206:
+                yield b"data"
+
+        async def aclose(self):
+            return None
+
+    class FakePlaybackClient:
+        def __init__(self):
+            self.requests = []
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers)
+
+        async def send(self, request, stream=False):
+            self.requests.append((request, stream))
+            status = 403 if len(self.requests) == 1 else 206
+            return FakeUpstream(status)
+
+    resolve_calls = 0
+
+    async def fake_resolve(self, media_file_id, token, client_ip=None):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return ResolveResult(
+            status_code=302,
+            location=f"https://download.example/video-{resolve_calls}",
+            mode="proxy",
+            upstream_headers={"Cookie": f"download-session-{resolve_calls}"},
+        )
+
+    fake_client = FakePlaybackClient()
+    from apps.api.main import app
+
+    monkeypatch.setattr(app.state, "playback_http_client", fake_client, raising=False)
+    monkeypatch.setattr(PlaybackResolver, "resolve", fake_resolve)
+
+    response = await client.get(
+        "/api/v1/play/mf-refresh",
+        params={"token": "TEST_PLAY_TOKEN"},
+        headers={"Range": "bytes=0-3"},
+    )
+
+    assert response.status_code == 206
+    assert response.content == b"data"
+    assert resolve_calls == 2
+    assert len(fake_client.requests) == 2
+    assert fake_client.requests[0][0].headers["cookie"] == "download-session-1"
+    assert fake_client.requests[1][0].headers["cookie"] == "download-session-2"
 
 
 def test_proxy_bounds_unbounded_ranges():

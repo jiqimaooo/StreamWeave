@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +15,10 @@ from internal.config.settings import Settings, get_settings
 from internal.failures.registry import FailureRegistry
 
 logger = get_logger(__name__)
+REGION_FOLDERS = {
+    "中国", "美国", "日本", "韩国", "英国", "法国", "德国", "印度",
+    "泰国", "加拿大", "澳大利亚", "西班牙", "意大利", "俄罗斯", "其他",
+}
 
 
 @dataclass
@@ -74,6 +79,93 @@ class EmbyClient:
             )
             r.raise_for_status()
             return r.json()
+
+    async def sync_region_paths(self) -> dict[str, Any]:
+        """Use region folders as paths while keeping one virtual library per type."""
+        if not self.enabled:
+            return {"ok": False, "ready": False, "message": "Jellyfin not configured"}
+        local_roots = {
+            "电影": "电影",
+            "剧集": "电视剧",
+            "动漫": "动漫",
+            "纪录片": "纪录片",
+        }
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0, transport=self.transport
+            ) as client:
+                tasks = await client.get(
+                    f"{url}/ScheduledTasks", headers=self._headers()
+                )
+                tasks.raise_for_status()
+                if any(
+                    str(task.get("State") or "").lower() == "running"
+                    and task.get("Key") == "RefreshLibrary"
+                    for task in tasks.json()
+                ):
+                    return {
+                        "ok": True,
+                        "ready": False,
+                        "message": "library scan is running",
+                    }
+                libraries = await self.get_libraries()
+                added = 0
+                removed = 0
+                for library in libraries:
+                    name = str(library.get("Name") or "")
+                    root_name = local_roots.get(name)
+                    if not root_name:
+                        continue
+                    local_root = Path(self.settings.media_library_path) / "STRM" / root_name
+                    regions = sorted(
+                        child.name
+                        for child in local_root.iterdir()
+                        if child.name in REGION_FOLDERS
+                        and child.is_dir()
+                        and any(child.rglob("*.strm"))
+                    ) if local_root.is_dir() else []
+                    if not regions:
+                        continue
+                    locations = [str(value) for value in (library.get("Locations") or [])]
+                    marker = f"/STRM/{root_name}"
+                    base_location = next(
+                        (location.split(marker, 1)[0] + marker for location in locations if marker in location),
+                        None,
+                    )
+                    if not base_location:
+                        continue
+                    desired = {f"{base_location}/{region}" for region in regions}
+                    for location in sorted(desired - set(locations)):
+                        response = await client.post(
+                            f"{url}/Library/VirtualFolders/Paths",
+                            headers=self._headers(),
+                            params={"refreshLibrary": "false"},
+                            json={"Name": name, "Path": location},
+                        )
+                        response.raise_for_status()
+                        added += 1
+                    for location in sorted(set(locations) - desired):
+                        response = await client.delete(
+                            f"{url}/Library/VirtualFolders/Paths",
+                            headers=self._headers(),
+                            params={
+                                "name": name,
+                                "path": location,
+                                "refreshLibrary": "false",
+                            },
+                        )
+                        response.raise_for_status()
+                        removed += 1
+                return {
+                    "ok": True,
+                    "ready": True,
+                    "added": added,
+                    "removed": removed,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Jellyfin region path synchronization failed")
+            return {"ok": False, "ready": False, "message": str(exc)}
 
     async def order_featured_libraries(self) -> dict[str, Any]:
         """Put the two Douban views first once Jellyfin has assigned their IDs."""

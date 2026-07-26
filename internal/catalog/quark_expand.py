@@ -36,6 +36,7 @@ class ExpandResult:
     items_scanned: int = 0
     items_expanded: int = 0
     files_created: int = 0
+    item_ids: set[str] = field(default_factory=set)
     errors: list[str] = field(default_factory=list)
 
 
@@ -44,26 +45,23 @@ def _stable_id(prefix: str, source_id: str, fid: str) -> str:
     return f"{prefix}_{digest}"
 
 
-def _episode_numbers(filename: str, fallback: int) -> tuple[int, int]:
-    match = EPISODE_RE.search(filename)
+def episode_numbers(path: str, fallback: int) -> tuple[int, int]:
+    match = EPISODE_RE.search(path)
     if match:
         return int(match.group(1)), int(match.group(2))
-    match = CHINESE_EPISODE_RE.search(filename)
+    match = CHINESE_EPISODE_RE.search(path)
     if match:
         return 1, int(match.group(1))
-    match = NUMBER_EPISODE_RE.search(filename)
+    match = NUMBER_EPISODE_RE.search(PurePosixPath(path).name)
     if match:
-        return 1, int(match.group(1))
+        episode = int(match.group(1))
+        season_match = re.search(r"(?:Season|S|第)\s*(\d{1,2})\s*季?", path, re.I)
+        return int(season_match.group(1)) if season_match else 1, episode
     return 1, fallback
 
 
 def _is_short_drama(item: MediaItem) -> bool:
-    try:
-        meta = json.loads(item.extra_meta or "{}")
-    except (TypeError, ValueError):
-        return False
-    blob = f"{meta.get('content_kind', '')} {meta.get('channel_id', '')} {meta.get('channel_name', '')}"
-    return "short_drama" in blob.lower() or "短剧" in blob or "短劇" in blob
+    return False  # 短剧已禁用
 
 
 def _short_show_name(relative_path: str) -> str:
@@ -78,7 +76,7 @@ def _short_show_name(relative_path: str) -> str:
 async def _find_or_create_episode(
     session: AsyncSession, item: MediaItem, filename: str, fallback: int
 ) -> MediaEpisode:
-    season, episode = _episode_numbers(filename, fallback)
+    season, episode = episode_numbers(filename, fallback)
     existing = (
         await session.execute(
             select(MediaEpisode).where(
@@ -135,11 +133,12 @@ async def _expand_short_drama_share(
             item.title = show_name
             item.year = None
             item.media_type = MediaType.tv
+        result.item_ids.add(show_item.id)
 
         best_by_episode: dict[tuple[int, int], dict] = {}
         ordered = sorted(grouped[show_name], key=lambda row: row["relative_path"])
         for index, video in enumerate(ordered, start=1):
-            key = _episode_numbers(video["file_name"], index)
+            key = episode_numbers(video["relative_path"], index)
             current = best_by_episode.get(key)
             if current is None or adapter.video_quality_score(video) > adapter.video_quality_score(current):
                 best_by_episode[key] = video
@@ -180,7 +179,7 @@ async def _expand_short_drama_share(
             media_source.share_file_id = video["fid"]
             media_source.share_parent_id = video["parent_id"]
             episode = await _find_or_create_episode(
-                session, show_item, video["file_name"], index
+                session, show_item, video["relative_path"], index
             )
             media_file.episode_id = episode.id
             result.files_created += 1
@@ -203,7 +202,7 @@ async def materialize_verified_share(
     elif len(videos) > 1:
         best_by_episode: dict[tuple[int, int], dict] = {}
         for index, video in enumerate(videos, start=1):
-            key = _episode_numbers(video["file_name"], index)
+            key = episode_numbers(video["relative_path"], index)
             current = best_by_episode.get(key)
             if current is None or adapter.video_quality_score(
                 video
@@ -245,11 +244,12 @@ async def materialize_verified_share(
         media_source.share_parent_id = video["parent_id"]
         if item.media_type in {MediaType.tv, MediaType.anime}:
             episode = await _find_or_create_episode(
-                session, item, video["file_name"], index
+                session, item, video["relative_path"], index
             )
             media_file.episode_id = episode.id
         result.files_created += 1
     result.items_expanded += 1
+    result.item_ids.add(item.id)
     await session.flush()
     return result
 
@@ -368,7 +368,7 @@ async def expand_quark_shares(
             )
             if failure_registry:
                 failure_registry.resolve("share_expand", f"media_item:{item.id}")
-        except (FileNotFoundError, TimeoutError) as exc:
+        except (FileNotFoundError, TimeoutError, RuntimeError, Exception) as exc:
             source.status = SourceStatus.invalid
             result.errors.append(f"{item.title}: {exc}")
             if failure_registry:

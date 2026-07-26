@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
-from internal.catalog.quark_expand import materialize_verified_share
+from internal.catalog.quark_expand import episode_numbers, materialize_verified_share
 from internal.config.settings import Settings
 from internal.db.models import (
     CatalogTarget,
@@ -31,7 +31,11 @@ from internal.db.models import (
     SearchIndexEntry,
     SourceStatus,
 )
-from internal.discovery.tmdb import TMDBClient
+from internal.discovery.tmdb import (
+    TMDBClient,
+    aired_episode_count,
+    apply_tmdb_details,
+)
 from internal.failures.registry import FailureRegistry
 from internal.discovery.search_index import (
     SearchCandidate,
@@ -256,6 +260,7 @@ class SupplementResult:
     remote_searches: int = 0
     indexed: int = 0
     invalidated: int = 0
+    media_item_ids: set[str] = field(default_factory=set)
     errors: list[str] = field(default_factory=list)
 
 
@@ -268,17 +273,14 @@ class TargetSearchOutcome:
     invalid_urls: set[str] = field(default_factory=set)
     used_local_index: bool = False
     remote_searched: bool = False
+    tmdb_details: dict | None = None
+    expected_episodes: int = 0
     error: Exception | None = None
 
 
 def _retry_at(attempts: int) -> datetime:
     days = min(30, 2 ** min(max(attempts - 1, 0), 5))
     return datetime.now(timezone.utc) + timedelta(days=days)
-
-
-async def _movie_is_released(target: CatalogTarget, client: TMDBClient) -> bool:
-    details = await client.details("movie", target.tmdb_id)
-    return client._movie_is_available(str(details.get("release_date") or ""), today=date.today())
 
 
 async def _search_and_verify_target(
@@ -293,10 +295,20 @@ async def _search_and_verify_target(
 ) -> TargetSearchOutcome:
     async with target_semaphore:
         try:
-            if target.media_type == MediaType.movie and (
-                not tmdb.configured or not await _movie_is_released(target, tmdb)
-            ):
+            if not tmdb.configured:
                 return TargetSearchOutcome(target=target, deferred=True)
+            details = await tmdb.details(target.media_type.value, target.tmdb_id)
+            if target.media_type == MediaType.movie and not tmdb._movie_is_available(
+                str(details.get("release_date") or ""), today=date.today()
+            ):
+                return TargetSearchOutcome(
+                    target=target, deferred=True, tmdb_details=details
+                )
+            expected_episodes = (
+                aired_episode_count(details)
+                if target.media_type == MediaType.tv
+                else 0
+            )
             invalid_urls: set[str] = set()
 
             async def inspect(candidate: SearchCandidate):
@@ -305,7 +317,13 @@ async def _search_and_verify_target(
                         videos = await quark.list_share_video_files(
                             Source(share_url=candidate.share_url)
                         )
-                        return (candidate, videos) if videos else None
+                        if not videos:
+                            return None
+                        episodes = {
+                            episode_numbers(video["relative_path"], index)
+                            for index, video in enumerate(videos, start=1)
+                        }
+                        return candidate, videos, len(episodes)
                     except Exception as exc:
                         if is_permanent_source_error(exc):
                             invalid_urls.add(candidate.share_url)
@@ -315,16 +333,25 @@ async def _search_and_verify_target(
                 chunk = candidates[: max(1, candidates_per_target)]
                 tasks = [asyncio.create_task(inspect(row)) for row in chunk]
                 try:
-                    for completed in asyncio.as_completed(tasks):
-                        verified = await completed
-                        if verified:
-                            return verified
+                    inspected = [
+                        row
+                        for row in await asyncio.gather(*tasks)
+                        if row is not None
+                    ]
                 finally:
                     for task in tasks:
                         if not task.done():
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
-                return None
+                complete = [
+                    row
+                    for row in inspected
+                    if not expected_episodes or row[2] >= expected_episodes
+                ]
+                if not complete:
+                    return None
+                candidate, videos, _ = max(complete, key=lambda row: row[2])
+                return candidate, videos
 
             local_verified = await verify(local_candidates) if local_candidates else None
             if local_verified:
@@ -333,6 +360,8 @@ async def _search_and_verify_target(
                     verified=local_verified,
                     invalid_urls=invalid_urls,
                     used_local_index=True,
+                    tmdb_details=details,
+                    expected_episodes=expected_episodes,
                 )
 
             # Local miss or stale local candidates: query sources once, then cache them.
@@ -344,6 +373,8 @@ async def _search_and_verify_target(
                 discovered=remote_candidates,
                 invalid_urls=invalid_urls,
                 remote_searched=True,
+                tmdb_details=details,
+                expected_episodes=expected_episodes,
             )
         except Exception as exc:
             return TargetSearchOutcome(target=target, error=exc)
@@ -402,7 +433,12 @@ async def supplement_catalog(
     async def load_targets(media_type: MediaType, count: int) -> list[CatalogTarget]:
         query = (
             select(CatalogTarget)
-            .where(*eligible, CatalogTarget.media_type == media_type)
+            .where(
+                *eligible,
+                CatalogTarget.media_type == media_type,
+                ~CatalogTarget.title.ilike("%短剧%"),
+                ~CatalogTarget.title.ilike("%short%drama%"),
+            )
             .order_by(
                 case(
                     (CatalogTarget.source.in_(["douban_hot", "tmdb_trending"]), 0),
@@ -468,16 +504,22 @@ async def supplement_catalog(
     )
 
     # AsyncSession is deliberately mutated serially after all network work.
+    discovered_candidates = [
+        candidate
+        for outcome in outcomes
+        for candidate in outcome.discovered
+    ]
+    invalid_urls = {
+        share_url
+        for outcome in outcomes
+        for share_url in outcome.invalid_urls
+    }
+    result.indexed += await store_candidates(session, discovered_candidates)
+    result.invalidated += await mark_index_invalid(session, invalid_urls)
     for outcome in outcomes:
         target = outcome.target
         if outcome.remote_searched:
             result.remote_searches += 1
-        if outcome.discovered:
-            result.indexed += await store_candidates(session, outcome.discovered)
-        if outcome.invalid_urls:
-            result.invalidated += await mark_index_invalid(
-                session, outcome.invalid_urls
-            )
         if outcome.deferred:
             target.status = CatalogTargetStatus.pending
             target.next_search_at = now + timedelta(days=7)
@@ -543,12 +585,15 @@ async def supplement_catalog(
                 )
                 session.add(item)
                 await session.flush()
+            if outcome.tmdb_details:
+                apply_tmdb_details(item, outcome.tmdb_details)
             has_verified_source = (
                 await session.execute(
                     select(MediaSource.id)
                     .join(MediaFile, MediaFile.id == MediaSource.media_file_id)
                     .where(
                         MediaFile.media_item_id == item.id,
+                        MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
                         MediaSource.status == SourceStatus.available,
                         MediaSource.share_file_id.is_not(None),
                     )
@@ -585,10 +630,19 @@ async def supplement_catalog(
                     media_source,
                     videos,
                 )
+            try:
+                item_metadata = json.loads(item.extra_meta or "{}")
+            except (TypeError, ValueError):
+                item_metadata = {}
+            item_metadata["publishable"] = True
+            item.extra_meta = json.dumps(
+                item_metadata, ensure_ascii=False, separators=(",", ":")
+            )
             target.status = CatalogTargetStatus.matched
             target.matched_media_item_id = item.id
             target.next_search_at = None
             result.matched += 1
+            result.media_item_ids.add(item.id)
             failures.resolve("resource", f"catalog_target:{target.id}")
         except Exception as exc:
             target.status = CatalogTargetStatus.not_found

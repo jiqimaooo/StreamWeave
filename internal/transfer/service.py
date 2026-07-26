@@ -47,7 +47,12 @@ class TransferService:
         self.lock = TransferLock(redis)
         self.failures = FailureRegistry(self.settings)
 
-    async def get_ready_copy(self, media_file_id: str) -> PersonalCopy | None:
+    async def get_ready_copy(
+        self,
+        media_file_id: str,
+        *,
+        verify: bool = True,
+    ) -> PersonalCopy | None:
         result = await self.session.execute(
             select(PersonalCopy)
             .where(
@@ -59,6 +64,8 @@ class TransferService:
         copy = result.scalars().first()
         if not copy:
             return None
+        if not verify:
+            return copy
         personal = await self.adapter.get_personal_file(None, copy.quark_file_id)
         if not personal.exists:
             copy.status = CopyStatus.missing
@@ -74,9 +81,13 @@ class TransferService:
         media_file_id: str,
         *,
         wait: bool = True,
+        verify_existing: bool = True,
     ) -> tuple[PersonalCopy | None, TransferJob | None, str | None]:
         """Ensure personal copy exists. Returns (copy, job, error)."""
-        existing = await self.get_ready_copy(media_file_id)
+        existing = await self.get_ready_copy(
+            media_file_id,
+            verify=verify_existing,
+        )
         if existing:
             self.failures.resolve("resource", f"media_file:{media_file_id}")
             return existing, None, None
@@ -85,7 +96,10 @@ class TransferService:
         if not acquired:
             # Another worker is transferring — wait for copy
             if wait:
-                copy = await self._wait_for_copy(media_file_id)
+                copy = await self._wait_for_copy(
+                    media_file_id,
+                    verify_existing=verify_existing,
+                )
                 if copy:
                     return copy, None, None
                 return None, None, "transfer_in_progress_timeout"
@@ -93,7 +107,10 @@ class TransferService:
 
         try:
             # Double-check after lock
-            existing = await self.get_ready_copy(media_file_id)
+            existing = await self.get_ready_copy(
+                media_file_id,
+                verify=verify_existing,
+            )
             if existing:
                 return existing, None, None
 
@@ -106,7 +123,10 @@ class TransferService:
                 await self.session.commit()
             except IntegrityError:
                 await self.session.rollback()
-                existing = await self.get_ready_copy(media_file_id)
+                existing = await self.get_ready_copy(
+                    media_file_id,
+                    verify=verify_existing,
+                )
                 if existing:
                     logger.warning(
                         "Ready copy already committed media_file_id=%s; reusing it",
@@ -115,16 +135,27 @@ class TransferService:
                     return existing, None, None
                 raise
             if job.status == JobStatus.success and job.target_file_id:
-                copy = await self.get_ready_copy(media_file_id)
+                copy = await self.get_ready_copy(
+                    media_file_id,
+                    verify=verify_existing,
+                )
                 return copy, job, None
             return None, job, job.error_message or "transfer_failed"
         finally:
             await self.lock.release(media_file_id)
 
-    async def _wait_for_copy(self, media_file_id: str) -> PersonalCopy | None:
+    async def _wait_for_copy(
+        self,
+        media_file_id: str,
+        *,
+        verify_existing: bool = True,
+    ) -> PersonalCopy | None:
         deadline = asyncio.get_event_loop().time() + self.settings.transfer_wait_timeout
         while asyncio.get_event_loop().time() < deadline:
-            copy = await self.get_ready_copy(media_file_id)
+            copy = await self.get_ready_copy(
+                media_file_id,
+                verify=verify_existing,
+            )
             if copy:
                 return copy
             await asyncio.sleep(self.settings.transfer_poll_interval)

@@ -193,12 +193,23 @@ async def test_hybrid_search_uses_local_candidate_and_keeps_strm_path(session):
             },
         )
 
+    def tmdb_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": item.tmdb_id,
+                "name": item.title,
+                "status": "Ended",
+                "number_of_episodes": 1,
+            },
+        )
+
     result = await supplement_catalog(
         session,
         settings,
         LocalOnlyClient(settings),
         DirectQuarkAdapter(settings, transport=httpx.MockTransport(quark_handler)),
-        TMDBClient(settings),
+        TMDBClient(settings, httpx.MockTransport(tmdb_handler)),
         limit=1,
     )
     assert result.matched == 1

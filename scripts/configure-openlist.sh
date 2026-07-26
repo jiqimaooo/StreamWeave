@@ -36,7 +36,7 @@ done
 if [[ -z "$OPENLIST_PASSWORD" ]]; then
   echo ""
   echo "OPENLIST_PASSWORD is empty."
-  echo "1) Run: docker logs qm-openlist 2>&1 | grep -i password"
+  echo "1) Run: docker logs sw-openlist 2>&1 | grep -i password"
   echo "2) Put the initial admin password into .env as OPENLIST_PASSWORD"
   echo "3) Re-run this script"
   echo ""

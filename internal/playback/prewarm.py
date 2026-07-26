@@ -1,0 +1,307 @@
+"""Background prewarming for the episode following a successful playback."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+import re
+
+import httpx
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from internal.common.logging import get_logger
+from internal.config.runtime import get_effective_settings
+from internal.config.settings import Settings
+from internal.db.base import get_session_factory
+from internal.db.models import ItemStatus, MediaEpisode, MediaFile, MediaItem
+from internal.transfer.service import TransferService
+
+logger = get_logger(__name__)
+
+_scheduled: set[str] = set()
+_suppress_scheduling: set[str] = set()
+_tasks: set[asyncio.Task] = set()
+
+
+@dataclass
+class NextEpisode:
+    media_file_id: str
+    episode_id: str
+    title: str
+    logical_path: str | None
+    season_number: int
+    episode_number: int
+
+
+async def find_next_episode(
+    session: AsyncSession,
+    media_file_id: str,
+) -> NextEpisode | None:
+    current = (
+        await session.execute(
+            select(MediaFile, MediaEpisode)
+            .join(MediaEpisode, MediaFile.episode_id == MediaEpisode.id)
+            .where(MediaFile.id == media_file_id)
+        )
+    ).one_or_none()
+    if current is None:
+        return None
+
+    _, current_episode = current
+    next_row = (
+        await session.execute(
+            select(MediaFile, MediaEpisode, MediaItem)
+            .join(MediaEpisode, MediaFile.episode_id == MediaEpisode.id)
+            .join(MediaItem, MediaFile.media_item_id == MediaItem.id)
+            .where(
+                MediaEpisode.media_item_id == current_episode.media_item_id,
+                MediaFile.status == ItemStatus.active,
+                or_(
+                    MediaEpisode.season_number > current_episode.season_number,
+                    and_(
+                        MediaEpisode.season_number == current_episode.season_number,
+                        MediaEpisode.episode_number > current_episode.episode_number,
+                    ),
+                ),
+            )
+            .order_by(
+                MediaEpisode.season_number,
+                MediaEpisode.episode_number,
+                MediaFile.created_at,
+            )
+            .limit(1)
+        )
+    ).one_or_none()
+    if next_row is None:
+        return None
+
+    media_file, episode, item = next_row
+    return NextEpisode(
+        media_file_id=media_file.id,
+        episode_id=episode.id,
+        title=item.title,
+        logical_path=media_file.logical_path,
+        season_number=episode.season_number,
+        episode_number=episode.episode_number,
+    )
+
+
+async def _published_media_file_id(
+    session: AsyncSession,
+    settings: Settings,
+    episode: NextEpisode,
+) -> str:
+    """Return the media id currently published in the episode's STRM file."""
+    if not episode.logical_path:
+        return episode.media_file_id
+    try:
+        root = Path(settings.media_library_path).expanduser().resolve()
+        path = (root / episode.logical_path).resolve()
+        if not path.is_relative_to(root):
+            return episode.media_file_id
+        match = re.search(
+            r"/api/v1/play/([^/?#\s]+)",
+            path.read_text(encoding="utf-8"),
+        )
+    except (OSError, UnicodeError):
+        return episode.media_file_id
+    if match is None:
+        return episode.media_file_id
+
+    published_id = match.group(1)
+    belongs_to_episode = (
+        await session.execute(
+            select(MediaFile.id).where(
+                MediaFile.id == published_id,
+                MediaFile.episode_id == episode.episode_id,
+            )
+        )
+    ).scalar_one_or_none()
+    return belongs_to_episode or episode.media_file_id
+
+
+async def _warm_jellyfin(
+    settings: Settings,
+    episode: NextEpisode,
+    *,
+    transport=None,
+) -> bool:
+    if not settings.emby_url or not settings.emby_api_key:
+        return True
+    if not episode.logical_path:
+        return False
+
+    base_url = settings.emby_url.rstrip("/")
+    expected_path = f"/media/{episode.logical_path.lstrip('/')}"
+    headers = {
+        "X-Emby-Token": settings.emby_api_key,
+        "Accept": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=60, transport=transport) as client:
+        users_response = await client.get(f"{base_url}/Users", headers=headers)
+        users_response.raise_for_status()
+        users = users_response.json()
+        if not users:
+            return False
+
+        items_response = await client.get(
+            f"{base_url}/Items",
+            headers=headers,
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": "Episode",
+                "SearchTerm": episode.title,
+                "Fields": "Path,MediaStreams",
+                "Limit": 200,
+            },
+        )
+        items_response.raise_for_status()
+        item = next(
+            (
+                row
+                for row in (items_response.json().get("Items") or [])
+                if row.get("Path") == expected_path
+            ),
+            None,
+        )
+        if item is None:
+            logger.warning(
+                "Next episode is not available in Jellyfin media_file_id=%s path=%s",
+                episode.media_file_id,
+                expected_path,
+            )
+            return False
+        if item.get("MediaStreams"):
+            return True
+
+        playback_response = await client.get(
+            f"{base_url}/Items/{item['Id']}/PlaybackInfo",
+            headers=headers,
+            params={"UserId": users[0]["Id"]},
+        )
+        playback_response.raise_for_status()
+        media_sources = playback_response.json().get("MediaSources") or []
+        return bool(media_sources and media_sources[0].get("MediaStreams"))
+
+
+async def prewarm_next_episode(
+    media_file_id: str,
+    *,
+    session: AsyncSession | None = None,
+    redis=None,
+    settings: Settings | None = None,
+    jellyfin_transport=None,
+) -> bool:
+    owns_session = session is None
+    if session is None:
+        session = get_session_factory()()
+
+    redis_client = redis
+    owns_redis = False
+    try:
+        if settings is None:
+            settings = await get_effective_settings(session)
+        episode = await find_next_episode(session, media_file_id)
+        if episode is None:
+            return True
+        episode.media_file_id = await _published_media_file_id(
+            session,
+            settings,
+            episode,
+        )
+
+        if redis_client is None:
+            try:
+                import redis.asyncio as redis_async
+
+                redis_client = redis_async.from_url(
+                    settings.redis_url,
+                    decode_responses=True,
+                )
+                await redis_client.ping()
+                owns_redis = True
+            except Exception:  # noqa: BLE001
+                if redis_client is not None:
+                    await redis_client.aclose()
+                redis_client = None
+                owns_redis = False
+
+        service = TransferService(session, redis=redis_client, settings=settings)
+        copy, _, error = await service.ensure_transferred(
+            episode.media_file_id,
+            wait=True,
+            verify_existing=False,
+        )
+        await session.commit()
+        if copy is None:
+            logger.warning(
+                "Next episode transfer prewarm failed media_file_id=%s error=%s",
+                episode.media_file_id,
+                error,
+            )
+            return False
+
+        _suppress_scheduling.add(episode.media_file_id)
+        try:
+            jellyfin_ready = await _warm_jellyfin(
+                settings,
+                episode,
+                transport=jellyfin_transport,
+            )
+        finally:
+            _suppress_scheduling.discard(episode.media_file_id)
+        if not jellyfin_ready:
+            return False
+
+        logger.info(
+            "Next episode prewarm completed current_media_file_id=%s "
+            "next_media_file_id=%s episode=S%02dE%02d",
+            media_file_id,
+            episode.media_file_id,
+            episode.season_number,
+            episode.episode_number,
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        await session.rollback()
+        logger.exception(
+            "Next episode prewarm failed current_media_file_id=%s",
+            media_file_id,
+        )
+        return False
+    finally:
+        if owns_redis and redis_client is not None:
+            await redis_client.aclose()
+        if owns_session:
+            await session.close()
+
+
+async def _delayed_prewarm(media_file_id: str) -> bool:
+    await asyncio.sleep(10)
+    return await prewarm_next_episode(media_file_id)
+
+
+def schedule_next_episode_prewarm(media_file_id: str) -> None:
+    if media_file_id in _scheduled or _suppress_scheduling:
+        return
+    _scheduled.add(media_file_id)
+    task = asyncio.create_task(_delayed_prewarm(media_file_id))
+    _tasks.add(task)
+
+    def done(completed: asyncio.Task) -> None:
+        _tasks.discard(completed)
+        try:
+            if not completed.result():
+                _scheduled.discard(media_file_id)
+        except asyncio.CancelledError:
+            _scheduled.discard(media_file_id)
+        except Exception:  # noqa: BLE001
+            _scheduled.discard(media_file_id)
+            logger.exception(
+                "Next episode prewarm task crashed current_media_file_id=%s",
+                media_file_id,
+            )
+
+    task.add_done_callback(done)

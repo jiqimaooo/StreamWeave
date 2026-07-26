@@ -116,3 +116,40 @@ async def test_douban_libraries_are_ordered_first_for_each_user():
     assert posted[0]["OrderedViews"] == [
         "hot-tv", "hot-movie", "movies", "shows",
     ]
+
+
+@pytest.mark.asyncio
+async def test_region_paths_replace_parent_without_triggering_each_change(tmp_path):
+    movie = tmp_path / "STRM" / "电影" / "中国" / "测试电影"
+    movie.mkdir(parents=True)
+    (movie / "测试电影.strm").write_text("http://example.test/play")
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path, dict(request.url.params)))
+        if request.url.path == "/ScheduledTasks":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/Library/VirtualFolders":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "Name": "电影",
+                        "Locations": ["/media/STRM/电影"],
+                    }
+                ],
+            )
+        if request.url.path == "/Library/VirtualFolders/Paths":
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    settings = _settings().model_copy(update={"media_library_path": tmp_path})
+    result = await EmbyClient(
+        settings, transport=httpx.MockTransport(handler)
+    ).sync_region_paths()
+
+    assert result == {"ok": True, "ready": True, "added": 1, "removed": 1}
+    assert requests[-2][0] == "POST"
+    assert requests[-1][0] == "DELETE"
+    assert requests[-2][2]["refreshLibrary"] == "false"
+    assert requests[-1][2]["refreshLibrary"] == "false"

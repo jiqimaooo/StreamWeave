@@ -34,6 +34,7 @@ os.environ["QUARK_ADAPTER_MODE"] = "mock"
 os.environ["TRANSFER_WAIT_TIMEOUT"] = "10"
 os.environ["TRANSFER_POLL_INTERVAL"] = "0.1"
 os.environ["PLAY_URL_CACHE_TTL"] = "60"
+os.environ["PLAYBACK_MODE"] = "redirect"
 
 from internal.config.settings import get_settings
 

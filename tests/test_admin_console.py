@@ -59,15 +59,20 @@ async def test_settings_secrets_are_encrypted_and_not_returned(
 async def test_task_commands_are_persistent(client, auth_headers, session):
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     assert listed.status_code == 200
-    assert len(listed.json()) == 5
+    assert len(listed.json()) == 7
     assert all(row["key"] != "quark_share_expand" for row in listed.json())
+    cleanup = next(row for row in listed.json() if row["key"] == "catalog_cleanup")
+    assert cleanup["label"] == "全库孤儿清理"
     supplement = next(row for row in listed.json() if row["key"] == "catalog_supplement")
     assert supplement["catalog"] == {
         "total": 0,
         "matched": 0,
         "pending": 0,
+        "not_found": 0,
+        "processed": 0,
         "ready": 0,
         "unresolved_shares": 0,
+        "waiting_retry": 0,
     }
     paused = await client.post(
         "/api/v1/tasks/catalog_supplement/pause", headers=auth_headers

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -9,11 +11,13 @@ from sqlalchemy import select
 from adapters.quark.direct import DirectQuarkAdapter
 from apps.api.deps import CurrentAdmin, DbSession
 from internal.config.runtime import EDITABLE_KEYS, SECRET_KEYS, get_effective_settings
-from internal.db.models import SystemSetting
+from internal.db.models import CopyStatus, PersonalCopy, SystemSetting
 from internal.emby.client import EmbyClient
 from internal.monitoring import add_event
 from internal.openlist.client import OpenListClient
 from internal.security.auth import encrypt_secret
+
+logger = logging.getLogger("streamweave.settings")
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -48,6 +52,7 @@ class SettingsPatch(BaseModel):
 class ValidateRequest(BaseModel):
     target: Literal["quark", "tmdb", "emby", "openlist"]
     values: dict[str, Any] = {}
+
 
 
 def _public_value(key: str, value: Any) -> dict[str, Any]:
@@ -117,8 +122,48 @@ async def validate_settings(payload: ValidateRequest, db: DbSession, admin: Curr
             result = await OpenListClient(candidate_settings).ping()
             return {"ok": result.ok, "message": result.message}
         if payload.target == "quark":
-            info = await DirectQuarkAdapter(candidate_settings).get_account_info()
-            return {"ok": True, "message": f"已连接：{info.nickname or '夸克账号'}"}
+            adapter = DirectQuarkAdapter(candidate_settings)
+            try:
+                info = await adapter.get_account_info()
+                copy = (
+                    await db.execute(
+                        select(PersonalCopy)
+                        .where(PersonalCopy.status == CopyStatus.ready)
+                        .order_by(PersonalCopy.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if copy is None:
+                    return {
+                        "ok": True,
+                        "message": (
+                            f"账号连接正常：{info.nickname or '夸克账号'}；"
+                            "暂无已转存文件，未验证播放授权"
+                        ),
+                    }
+                play = await adapter.get_playback_url(None, copy.quark_file_id)
+                headers = {**play.headers, "Range": "bytes=0-0"}
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(20, connect=10),
+                    follow_redirects=True,
+                ) as client:
+                    async with client.stream(
+                        "GET", play.url, headers=headers
+                    ) as response:
+                        if response.status_code not in {200, 206}:
+                            return {
+                                "ok": False,
+                                "message": (
+                                    "账号接口可连接，但播放授权验证失败"
+                                    f"（HTTP {response.status_code}）"
+                                ),
+                            }
+                return {
+                    "ok": True,
+                    "message": f"账号与播放授权正常：{info.nickname or '夸克账号'}",
+                }
+            finally:
+                await adapter.aclose()
         from internal.discovery.douban import DoubanClient
         from internal.discovery.tmdb import TMDBClient
         client = TMDBClient(candidate_settings)

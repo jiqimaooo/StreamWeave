@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from time import monotonic
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,18 +39,31 @@ class ResolveResult:
     upstream_headers: dict[str, str] | None = None
 
 
+@dataclass
+class _CachedPlaybackSession:
+    location: str
+    headers: dict[str, str]
+    expires_at: float
+
+
 class PlaybackResolver:
     def __init__(
         self,
         session: AsyncSession,
         redis=None,
         settings: Settings | None = None,
+        playback_cache: dict[str, _CachedPlaybackSession] | None = None,
     ):
         self.session = session
         self.redis = redis
         self.settings = settings or get_settings()
         self.transfer = TransferService(session, redis=redis, settings=self.settings)
         self.adapter = get_quark_adapter(self.settings)
+        self.playback_cache = playback_cache
+
+    def invalidate_playback_cache(self, media_file_id: str) -> None:
+        if self.playback_cache is not None:
+            self.playback_cache.pop(media_file_id, None)
 
     async def resolve(
         self,
@@ -60,6 +74,24 @@ class PlaybackResolver:
         if not verify_play_token(token):
             await self._log(media_file_id, None, PlaybackStatus.failed, client_ip, "invalid token")
             return ResolveResult(status_code=401, detail="Invalid play token")
+
+        if self.settings.playback_mode == "proxy" and self.playback_cache is not None:
+            now = monotonic()
+            expired_keys = [
+                key
+                for key, entry in self.playback_cache.items()
+                if entry.expires_at <= now
+            ]
+            for key in expired_keys:
+                self.playback_cache.pop(key, None)
+            cached = self.playback_cache.get(media_file_id)
+            if cached:
+                return ResolveResult(
+                    status_code=302,
+                    location=cached.location,
+                    mode="proxy",
+                    upstream_headers=dict(cached.headers),
+                )
 
         result = await self.session.execute(
             select(MediaFile)
@@ -89,7 +121,11 @@ class PlaybackResolver:
             except Exception:  # noqa: BLE001
                 pass
 
-        copy, job, err = await self.transfer.ensure_transferred(media_file_id, wait=True)
+        copy, job, err = await self.transfer.ensure_transferred(
+            media_file_id,
+            wait=True,
+            verify_existing=False,
+        )
         job_id = job.id if job else None
 
         if err == "transfer_in_progress_timeout" or err == "transfer_in_progress":
@@ -116,7 +152,9 @@ class PlaybackResolver:
                 copy.status = CopyStatus.missing
                 await self.session.flush()
                 replacement, retry_job, retry_error = await self.transfer.ensure_transferred(
-                    media_file_id, wait=True
+                    media_file_id,
+                    wait=True,
+                    verify_existing=False,
                 )
                 if replacement:
                     try:
@@ -146,6 +184,16 @@ class PlaybackResolver:
                 )
             except Exception:  # noqa: BLE001
                 pass
+        elif self.playback_cache is not None and self.settings.playback_mode == "proxy":
+            cache_ttl = min(
+                self.settings.play_url_cache_ttl,
+                max(play.expires_in - 30, 1),
+            )
+            self.playback_cache[media_file_id] = _CachedPlaybackSession(
+                location=play.url,
+                headers=dict(play.headers),
+                expires_at=monotonic() + cache_ttl,
+            )
 
         await self._log(media_file_id, job_id, PlaybackStatus.redirect, client_ip, "ok")
         # Do not log full play URL query params

@@ -37,7 +37,7 @@ echo ""
 echo "==> Check WebDAV PROPFIND (official path /dav/)"
 echo "    URL: $WEBDAV_URL"
 if [[ -n "$WEBDAV_PASS" ]]; then
-  CODE=$(curl -s -o /tmp/qm-webdav-check.xml -w "%{http_code}" \
+  CODE=$(curl -s -o /tmp/sw-webdav-check.xml -w "%{http_code}" \
     -u "$WEBDAV_USER:$WEBDAV_PASS" \
     -X PROPFIND \
     -H "Depth: 1" \
@@ -45,7 +45,7 @@ if [[ -n "$WEBDAV_PASS" ]]; then
   echo "    HTTP $CODE"
   if [[ "$CODE" == "207" || "$CODE" == "200" ]]; then
     echo "    WebDAV OK"
-    head -c 400 /tmp/qm-webdav-check.xml 2>/dev/null; echo
+    head -c 400 /tmp/sw-webdav-check.xml 2>/dev/null; echo
   else
     echo "    WebDAV failed (auth or storage not configured yet)"
   fi

@@ -3,6 +3,8 @@
 .venv
 .pytest_cache
 .pytest_tmp
+.codex-backups
+.deployment-backups
 **/__pycache__
 **/*.pyc
 apps/web/node_modules

@@ -107,7 +107,7 @@ async def test_oversized_share_is_marked_invalid(session):
 
 
 @pytest.mark.asyncio
-async def test_short_drama_share_splits_top_level_show_folders(session):
+async def test_disabled_short_drama_share_stays_as_one_show(session):
     item = MediaItem(
         id="short-batch",
         media_type=MediaType.tv,
@@ -129,6 +129,6 @@ async def test_short_drama_share_splits_top_level_show_folders(session):
 
     assert result.items_expanded == 1
     shows = (await session.execute(select(MediaItem).order_by(MediaItem.title))).scalars().all()
-    assert [show.title for show in shows] == ["第一部短剧", "第二部短剧"]
+    assert [show.title for show in shows] == ["今日短剧汇总"]
     files = (await session.execute(select(MediaFile))).scalars().all()
     assert {row.media_item_id for row in files} == {show.id for show in shows}

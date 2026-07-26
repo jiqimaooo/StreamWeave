@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import time
+from http.cookies import SimpleCookie
 from typing import Any
 from urllib.parse import urlparse
 
@@ -49,6 +50,30 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             raise RuntimeError("QUARK_COOKIE is required for direct mode")
         self.transport = transport
         self._tasks: dict[str, tuple[str, str]] = {}
+        self._shared_client: httpx.AsyncClient | None = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._shared_client is None:
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": self.USER_AGENT,
+                "Referer": "https://pan.quark.cn/",
+            }
+            if self.authenticated:
+                headers["Cookie"] = self.settings.quark_cookie
+            self._shared_client = httpx.AsyncClient(
+                headers=headers,
+                timeout=httpx.Timeout(30, connect=10),
+                follow_redirects=True,
+                transport=self.transport,
+                limits=httpx.Limits(max_connections=200, max_keepalive_connections=100),
+            )
+        return self._shared_client
+
+    async def aclose(self) -> None:
+        if self._shared_client is not None:
+            await self._shared_client.aclose()
+            self._shared_client = None
 
     def _client(self) -> httpx.AsyncClient:
         headers = {
@@ -95,10 +120,10 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         return not minimum or not size or size >= minimum
 
     async def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
-        async with self._client() as client:
-            response = await client.request(method, f"{self.BASE}{path}", **kwargs)
-            response.raise_for_status()
-            data = response.json()
+        client = await self._get_client()
+        response = await client.request(method, f"{self.BASE}{path}", **kwargs)
+        response.raise_for_status()
+        data = response.json()
         if data.get("code", 0) != 0:
             raise RuntimeError(data.get("message") or "Quark request failed")
         return data
@@ -350,17 +375,33 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             target_path=path,
         )
 
-    async def _download_data(self, file_id: str) -> dict[str, Any]:
-        return await self._request(
-            "POST",
-            "/1/clouddrive/file/download",
+    async def _download_data(self, file_id: str) -> tuple[dict[str, Any], str]:
+        client = await self._get_client()
+        response = await client.post(
+            f"{self.BASE}/1/clouddrive/file/download",
             params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
             json={"fids": [file_id]},
         )
+        response.raise_for_status()
+        data = response.json()
+        if data.get("code", 0) != 0:
+            raise RuntimeError(data.get("message") or "Quark request failed")
+
+        # The download endpoint refreshes __puus for the returned CDN URL.
+        # Forward that refreshed value instead of the long-lived account
+        # cookie alone, otherwise the CDN rejects the URL as auth expired.
+        cookie = SimpleCookie()
+        cookie.load(self.settings.quark_cookie)
+        for name, value in response.cookies.items():
+            cookie[name] = value
+        playback_cookie = "; ".join(
+            f"{name}={morsel.value}" for name, morsel in cookie.items()
+        )
+        return data, playback_cookie
 
     async def get_personal_file(self, ctx: Any, file_id: str) -> PersonalFile:
         try:
-            data = await self._download_data(file_id)
+            data, _ = await self._download_data(file_id)
             row = (data.get("data") or [])[0]
             return PersonalFile(
                 file_id=file_id,
@@ -373,7 +414,7 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             return PersonalFile(file_id=file_id, name="", path="", exists=False)
 
     async def get_playback_url(self, ctx: Any, file_id: str) -> PlaybackURL:
-        data = await self._download_data(file_id)
+        data, playback_cookie = await self._download_data(file_id)
         row = (data.get("data") or [])[0]
         url = row.get("download_url")
         if not url or urlparse(url).scheme not in {"http", "https"}:
@@ -383,7 +424,7 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             expires_in=300,
             content_type="video/mp4",
             headers={
-                "Cookie": self.settings.quark_cookie,
+                "Cookie": playback_cookie,
                 "Referer": "https://pan.quark.cn/",
                 "User-Agent": self.USER_AGENT,
             },

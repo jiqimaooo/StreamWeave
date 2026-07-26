@@ -84,12 +84,16 @@ async def list_tasks(db: DbSession, admin: CurrentAdmin):
         ).scalar()
         or 0
     )
+    processed = counts.get("matched", 0) + counts.get("not_found", 0)
     catalog = {
         "total": sum(counts.values()),
         "matched": counts.get("matched", 0),
-        "pending": counts.get("pending", 0) + counts.get("not_found", 0),
+        "pending": counts.get("pending", 0),
+        "not_found": counts.get("not_found", 0),
+        "processed": processed,
         "ready": ready,
         "unresolved_shares": unresolved_shares,
+        "waiting_retry": max(0, (counts.get("pending", 0) + counts.get("not_found", 0)) - ready),
     }
     return [
         _serialize(by_key[key], catalog if key == "catalog_supplement" else None)

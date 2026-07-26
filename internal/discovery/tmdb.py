@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import asyncio
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -17,6 +19,107 @@ from internal.db.models import MediaItem, MediaType
 
 def _key(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())
+
+
+REGION_BY_COUNTRY = {
+    "CN": "中国",
+    "HK": "中国",
+    "TW": "中国",
+    "US": "美国",
+    "JP": "日本",
+    "KR": "韩国",
+    "GB": "英国",
+    "FR": "法国",
+    "DE": "德国",
+    "IN": "印度",
+    "TH": "泰国",
+    "CA": "加拿大",
+    "AU": "澳大利亚",
+    "ES": "西班牙",
+    "IT": "意大利",
+    "RU": "俄罗斯",
+}
+
+
+def tmdb_image_url(path: str | None, size: str = "original") -> str | None:
+    if not path:
+        return None
+    if path.startswith(("http://", "https://")):
+        return path
+    return f"https://image.tmdb.org/t/p/{size}/{path.lstrip('/')}"
+
+
+def aired_episode_count(details: dict) -> int:
+    """Count episodes that should exist now, excluding specials and future episodes."""
+    if str(details.get("status") or "").lower() in {"ended", "canceled"}:
+        return int(details.get("number_of_episodes") or 0)
+    last = details.get("last_episode_to_air") or {}
+    current_season = int(last.get("season_number") or 0)
+    current_episode = int(last.get("episode_number") or 0)
+    if current_season <= 0:
+        return 0
+    completed = sum(
+        int(season.get("episode_count") or 0)
+        for season in (details.get("seasons") or [])
+        if 0 < int(season.get("season_number") or 0) < current_season
+    )
+    return completed + current_episode
+
+
+def metadata_from_details(media_type: str, details: dict) -> dict:
+    countries = [
+        str(row.get("iso_3166_1") or "")
+        for row in (details.get("production_countries") or [])
+        if row.get("iso_3166_1")
+    ]
+    if media_type == "tv":
+        countries = [
+            str(code) for code in (details.get("origin_country") or []) if code
+        ] or countries
+    region = next(
+        (REGION_BY_COUNTRY[code] for code in countries if code in REGION_BY_COUNTRY),
+        "其他",
+    )
+    return {
+        "country_codes": countries,
+        "region": region,
+        "metadata_hydrated": True,
+        **(
+            {
+                "expected_episode_count": aired_episode_count(details),
+                "series_status": details.get("status"),
+            }
+            if media_type == "tv"
+            else {}
+        ),
+    }
+
+
+def apply_tmdb_details(item: MediaItem, details: dict) -> None:
+    media_type = item.media_type.value
+    item.title = (
+        details.get("title")
+        or details.get("name")
+        or item.title
+    )
+    item.original_title = (
+        details.get("original_title")
+        or details.get("original_name")
+        or item.original_title
+    )
+    item.overview = details.get("overview") or item.overview
+    item.poster_path = tmdb_image_url(details.get("poster_path")) or item.poster_path
+    item.backdrop_path = (
+        tmdb_image_url(details.get("backdrop_path")) or item.backdrop_path
+    )
+    raw_meta = {}
+    if item.extra_meta:
+        try:
+            raw_meta = json.loads(item.extra_meta)
+        except (TypeError, ValueError):
+            raw_meta = {}
+    raw_meta.update(metadata_from_details(media_type, details))
+    item.extra_meta = json.dumps(raw_meta, ensure_ascii=False, separators=(",", ":"))
 
 
 @dataclass
@@ -144,6 +247,42 @@ class TMDBClient:
             response = await client.get(f"/{media_type}/{tmdb_id}", params=params)
             response.raise_for_status()
             return response.json()
+
+    async def details_many(
+        self,
+        rows: list[tuple[str, str]],
+        *,
+        concurrency: int = 8,
+    ) -> dict[tuple[str, str], dict | Exception]:
+        """Fetch a metadata batch through one pooled client."""
+        headers = {}
+        if self.settings.tmdb_read_access_token:
+            headers["Authorization"] = f"Bearer {self.settings.tmdb_read_access_token}"
+        params = {"language": self.settings.tmdb_language}
+        if self.settings.tmdb_api_key:
+            params["api_key"] = self.settings.tmdb_api_key
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+        results: dict[tuple[str, str], dict | Exception] = {}
+        async with httpx.AsyncClient(
+            base_url=self.BASE,
+            headers=headers,
+            timeout=20,
+            transport=self.transport,
+        ) as client:
+            async def fetch(media_type: str, tmdb_id: str) -> None:
+                key = (media_type, tmdb_id)
+                try:
+                    async with semaphore:
+                        response = await client.get(
+                            f"/{media_type}/{tmdb_id}", params=params
+                        )
+                    response.raise_for_status()
+                    results[key] = response.json()
+                except Exception as exc:  # noqa: BLE001
+                    results[key] = exc
+
+            await asyncio.gather(*(fetch(*row) for row in rows))
+        return results
 
 
 async def match_trending_catalog(

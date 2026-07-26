@@ -114,12 +114,24 @@ async def test_only_verified_quark_result_creates_media(session):
             },
         )
 
+    def tmdb_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": 88,
+                "name": "测试剧",
+                "status": "Ended",
+                "number_of_episodes": 1,
+                "origin_country": ["CN"],
+            },
+        )
+
     result = await supplement_catalog(
         session,
         settings,
         IndependentSearchClient(settings, httpx.MockTransport(search_handler)),
         DirectQuarkAdapter(settings, transport=httpx.MockTransport(quark_handler)),
-        TMDBClient(settings),
+        TMDBClient(settings, httpx.MockTransport(tmdb_handler)),
         limit=1,
     )
     assert result.matched == 1

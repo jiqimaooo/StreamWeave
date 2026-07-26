@@ -61,6 +61,7 @@ async def lifespan(app: FastAPI):
     app_settings.logs_path.mkdir(parents=True, exist_ok=True)
     await init_db()
     await ensure_admin()
+    app.state.playback_session_cache = {}
     app.state.playback_http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(60, read=None),
         # Quark CDN range responses are not reliably reusable: a completed

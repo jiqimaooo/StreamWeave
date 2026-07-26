@@ -62,12 +62,21 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         if conn.dialect.name == "postgresql":
-            await conn.execute(
+            source_rank_exists = await conn.scalar(
                 text(
-                    "ALTER TABLE catalog_targets "
-                    "ADD COLUMN IF NOT EXISTS source_rank INTEGER"
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'catalog_targets' "
+                    "AND column_name = 'source_rank'"
                 )
             )
+            if source_rank_exists is None:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE catalog_targets "
+                        "ADD COLUMN source_rank INTEGER"
+                    )
+                )
         if conn.dialect.name in {"postgresql", "sqlite"}:
             # create_all does not add a new index to an existing table. Keep the
             # Keep the runtime schema safe for existing installations.

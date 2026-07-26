@@ -13,6 +13,8 @@ from internal.db.models import SystemEvent, TaskState
 
 TASK_LABELS = {
     "catalog_supplement": "资源补库",
+    "catalog_metadata": "元数据与剧集完整性校验",
+    "catalog_cleanup": "全库孤儿清理",
     "search_index_prefetch": "搜索索引预抓取",
     "tmdb_sync": "热门影视同步",
     "catalog_target_sync": "目标库同步",

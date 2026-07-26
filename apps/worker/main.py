@@ -14,7 +14,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import func, or_, select
+from sqlalchemy.orm import selectinload
 
 from adapters.quark.direct import DirectQuarkAdapter
 from adapters.quark.factory import get_quark_adapter
@@ -26,11 +28,15 @@ from internal.db.base import get_session_factory, init_db
 from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
+    MediaFile,
+    MediaItem,
     MediaSource,
+    MediaType,
     SourceStatus,
     TaskState,
 )
 from internal.discovery.hot_targets import sync_hot_targets
+from internal.discovery.metadata_enrichment import enrich_metadata_batch
 from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index, supplement_catalog
 from internal.discovery.tmdb import TMDBClient
 from internal.discovery.xiaoya_catalog import sync_xiaoya_targets
@@ -79,6 +85,8 @@ async def run_monitored(key: str, operation: Operation) -> dict:
             assert state is not None
             state.status = "running"
             state.phase = "正在启动"
+            state.completed = 0
+            state.total = 0
             state.last_started_at = datetime.now(timezone.utc)
             state.last_error = None
             state.run_requested = False
@@ -257,16 +265,45 @@ async def op_supplement() -> dict:
             expansion_attempted = expanded.items_scanned
             result = None
             if search_enabled:
-                result = await supplement_catalog(
-                    session, settings, search_client,
-                    DirectQuarkAdapter(settings, authenticated=False), tmdb,
-                    limit=max(1, settings.catalog_supplement_batch_size),
-                    progress_callback=progress,
-                )
+                quark = DirectQuarkAdapter(settings, authenticated=False)
+                try:
+                    result = await supplement_catalog(
+                        session, settings, search_client,
+                        quark, tmdb,
+                        limit=max(1, settings.catalog_supplement_batch_size),
+                        progress_callback=progress,
+                    )
+                finally:
+                    await quark.aclose()
             matched = result.matched if result else 0
-            if expanded.items_expanded or matched:
-                await CatalogGenerator(session, settings).generate_all()
+            # Publish catalog matches before the full filesystem generation pass.
+            # Generation can take minutes on large libraries and must not keep the
+            # whole supplement batch invisible in an open transaction.
             await session.commit()
+            if expanded.items_expanded or matched:
+                affected_item_ids = expanded.item_ids | (
+                    result.media_item_ids if result else set()
+                )
+                async with factory() as progress_session:
+                    await update_task_progress(
+                        progress_session, "catalog_supplement", status="running",
+                        phase="正在生成媒体目录",
+                        completed=current_batch_total,
+                        total=current_batch_total,
+                    )
+                    await progress_session.commit()
+                await CatalogGenerator(session, settings).generate_all(
+                    item_ids=affected_item_ids
+                )
+                async with factory() as progress_session:
+                    await update_task_progress(
+                        progress_session, "catalog_supplement", status="running",
+                        phase="正在提交本批结果",
+                        completed=current_batch_total,
+                        total=current_batch_total,
+                    )
+                    await progress_session.commit()
+                await session.commit()
             if expanded.items_expanded or matched:
                 await EmbyClient(settings).refresh_all_configured()
             target_processed = (
@@ -274,11 +311,13 @@ async def op_supplement() -> dict:
             )
             processed = expansion_attempted + target_processed
             search_errors = result.errors if result else []
+            ready_remaining = max(0, ready_total - target_processed)
+            waiting_retry = max(0, queue_total - ready_total - matched)
             return {
                 "completed": processed,
-                "total": max(current_batch_total, processed),
-                "queue_remaining": max(0, queue_total - matched)
-                + max(0, unresolved_share_total - expanded.items_expanded),
+                "total": processed + ready_remaining,
+                "queue_remaining": ready_remaining,
+                "waiting_retry": waiting_retry,
                 "ready_at_start": ready_total,
                 "success": expanded.items_expanded + matched,
                 "failed": len(expanded.errors) + len(search_errors),
@@ -307,8 +346,124 @@ async def op_emby_refresh() -> dict:
     }
 
 
+async def op_catalog_metadata() -> dict:
+    settings = await _settings()
+    tmdb = TMDBClient(settings)
+    if not tmdb.configured:
+        raise RuntimeError("TMDB credentials are not configured")
+    factory = get_session_factory()
+    async with factory() as count_session:
+        item_ids = list(
+            (
+                await count_session.execute(
+                    select(MediaItem.id)
+                    .where(
+                        MediaItem.tmdb_id.is_not(None),
+                        or_(
+                            MediaItem.extra_meta.is_(None),
+                            ~MediaItem.extra_meta.contains('"metadata_hydrated":true'),
+                            (
+                                (MediaItem.media_type == MediaType.tv)
+                                & ~MediaItem.extra_meta.contains('"series_status":"Ended"')
+                                & ~MediaItem.extra_meta.contains('"series_status":"Canceled"')
+                            ),
+                        ),
+                    )
+                    .order_by(MediaItem.id)
+                )
+            ).scalars()
+        )
+    hydrated = 0
+    incomplete = 0
+    errors: list[str] = []
+    batch_size = 100
+    for offset in range(0, len(item_ids), batch_size):
+        batch_ids = item_ids[offset : offset + batch_size]
+        async with factory() as session:
+            items = list(
+                (
+                    await session.execute(
+                        select(MediaItem)
+                        .where(MediaItem.id.in_(batch_ids))
+                        .options(
+                            selectinload(MediaItem.files).selectinload(MediaFile.sources)
+                        )
+                    )
+                ).scalars()
+            )
+            result = await enrich_metadata_batch(session, tmdb, items)
+            await session.commit()
+        hydrated += result.hydrated
+        incomplete += result.incomplete
+        errors.extend(result.errors)
+        async with factory() as progress_session:
+            await update_task_progress(
+                progress_session,
+                "catalog_metadata",
+                status="running",
+                phase=(
+                    "正在补齐元数据并校验剧集 "
+                    f"{min(offset + batch_size, len(item_ids))}/{len(item_ids)}"
+                ),
+                completed=min(offset + batch_size, len(item_ids)),
+                total=len(item_ids),
+            )
+            await progress_session.commit()
+
+    async with expand_lock:
+        async with factory() as session:
+            generated = await CatalogGenerator(session, settings).generate_all()
+            await session.commit()
+    return {
+        "completed": len(item_ids),
+        "total": len(item_ids),
+        "success": hydrated,
+        "failed": len(errors),
+        "incomplete": incomplete,
+        "generation_errors": len(generated.errors),
+        "region_paths": {
+            "ok": True,
+            "ready": False,
+            "message": "deferred until metadata-preserving library migration",
+        },
+        "refresh": {
+            "ok": True,
+            "ready": False,
+            "message": "deferred until metadata-preserving library migration",
+        },
+    }
+
+
+async def op_catalog_cleanup() -> dict:
+    settings = await _settings()
+    factory = get_session_factory()
+    async with expand_lock:
+        async with factory() as progress_session:
+            await update_task_progress(
+                progress_session,
+                "catalog_cleanup",
+                status="running",
+                phase="正在扫描全库并清理孤儿路径",
+                completed=0,
+                total=0,
+            )
+            await progress_session.commit()
+        async with factory() as session:
+            result = await CatalogGenerator(session, settings).generate_all()
+            await session.commit()
+    processed = result.movies + result.shows
+    return {
+        "completed": processed,
+        "total": processed,
+        "success": result.removed,
+        "failed": len(result.errors),
+        "removed": result.removed,
+        "strm_files": result.strm_files,
+    }
+
+
 async def sync_featured_library_order() -> None:
-    """Finish mounting and ordering featured libraries after active scans end."""
+    """Keep featured libraries ordered without changing their media paths."""
     settings = await _settings()
     client = EmbyClient(settings)
     result = await client.order_featured_libraries()
@@ -324,6 +479,8 @@ async def sync_featured_library_order() -> None:
 
 OPERATIONS: dict[str, Operation] = {
     "catalog_supplement": op_supplement,
+    "catalog_metadata": op_catalog_metadata,
+    "catalog_cleanup": op_catalog_cleanup,
     "search_index_prefetch": op_search_index,
     "tmdb_sync": op_tmdb_sync,
     "catalog_target_sync": op_target_sync,
@@ -355,6 +512,8 @@ async def schedule_monitor(scheduler: AsyncIOScheduler) -> None:
             "catalog_target_sync": max(3600, settings.catalog_target_sync_interval_hours * 3600),
             "search_index_prefetch": max(60, settings.search_index_prefetch_interval_minutes * 60),
             "emby_refresh": 6 * 3600,
+            "catalog_cleanup": 24 * 3600,
+            "catalog_metadata": 24 * 3600,
         }
         for key, seconds in desired.items():
             job = scheduler.get_job(key)
@@ -381,7 +540,24 @@ async def supplement_forever() -> None:
             state = await session.get(TaskState, "catalog_supplement")
             if state:
                 state.next_run_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+
+            # Exit when all targets have been processed (matched + not_found = total)
+            status_rows = (await session.execute(
+                select(CatalogTarget.status, func.count()).group_by(CatalogTarget.status)
+            )).all()
+            counts = {s.value: int(c) for s, c in status_rows}
+            total = sum(counts.values())
+            processed = counts.get("matched", 0) + counts.get("not_found", 0)
             await session.commit()
+
+        if processed >= total and total > 0:
+            async with factory() as session:
+                state2 = await session.get(TaskState, "catalog_supplement")
+                if state2:
+                    state2.phase = "全量处理完成，等待新目标"
+                    state2.status = "success"
+                await session.commit()
+            delay = 3600  # 全量完成后每小时检查一次是否有新目标
         await asyncio.sleep(delay)
 
 
@@ -418,10 +594,12 @@ async def main() -> None:
         coalesce=True,
     )
     scheduler.add_job(cleanup, "interval", hours=6, id="cleanup")
-    scheduler.add_job(run_scheduled, "interval", args=["tmdb_sync"], hours=max(1, base_settings.tmdb_sync_interval_hours), id="tmdb_sync")
-    scheduler.add_job(run_scheduled, "interval", args=["catalog_target_sync"], hours=max(1, base_settings.catalog_target_sync_interval_hours), id="catalog_target_sync")
+    scheduler.add_job(run_scheduled, CronTrigger(hour=6, minute=0), args=["tmdb_sync"], id="tmdb_sync")
+    scheduler.add_job(run_scheduled, "interval", args=["catalog_target_sync"], hours=168, id="catalog_target_sync")
     scheduler.add_job(run_scheduled, "interval", args=["search_index_prefetch"], minutes=max(1, base_settings.search_index_prefetch_interval_minutes), id="search_index_prefetch")
     scheduler.add_job(run_scheduled, "interval", args=["emby_refresh"], hours=6, id="emby_refresh")
+    scheduler.add_job(run_scheduled, "interval", args=["catalog_cleanup"], hours=24, id="catalog_cleanup")
+    scheduler.add_job(run_scheduled, CronTrigger(hour=4, minute=0), args=["catalog_metadata"], id="catalog_metadata")
     scheduler.start()
     logger.info("StreamWeave worker started")
     await asyncio.gather(control_loop(), schedule_monitor(scheduler), supplement_forever())
