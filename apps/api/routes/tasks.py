@@ -29,6 +29,9 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
     definition = TASK_DEFINITIONS[row.key]
+    last_error = row.last_error
+    if last_error == "worker restarted before the task completed":
+        last_error = "Worker 重启前任务尚未完成"
     return {
         "key": row.key,
         "label": row.label,
@@ -48,7 +51,7 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "failure_count": row.failure_count,
         "rate_per_hour": row.rate_per_hour,
         "eta_seconds": row.eta_seconds,
-        "last_error": row.last_error,
+        "last_error": last_error,
         "last_started_at": row.last_started_at,
         "last_finished_at": row.last_finished_at,
         "next_run_at": row.next_run_at,

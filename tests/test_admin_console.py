@@ -117,10 +117,28 @@ async def test_worker_restart_marks_stale_running_tasks_as_interrupted(session):
 
     assert state.status == "failed"
     assert state.phase == "服务重启导致任务中断，等待下次运行"
-    assert state.last_error == "worker restarted before the task completed"
+    assert state.last_error == "Worker 重启前任务尚未完成"
     assert state.last_finished_at is not None
     assert state.run_requested is False
     assert state.retry_requested is False
+
+
+@pytest.mark.asyncio
+async def test_tasks_api_translates_legacy_worker_restart_error(
+    client, auth_headers, session
+):
+    listed = await client.get("/api/v1/tasks", headers=auth_headers)
+    assert listed.status_code == 200
+    state = await session.get(TaskState, "catalog_metadata")
+    assert state is not None
+    state.last_error = "worker restarted before the task completed"
+    await session.commit()
+
+    listed = await client.get("/api/v1/tasks", headers=auth_headers)
+    metadata = next(
+        row for row in listed.json() if row["key"] == "catalog_metadata"
+    )
+    assert metadata["last_error"] == "Worker 重启前任务尚未完成"
 
 
 @pytest.mark.asyncio

@@ -250,7 +250,7 @@ async def recover_interrupted_tasks(session: AsyncSession) -> int:
     for state in states:
         state.status = "failed"
         state.phase = "服务重启导致任务中断，等待下次运行"
-        state.last_error = "worker restarted before the task completed"
+        state.last_error = "Worker 重启前任务尚未完成"
         state.last_finished_at = finished_at
         state.run_requested = False
         state.retry_requested = False

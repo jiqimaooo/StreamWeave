@@ -105,7 +105,7 @@ function TaskCard({ task }: { task: Task }) {
   };
 
   return (
-    <article className="rounded-xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+    <article className="flex h-[293px] flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
       <div className="flex items-start gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -154,12 +154,11 @@ function TaskCard({ task }: { task: Task }) {
           {cleanup && <span className="text-red-600">失败 {task.failure_count.toLocaleString()}</span>}
         </div>
         {task.catalog && (
-          <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 rounded-lg bg-slate-50 px-3 py-2 text-2xs text-slate-600">
+          <div className="mt-2 grid grid-cols-4 gap-2 rounded-lg bg-slate-50 px-3 py-2 text-center text-2xs text-slate-600">
             <span>匹配 {task.catalog.matched.toLocaleString()}</span>
             <span>未找到 {task.catalog.not_found.toLocaleString()}</span>
-            <span>待处理 {task.catalog.pending.toLocaleString()}</span>
-            <span>退避等待 {task.catalog.waiting_retry.toLocaleString()}</span>
-            <span className="col-span-2">待展开分享 {task.catalog.unresolved_shares.toLocaleString()}</span>
+            <span>待处理 {task.catalog.ready.toLocaleString()}</span>
+            <span>等待重试 {task.catalog.waiting_retry.toLocaleString()}</span>
           </div>
         )}
         <dl className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-100 pt-2.5 text-2xs">
@@ -174,7 +173,7 @@ function TaskCard({ task }: { task: Task }) {
         </dl>
       </div>
 
-      <div className="pt-3">
+      <div className="mt-auto pt-3">
         {(task.last_error || interactionError) && (
           <div className="mb-3 max-h-16 overflow-auto rounded-lg border border-red-100 bg-red-50 px-2.5 py-2 text-xs text-red-700">
             {(interactionError as Error | null)?.message || task.last_error}
