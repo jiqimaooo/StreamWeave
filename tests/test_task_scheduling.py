@@ -311,6 +311,41 @@ async def test_running_task_can_request_stop(client, auth_headers, session):
 
 
 @pytest.mark.asyncio
+async def test_manual_run_is_immediately_visible_and_can_be_cancelled(
+    client,
+    auth_headers,
+    session,
+):
+    await ensure_task_states(session)
+    state = await session.get(TaskState, "search_index_prefetch")
+    assert state is not None
+    state.status = "idle"
+    state.phase = None
+    await session.commit()
+
+    queued = await client.post(
+        "/api/v1/tasks/search_index_prefetch/run",
+        headers=auth_headers,
+    )
+
+    assert queued.status_code == 200, queued.text
+    assert queued.json()["status"] == "queued"
+    assert queued.json()["phase"] == "等待执行"
+    await session.refresh(state)
+    assert state.run_requested is True
+
+    stopped = await client.post(
+        "/api/v1/tasks/search_index_prefetch/stop",
+        headers=auth_headers,
+    )
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["status"] == "idle"
+    assert stopped.json()["phase"] == "已停止"
+    await session.refresh(state)
+    assert state.run_requested is False
+
+
+@pytest.mark.asyncio
 async def test_worker_records_cancelled_task_as_stopped(session):
     from apps.worker import main as worker
 

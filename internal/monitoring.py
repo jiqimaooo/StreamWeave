@@ -280,6 +280,9 @@ async def request_task_run(
     state = await get_task_state(session, key)
     state.cancel_requested = False
     state.run_requested = True
+    if state.status != "running":
+        state.status = "queued"
+        state.phase = "等待执行"
     if retry:
         state.retry_requested = True
         state.last_error = None
