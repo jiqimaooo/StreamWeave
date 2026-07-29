@@ -63,7 +63,7 @@ TASK_DEFINITIONS = {
         TaskDefinition(
             key="catalog_cleanup",
             label="全库孤儿清理",
-            description="失效来源先定向补搜，确认未找到后再清理孤儿文件和目录。",
+            description="失效来源先定向补搜；明确未找到或无法搜索时清理孤儿文件和目录。",
             schedule_type="daily",
             default_schedule_time="03:30",
         ),
