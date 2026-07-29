@@ -43,6 +43,17 @@ export default function DashboardPage() {
         {visible.map((category) => <Stat key={category.key} label={category.label} value={`${category.count.toLocaleString()} 部`} />)}
       </div>
 
+      <div className="mb-4">
+        <Card title="服务状态">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <ServiceRow label="OpenList" ok={data.openlist.ok} detail={data.openlist.message} />
+            <ServiceRow label="Emby" ok={data.emby.ok} detail={[data.emby.server_name, data.emby.version].filter(Boolean).join(" · ") || data.emby.message} />
+            <ServiceRow label="媒体库目录" ok={data.media_library.exists} detail={data.media_library.path} />
+            <ServiceRow label="WebDAV 挂载" ok={data.webdav_mount.has_content} detail={data.webdav_mount.path} />
+          </div>
+        </Card>
+      </div>
+
       <section aria-labelledby="scheduled-tasks-title">
         <div className="mb-3 flex items-end justify-between gap-4">
           <div>
@@ -57,17 +68,6 @@ export default function DashboardPage() {
           </div>
         )}
       </section>
-
-      <div className="mt-4">
-        <Card title="服务状态">
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <ServiceRow label="OpenList" ok={data.openlist.ok} detail={data.openlist.message} />
-            <ServiceRow label="Emby" ok={data.emby.ok} detail={[data.emby.server_name, data.emby.version].filter(Boolean).join(" · ") || data.emby.message} />
-            <ServiceRow label="媒体库目录" ok={data.media_library.exists} detail={data.media_library.path} />
-            <ServiceRow label="WebDAV 挂载" ok={data.webdav_mount.has_content} detail={data.webdav_mount.path} />
-          </div>
-        </Card>
-      </div>
     </div>
   );
 }
