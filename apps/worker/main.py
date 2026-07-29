@@ -36,6 +36,7 @@ from internal.db.models import (
     TaskState,
 )
 from internal.discovery.hot_targets import sync_hot_targets, sync_top250_targets
+from internal.discovery.anilist import sync_anime_targets
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
 from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index, supplement_catalog
 from internal.discovery.search_sources import enabled_search_channels, sync_pansou_if_due
@@ -198,6 +199,7 @@ async def op_tmdb_sync() -> dict:
         async with factory() as session:
             result = await sync_hot_targets(session, settings, client)
             top250 = await sync_top250_targets(session, settings, client)
+            anime = await sync_anime_targets(session, settings, client)
             source = (
                 "douban_hot"
                 if settings.trending_source == "douban"
@@ -212,10 +214,11 @@ async def op_tmdb_sync() -> dict:
                 status="running",
                 phase=(
                     "榜单解析完成，正在重建精选目录"
-                    f"（热门 {result.resolved} 条，Top250 {top250.resolved} 条）"
+                    f"（热门 {result.resolved} 条，Top250 {top250.resolved} 条，"
+                    f"动漫 {anime.resolved} 条）"
                 ),
-                completed=result.resolved + top250.resolved,
-                total=result.fetched + top250.fetched,
+                completed=result.resolved + top250.resolved + anime.resolved,
+                total=result.fetched + top250.fetched + anime.fetched,
             )
             await progress_session.commit()
 
@@ -256,11 +259,13 @@ async def op_tmdb_sync() -> dict:
             "tmdb_sync",
             status="running",
             phase="精选目录已重建，正在刷新媒体库",
-            completed=result.fetched + top250.fetched,
-            total=result.fetched + top250.fetched,
+            completed=result.fetched + top250.fetched + anime.fetched,
+            total=result.fetched + top250.fetched + anime.fetched,
         )
         await progress_session.commit()
-    refresh = await EmbyClient(settings).notify_media_updated(
+    emby = EmbyClient(settings)
+    anime_library = await emby.sync_anime_library_path()
+    refresh = await emby.notify_media_updated(
         generated.paths
         + [
             "STRM/豆瓣热门电影",
@@ -273,6 +278,8 @@ async def op_tmdb_sync() -> dict:
         or result.reprioritized
         or top250.created
         or top250.reprioritized
+        or anime.created
+        or anime.reprioritized
     ):
         async with factory() as wake_session:
             await request_task_run(wake_session, "catalog_supplement")
@@ -282,28 +289,40 @@ async def op_tmdb_sync() -> dict:
                 module="worker",
                 event_type="task.triggered",
                 task_key="catalog_supplement",
-                message="热门影视同步已触发资源补库",
+                message="热门影视与动漫候选同步已触发资源补库",
             )
             await wake_session.commit()
     return {
-        "completed": result.fetched + top250.fetched,
-        "total": result.fetched + top250.fetched,
+        "completed": result.fetched + top250.fetched + anime.fetched,
+        "total": result.fetched + top250.fetched + anime.fetched,
         "success": (
             result.created
             + result.reprioritized
             + top250.created
             + top250.reprioritized
+            + anime.created
+            + anime.reprioritized
         ),
-        "resolved": result.resolved + top250.resolved,
-        "created": result.created + top250.created,
-        "reprioritized": result.reprioritized + top250.reprioritized,
-        "already_matched": result.already_matched + top250.already_matched,
+        "resolved": result.resolved + top250.resolved + anime.resolved,
+        "created": result.created + top250.created + anime.created,
+        "reprioritized": result.reprioritized + top250.reprioritized + anime.reprioritized,
+        "already_matched": (
+            result.already_matched + top250.already_matched + anime.already_matched
+        ),
         "source": settings.trending_source,
         "hot_items": len(hot_item_ids),
         "top250_items": len(top250_item_ids),
+        "anime": {
+            "seasonal": anime.seasonal,
+            "classic_global": anime.classic_global,
+            "classic_cn": anime.classic_cn,
+            "migration_dry_run": anime.legacy_migration,
+            "migration_report": anime.migration_report,
+        },
         "generated": generated.strm_files,
         "removed": generated.removed,
         "refresh": refresh,
+        "anime_library": anime_library,
     }
 
 
@@ -431,10 +450,10 @@ async def op_supplement() -> dict:
             # Generation can take minutes on large libraries and must not keep the
             # whole supplement batch invisible in an open transaction.
             await session.commit()
-            if expanded.items_expanded or matched:
-                affected_item_ids = expanded.item_ids | (
-                    result.media_item_ids if result else set()
-                )
+            affected_item_ids = expanded.item_ids | (
+                result.media_item_ids if result else set()
+            )
+            if affected_item_ids:
                 async with factory() as progress_session:
                     await update_task_progress(
                         progress_session, "catalog_supplement", status="running",
@@ -455,7 +474,7 @@ async def op_supplement() -> dict:
                     )
                     await progress_session.commit()
                 await session.commit()
-            if expanded.items_expanded or matched:
+            if affected_item_ids:
                 await EmbyClient(settings).notify_media_updated(generated.paths)
             target_processed = (
                 result.matched + result.not_found + result.skipped if result else 0

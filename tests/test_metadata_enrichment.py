@@ -189,3 +189,127 @@ async def test_incomplete_series_is_unpublished_and_requeued(session):
     assert metadata["region"] == "中国"
     assert metadata["artwork_cached"] is False
     assert item.poster_path.endswith("/poster.jpg")
+
+
+@pytest.mark.asyncio
+async def test_unavailable_tmdb_metadata_marks_item_unpublishable(session):
+    item = MediaItem(
+        id="metadata-unavailable",
+        media_type=MediaType.movie,
+        title="无法匹配的电影",
+        tmdb_id="404",
+        status=ItemStatus.active,
+    )
+    session.add(item)
+    await session.flush()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/search/" in request.url.path:
+            return httpx.Response(200, json={"results": []})
+        return httpx.Response(404, json={"status_message": "not found"})
+
+    tmdb = TMDBClient(
+        get_settings().model_copy(update={"tmdb_api_key": "key"}),
+        httpx.MockTransport(handler),
+    )
+    result = await enrich_metadata_batch(session, tmdb, [item])
+
+    metadata = json.loads(item.extra_meta or "{}")
+    assert result.errors
+    assert metadata["metadata_unavailable"] is True
+    assert metadata["publishable"] is False
+    assert metadata["region"] == "其他"
+
+
+@pytest.mark.asyncio
+async def test_successful_tmdb_metadata_clears_previous_failure(session):
+    item = MediaItem(
+        id="metadata-recovered",
+        media_type=MediaType.movie,
+        title="恢复的电影",
+        tmdb_id="123",
+        status=ItemStatus.active,
+        extra_meta='{"metadata_unavailable":true,"publishable":false}',
+    )
+    session.add(item)
+    await session.flush()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": 123,
+                "title": "恢复的电影",
+                "overview": "已恢复",
+                "production_countries": [{"iso_3166_1": "GB"}],
+            },
+        )
+
+    tmdb = TMDBClient(
+        get_settings().model_copy(update={"tmdb_api_key": "key"}),
+        httpx.MockTransport(handler),
+    )
+    result = await enrich_metadata_batch(session, tmdb, [item])
+
+    metadata = json.loads(item.extra_meta or "{}")
+    assert result.hydrated == 1
+    assert "metadata_unavailable" not in metadata
+    assert metadata["publishable"] is True
+    assert metadata["region"] == "英国"
+
+
+@pytest.mark.asyncio
+async def test_incomplete_anime_is_unpublished_and_requeued(session):
+    item = MediaItem(
+        id="incomplete-anime",
+        media_type=MediaType.anime,
+        title="未完整动漫",
+        tmdb_id="2026",
+        status=ItemStatus.active,
+    )
+    media_file = MediaFile(
+        id="incomplete-anime-file",
+        media_item_id=item.id,
+        filename="S01E01.mkv",
+        status=ItemStatus.active,
+    )
+    source = MediaSource(
+        id="incomplete-anime-source",
+        media_file_id=media_file.id,
+        share_file_id="anime-fid-1",
+        status=SourceStatus.available,
+    )
+    session.add_all([item, media_file, source])
+    await session.flush()
+    loaded = (
+        await session.execute(
+            select(MediaItem)
+            .where(MediaItem.id == item.id)
+            .options(selectinload(MediaItem.files).selectinload(MediaFile.sources))
+        )
+    ).scalar_one()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": 2026,
+                "name": "未完整动漫",
+                "status": "Ended",
+                "number_of_episodes": 12,
+                "origin_country": ["JP"],
+            },
+        )
+
+    tmdb = TMDBClient(
+        get_settings().model_copy(update={"tmdb_api_key": "key"}),
+        httpx.MockTransport(handler),
+    )
+    result = await enrich_metadata_batch(session, tmdb, [loaded])
+
+    metadata = json.loads(item.extra_meta or "{}")
+    assert result.incomplete == 1
+    assert result.item_ids == {item.id}
+    assert metadata["publishable"] is False
+    assert metadata["expected_episode_count"] == 12
+    assert media_file.status == ItemStatus.invalid

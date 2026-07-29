@@ -45,7 +45,8 @@ async def _repair_tmdb_id(
     tmdb: TMDBClient,
     item: MediaItem,
 ) -> dict | None:
-    candidates = await tmdb.search(item.media_type.value, item.title, item.year)
+    tmdb_media_type = "tv" if item.media_type == MediaType.anime else item.media_type.value
+    candidates = await tmdb.search(tmdb_media_type, item.title, item.year)
     wanted = _title_key(item.title)
     exact = [
         row
@@ -72,7 +73,7 @@ async def _repair_tmdb_id(
         return None
     match = max(exact, key=lambda row: float(row.get("popularity") or 0))
     new_tmdb_id = str(match["id"])
-    details = await tmdb.details(item.media_type.value, new_tmdb_id)
+    details = await tmdb.details(tmdb_media_type, new_tmdb_id)
     targets = (
         await session.execute(
             select(CatalogTarget).where(
@@ -140,6 +141,7 @@ async def enrich_metadata_batch(
                     "metadata_hydrated": True,
                     "metadata_unavailable": True,
                     "region": "其他",
+                    "publishable": False,
                 }
             )
             item.extra_meta = json.dumps(
@@ -153,7 +155,7 @@ async def enrich_metadata_batch(
             continue
         apply_tmdb_details(item, details)
         metadata = _metadata(item)
-        if item.media_type == MediaType.tv:
+        if item.media_type in {MediaType.tv, MediaType.anime}:
             expected = int(metadata.get("expected_episode_count") or 0)
             complete = expected <= 0 or _available_episode_count(item) >= expected
             metadata["publishable"] = complete

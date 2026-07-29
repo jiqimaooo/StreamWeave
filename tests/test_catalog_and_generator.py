@@ -23,7 +23,9 @@ from internal.db.models import (
     CatalogTargetStatus,
     MediaFile,
     MediaItem,
+    MediaSource,
     MediaType,
+    SourceStatus,
 )
 from internal.generator.catalog_generator import CatalogGenerator, is_publishable_media
 
@@ -288,6 +290,321 @@ async def test_incremental_generation_only_processes_requested_items(session):
     assert result.movies == 1
     assert result.shows == 0
     assert stale.exists()
+
+
+@pytest.mark.asyncio
+async def test_incremental_generation_moves_series_and_cleans_old_generated_files(
+    session, tmp_path
+):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+    payload = {
+        "items": [
+            {
+                "id": "black-mirror",
+                "media_type": "tv",
+                "title": "黑镜",
+                "year": 2011,
+                "tmdb_id": "42009",
+                "metadata": {"metadata_hydrated": True},
+                "episodes": [
+                    {"id": "black-mirror-e1", "season_number": 1, "episode_number": 1}
+                ],
+                "files": [
+                    {
+                        "id": "black-mirror-file",
+                        "filename": "Black.Mirror.S01E01.mkv",
+                        "season_number": 1,
+                        "episode_number": 1,
+                        "sources": [{"share_file_id": "black-mirror-fid"}],
+                    }
+                ],
+            },
+            {
+                "id": "other-series",
+                "media_type": "tv",
+                "title": "保留剧集",
+                "year": 2024,
+                "tmdb_id": "99999",
+                "metadata": {"metadata_hydrated": True},
+                "episodes": [
+                    {"id": "other-series-e1", "season_number": 1, "episode_number": 1}
+                ],
+                "files": [
+                    {
+                        "id": "other-series-file",
+                        "filename": "Other.S01E01.mkv",
+                        "season_number": 1,
+                        "episode_number": 1,
+                        "sources": [{"share_file_id": "other-series-fid"}],
+                    }
+                ],
+            },
+        ]
+    }
+    await ManualJSONImporter(session, payload).import_data()
+    generator = CatalogGenerator(session, settings)
+    await generator.generate_all(item_ids={"black-mirror", "other-series"})
+
+    old_strm = next(
+        (tmp_path / "STRM" / "电视剧" / "其他" / "黑镜 (2011)").rglob("*.strm")
+    )
+    old_show_dir = old_strm.parents[1]
+    old_logical_path = str(old_strm.relative_to(tmp_path))
+    (old_show_dir / "poster.jpg").write_bytes(b"generated-poster")
+    (old_show_dir / "keep.txt").write_text("manual", encoding="utf-8")
+    retained_strm = next(
+        (tmp_path / "STRM" / "电视剧" / "其他" / "保留剧集 (2024)").rglob(
+            "*.strm"
+        )
+    )
+    retained_target = retained_strm.resolve()
+    item = await session.get(MediaItem, "black-mirror")
+    assert item is not None
+    item.extra_meta = json.dumps(
+        {"metadata_hydrated": True, "region": "英国"}, ensure_ascii=False
+    )
+
+    result = await generator.generate_all(
+        item_ids={item.id}, fetch_episode_metadata=False
+    )
+
+    new_strm = next(
+        (tmp_path / "STRM" / "电视剧" / "英国" / "黑镜 (2011)").rglob("*.strm")
+    )
+    media_file = await session.get(MediaFile, "black-mirror-file")
+    assert media_file is not None
+    assert media_file.logical_path == str(new_strm.relative_to(tmp_path))
+    assert media_file.logical_path != old_logical_path
+    assert not old_strm.exists()
+    assert not (old_show_dir / "tvshow.nfo").exists()
+    assert not list(old_show_dir.rglob("*.nfo"))
+    assert not (old_show_dir / "poster.jpg").exists()
+    assert (old_show_dir / "keep.txt").read_text(encoding="utf-8") == "manual"
+    assert retained_strm.exists()
+    assert retained_strm.resolve() == retained_target
+    assert (tmp_path / ".strm-links" / "black-mirror-file.strm").is_file()
+    assert str(old_show_dir.relative_to(tmp_path)) in result.paths
+    assert str(new_strm.parents[1].relative_to(tmp_path)) in result.paths
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "item_status", "tmdb_id", "metadata", "source_status", "share_file_id"),
+    [
+        ("no-tmdb", "active", None, {}, "available", "fid"),
+        (
+            "unmatched-item",
+            "unmatched",
+            "123",
+            {"metadata_hydrated": True},
+            "available",
+            "fid",
+        ),
+        (
+            "metadata-pending",
+            "active",
+            "123",
+            {},
+            "available",
+            "fid",
+        ),
+        (
+            "metadata-unavailable",
+            "active",
+            "123",
+            {"metadata_unavailable": True},
+            "available",
+            "fid",
+        ),
+        (
+            "explicitly-hidden",
+            "active",
+            "123",
+            {"publishable": False},
+            "available",
+            "fid",
+        ),
+        (
+            "invalid-source",
+            "active",
+            "123",
+            {"metadata_hydrated": True},
+            "invalid",
+            "fid",
+        ),
+        (
+            "missing-share-file",
+            "active",
+            "123",
+            {"metadata_hydrated": True},
+            "available",
+            None,
+        ),
+    ],
+)
+async def test_non_publishable_series_never_enters_strm(
+    session,
+    tmp_path,
+    case,
+    item_status,
+    tmdb_id,
+    metadata,
+    source_status,
+    share_file_id,
+):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+    raw_item = {
+        "id": f"item-{case}",
+        "media_type": "tv",
+        "title": f"不可发布-{case}",
+        "year": 2026,
+        "status": item_status,
+        "metadata": metadata,
+        "episodes": [
+            {"id": f"episode-{case}", "season_number": 1, "episode_number": 1}
+        ],
+        "files": [
+            {
+                "id": f"file-{case}",
+                "filename": "S01E01.mkv",
+                "season_number": 1,
+                "episode_number": 1,
+                "sources": [
+                    {
+                        "status": source_status,
+                        "share_file_id": share_file_id,
+                    }
+                ],
+            }
+        ],
+    }
+    if tmdb_id:
+        raw_item["tmdb_id"] = tmdb_id
+    await ManualJSONImporter(session, {"items": [raw_item]}).import_data()
+
+    result = await CatalogGenerator(session, settings).generate_all(
+        item_ids={raw_item["id"]}
+    )
+
+    media_file = await session.get(MediaFile, f"file-{case}")
+    assert media_file is not None
+    assert media_file.logical_path is None
+    assert result.shows == 0
+    assert not list((tmp_path / "STRM").rglob("*.strm"))
+    assert not list((tmp_path / "STRM").rglob("*.nfo"))
+
+
+@pytest.mark.asyncio
+async def test_incremental_generation_unpublishes_series_after_source_failure(
+    session, tmp_path
+):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+    payload = {
+        "items": [
+            {
+                "id": "failed-series",
+                "media_type": "tv",
+                "title": "来源失效剧集",
+                "year": 2025,
+                "tmdb_id": "555",
+                "metadata": {"metadata_hydrated": True, "region": "中国"},
+                "episodes": [
+                    {"id": "failed-series-e1", "season_number": 1, "episode_number": 1}
+                ],
+                "files": [
+                    {
+                        "id": "failed-series-file",
+                        "filename": "S01E01.mkv",
+                        "season_number": 1,
+                        "episode_number": 1,
+                        "sources": [
+                            {"id": "failed-series-source", "share_file_id": "fid"}
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    await ManualJSONImporter(session, payload).import_data()
+    generator = CatalogGenerator(session, settings)
+    await generator.generate_all(item_ids={"failed-series"})
+    old_strm = next((tmp_path / "STRM" / "电视剧").rglob("*.strm"))
+    old_show_dir = old_strm.parents[1]
+    (old_show_dir / "poster.jpg").write_bytes(b"poster")
+    source = await session.get(MediaSource, "failed-series-source")
+    assert source is not None
+    source.status = SourceStatus.invalid
+
+    result = await generator.generate_all(item_ids={"failed-series"})
+
+    media_file = await session.get(MediaFile, "failed-series-file")
+    assert media_file is not None
+    assert media_file.logical_path is None
+    assert not old_strm.exists()
+    assert not (old_show_dir / "tvshow.nfo").exists()
+    assert not (old_show_dir / "poster.jpg").exists()
+    assert not (tmp_path / ".strm-links" / "failed-series-file.strm").exists()
+    assert str(old_show_dir.relative_to(tmp_path)) in result.paths
+
+
+@pytest.mark.asyncio
+async def test_generation_does_not_overwrite_directory_owned_by_another_item(
+    session, tmp_path
+):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+
+    def item_payload(item_id: str, file_id: str) -> dict:
+        return {
+            "id": item_id,
+            "media_type": "tv",
+            "title": "同名剧集",
+            "year": 2025,
+            "tmdb_id": "123",
+            "metadata": {"metadata_hydrated": True, "region": "中国"},
+            "episodes": [
+                {
+                    "id": f"episode-{item_id}",
+                    "season_number": 1,
+                    "episode_number": 1,
+                }
+            ],
+            "files": [
+                {
+                    "id": file_id,
+                    "filename": "S01E01.mkv",
+                    "season_number": 1,
+                    "episode_number": 1,
+                    "sources": [{"share_file_id": f"source-{item_id}"}],
+                }
+            ],
+        }
+
+    await ManualJSONImporter(
+        session,
+        {
+            "items": [
+                item_payload("directory-owner", "owner-file"),
+                item_payload("directory-conflict", "conflict-file"),
+            ]
+        },
+    ).import_data()
+    generator = CatalogGenerator(session, settings)
+    first = await generator.generate_all(item_ids={"directory-owner"})
+    original_strm = next((tmp_path / "STRM" / "电视剧").rglob("*.strm"))
+    original_target = original_strm.resolve()
+
+    second = await generator.generate_all(item_ids={"directory-conflict"})
+
+    owner_file = await session.get(MediaFile, "owner-file")
+    conflict_file = await session.get(MediaFile, "conflict-file")
+    assert owner_file is not None and conflict_file is not None
+    assert first.shows == 1
+    assert second.shows == 0
+    assert second.errors
+    assert original_strm.exists()
+    assert original_strm.resolve() == original_target
+    assert owner_file.logical_path == str(original_strm.relative_to(tmp_path))
+    assert conflict_file.logical_path is None
 
 
 @pytest.mark.asyncio
@@ -559,7 +876,11 @@ async def test_disabled_short_drama_stays_in_tv_root(session):
                 "id": "short-1",
                 "media_type": "tv",
                 "title": "短剧示例",
-                "metadata": {"content_kind": "short_drama"},
+                "tmdb_id": "123456",
+                "metadata": {
+                    "content_kind": "short_drama",
+                    "metadata_hydrated": True,
+                },
                 "files": [
                     {
                         "id": "short-file-1",

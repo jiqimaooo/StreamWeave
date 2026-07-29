@@ -178,6 +178,87 @@ class EmbyClient:
             logger.exception("Emby region path synchronization failed")
             return {"ok": False, "ready": False, "message": str(exc)}
 
+    async def sync_anime_library_path(self) -> dict[str, Any]:
+        """Ensure one TV library named 动漫 points only at /media/STRM/动漫."""
+        if not self.enabled:
+            return {"ok": False, "ready": False, "message": "Emby not configured"}
+        url = self.settings.emby_url.rstrip("/")
+        desired = "/media/STRM/动漫"
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
+                tasks = await client.get(
+                    f"{url}/ScheduledTasks", headers=self._headers()
+                )
+                tasks.raise_for_status()
+                if any(
+                    str(task.get("State") or "").lower() == "running"
+                    and task.get("Key") == "RefreshLibrary"
+                    for task in tasks.json()
+                ):
+                    return {
+                        "ok": True,
+                        "ready": False,
+                        "message": "library scan is running",
+                    }
+                libraries = await self.get_libraries()
+                anime_libraries = [row for row in libraries if row.get("Name") == "动漫"]
+                if not anime_libraries:
+                    response = await client.post(
+                        f"{url}/Library/VirtualFolders",
+                        headers=self._headers(),
+                        params={
+                            "name": "动漫",
+                            "collectionType": "tvshows",
+                            "paths": desired,
+                            "refreshLibrary": "false",
+                        },
+                    )
+                    response.raise_for_status()
+                    return {"ok": True, "ready": True, "created": True, "path": desired}
+                if len(anime_libraries) > 1:
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "message": "检测到多个同名动漫媒体库，未自动删除",
+                        "duplicates": len(anime_libraries),
+                    }
+                locations = {
+                    str(path) for path in (anime_libraries[0].get("Locations") or [])
+                }
+                added = 0
+                removed = 0
+                if desired not in locations:
+                    response = await client.post(
+                        f"{url}/Library/VirtualFolders/Paths",
+                        headers=self._headers(),
+                        params={"refreshLibrary": "false"},
+                        json={"Name": "动漫", "Path": desired},
+                    )
+                    response.raise_for_status()
+                    added = 1
+                for path in sorted(locations - {desired}):
+                    response = await client.delete(
+                        f"{url}/Library/VirtualFolders/Paths",
+                        headers=self._headers(),
+                        params={
+                            "name": "动漫",
+                            "path": path,
+                            "refreshLibrary": "false",
+                        },
+                    )
+                    response.raise_for_status()
+                    removed += 1
+                return {
+                    "ok": True,
+                    "ready": True,
+                    "added": added,
+                    "removed": removed,
+                    "path": desired,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby anime library path synchronization failed")
+            return {"ok": False, "ready": False, "message": str(exc)}
+
     async def order_featured_libraries(self) -> dict[str, Any]:
         """Keep Emby libraries in the product-defined order for every user."""
         if not self.enabled:

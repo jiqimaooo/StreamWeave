@@ -6,6 +6,7 @@ import { Alert, Badge, Button, PageHeader } from "../components/ui";
 
 type SettingValue = { value: unknown; configured: boolean; secret: boolean };
 type SettingsResponse = { groups: Record<string, Record<string, SettingValue>> };
+type SecretValuesResponse = { values: Record<string, string> };
 type Field = {
   key: string;
   label: string;
@@ -31,7 +32,7 @@ const sections: Section[] = [
     desc: "个人网盘转存与播放地址获取",
     test: true,
     fields: [
-      { key: "quark_cookie", label: "Cookie", type: "password", help: "留空表示保持当前 Cookie 不变", wide: true },
+      { key: "quark_cookie", label: "Cookie", type: "password", wide: true },
       { key: "play_url_cache_ttl", label: "播放地址缓存（秒）", type: "number" },
       { key: "quark_min_video_size_mb", label: "最小视频大小（MB）", type: "number" },
     ],
@@ -153,9 +154,6 @@ export default function SettingsPage() {
           />
         ))}
       </div>
-      <p className="mt-5 text-xs leading-5 text-slate-400">
-        数据库、Redis、加密密钥、媒体库路径和初始管理员凭据仅允许通过服务器环境变量修改。
-      </p>
     </div>
   );
 }
@@ -216,9 +214,15 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
   onNotice: (notice: { tone: "info" | "danger"; text: string }) => void;
 }) {
   const client = useQueryClient();
-  const [original] = useState(() => sectionDraft(section, group));
+  const [original, setOriginal] = useState(() => sectionDraft(section, group));
   const [values, setValues] = useState(() => sectionDraft(section, group));
   const [dirty, setDirty] = useState<Set<string>>(new Set());
+  const [visibleSecrets, setVisibleSecrets] = useState<Set<string>>(new Set());
+  const configuredSecretKeys = section.fields
+    .filter((field) => group[field.key]?.secret && group[field.key]?.configured)
+    .map((field) => field.key);
+  const [secretsLoading, setSecretsLoading] = useState(configuredSecretKeys.length > 0);
+  const [secretsError, setSecretsError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   useEffect(() => {
@@ -233,6 +237,26 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
       window.removeEventListener("keydown", closeOnEscape);
     };
   }, [onClose]);
+
+  useEffect(() => {
+    if (!configuredSecretKeys.length) return;
+    let cancelled = false;
+    api<SecretValuesResponse>(`/api/v1/settings/${section.key}/secrets`, { cache: "no-store" })
+      .then(({ values: secrets }) => {
+        if (cancelled) return;
+        setOriginal((current) => ({ ...current, ...secrets }));
+        setValues((current) => ({ ...current, ...secrets }));
+      })
+      .catch((error) => {
+        if (!cancelled) setSecretsError((error as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled) setSecretsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section.key]);
 
   const change = (key: string, value: string) => {
     setValues((current) => ({ ...current, [key]: value }));
@@ -312,6 +336,8 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {section.fields.map((field) => {
               const meta = group[field.key];
+              const isSecret = Boolean(meta?.secret);
+              const secretVisible = visibleSecrets.has(field.key);
               return (
                 <label key={field.key} htmlFor={`setting-${section.key}-${field.key}`} className={field.wide ? "sm:col-span-2" : ""}>
                   <span className="mb-1.5 flex items-center gap-2 text-xs font-medium text-slate-700">
@@ -330,22 +356,40 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
                       {field.options?.map((option) => <option key={option}>{option}</option>)}
                     </select>
                   ) : (
-                    <input
-                      id={`setting-${section.key}-${field.key}`}
-                      type={field.type === "password" ? "password" : field.type === "number" ? "number" : "text"}
-                      step={field.key === "transfer_poll_interval" ? "0.1" : undefined}
-                      value={values[field.key] || ""}
-                      placeholder={meta?.secret && meta.configured ? "留空保持当前值" : ""}
-                      onChange={(event) => change(field.key, event.target.value)}
-                      className={inputClass}
-                      autoComplete="off"
-                    />
+                    <div className={isSecret ? "relative" : ""}>
+                      <input
+                        id={`setting-${section.key}-${field.key}`}
+                        type={isSecret ? (secretVisible ? "text" : "password") : field.type === "number" ? "number" : "text"}
+                        step={field.key === "transfer_poll_interval" ? "0.1" : undefined}
+                        value={values[field.key] || ""}
+                        placeholder={isSecret && secretsLoading ? "正在读取已保存的凭据…" : ""}
+                        onChange={(event) => change(field.key, event.target.value)}
+                        className={`${inputClass}${isSecret ? " pr-11" : ""}`}
+                        autoComplete="off"
+                        spellCheck={isSecret ? false : undefined}
+                        disabled={isSecret && secretsLoading}
+                      />
+                      {isSecret && (
+                        <button
+                          type="button"
+                          aria-label={secretVisible ? `隐藏${field.label}` : `显示${field.label}`}
+                          aria-pressed={secretVisible}
+                          title={secretVisible ? "隐藏内容" : "显示内容"}
+                          disabled={secretsLoading || !values[field.key]}
+                          onClick={() => setVisibleSecrets((current) => toggleSetValue(current, field.key))}
+                          className="absolute inset-y-0 right-0 grid w-11 cursor-pointer place-items-center rounded-r-xl text-slate-400 transition hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-200 disabled:cursor-default disabled:opacity-35"
+                        >
+                          <EyeIcon visible={secretVisible} />
+                        </button>
+                      )}
+                    </div>
                   )}
                   {field.help && <span className="mt-1 block text-2xs leading-4 text-slate-400">{field.help}</span>}
                 </label>
               );
             })}
           </div>
+          {secretsError && <Alert tone="danger">已保存的凭据读取失败：{secretsError}</Alert>}
           {testResult && <Alert tone={testResult.ok ? "info" : "danger"}>{testResult.message}</Alert>}
           {save.error && <Alert tone="danger">{(save.error as Error).message}</Alert>}
         </div>
@@ -404,6 +448,13 @@ function sectionDraft(section: Section, group: Record<string, SettingValue>) {
   }));
 }
 
+function toggleSetValue(current: Set<string>, key: string) {
+  const next = new Set(current);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  return next;
+}
+
 function SectionIcon({ kind }: { kind: string }) {
   const paths: Record<string, string> = {
     quark: "M5 14.5 8.5 8l3 4 3.5-6.5 4 9H5Z",
@@ -426,6 +477,16 @@ function EditIcon() {
 
 function CloseIcon() {
   return <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="size-4"><path d="m5 5 10 10M15 5 5 15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>;
+}
+
+function EyeIcon({ visible }: { visible: boolean }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="size-4.5">
+      <path d="M2.4 10s2.6-4.2 7.6-4.2 7.6 4.2 7.6 4.2-2.6 4.2-7.6 4.2S2.4 10 2.4 10Z" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx="10" cy="10" r="2.1" stroke="currentColor" strokeWidth="1.45" />
+      {!visible && <path d="m3.4 3.4 13.2 13.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />}
+    </svg>
+  );
 }
 
 const inputClass = "min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 outline-none transition placeholder:text-slate-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-100";

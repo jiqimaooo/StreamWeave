@@ -9,6 +9,8 @@ from sqlalchemy import select
 
 from apps.api.routes import dashboard
 from apps.api.routes.dashboard import _scan_catalog
+from internal.config.runtime import SECRET_KEYS
+from internal.config.settings import Settings
 from internal.db.models import SystemEvent, SystemSetting, TaskState
 from internal.monitoring import recover_interrupted_tasks
 
@@ -161,6 +163,30 @@ async def test_settings_secrets_are_encrypted_and_not_returned(
     row = await session.get(SystemSetting, "quark_cookie")
     assert row is not None and row.value != "secret-cookie" and row.is_secret
     assert (await session.execute(select(SystemEvent))).scalars().first() is not None
+
+    revealed = await client.get("/api/v1/settings/quark/secrets", headers=auth_headers)
+    assert revealed.status_code == 200
+    assert revealed.json() == {"values": {"quark_cookie": "secret-cookie"}}
+    assert revealed.headers["cache-control"] == "no-store, private"
+    assert revealed.headers["pragma"] == "no-cache"
+
+
+@pytest.mark.asyncio
+async def test_settings_secret_reveal_is_scoped_and_requires_admin(
+    client, auth_headers
+):
+    unknown = await client.get(
+        "/api/v1/settings/unknown/secrets", headers=auth_headers
+    )
+    assert unknown.status_code == 404
+
+    unauthenticated = await client.get("/api/v1/settings/quark/secrets")
+    assert unauthenticated.status_code == 401
+
+
+def test_editable_secret_defaults_are_empty():
+    for key in SECRET_KEYS:
+        assert Settings.model_fields[key].default == ""
 
 
 @pytest.mark.asyncio

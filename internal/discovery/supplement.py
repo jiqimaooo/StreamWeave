@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from sqlalchemy import case, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from adapters.quark.base import Source
@@ -428,7 +428,10 @@ async def _search_and_verify_target(
         try:
             if not tmdb.configured:
                 return TargetSearchOutcome(target=target, deferred=True)
-            details = await tmdb.details(target.media_type.value, target.tmdb_id)
+            tmdb_media_type = (
+                "tv" if target.media_type == MediaType.anime else target.media_type.value
+            )
+            details = await tmdb.details(tmdb_media_type, target.tmdb_id)
             if target.media_type == MediaType.movie and not tmdb._movie_is_available(
                 str(details.get("release_date") or ""), today=date.today()
             ):
@@ -437,12 +440,12 @@ async def _search_and_verify_target(
                 )
             expected_episodes = (
                 aired_episode_count(details)
-                if target.media_type == MediaType.tv
+                if target.media_type in {MediaType.tv, MediaType.anime}
                 else 0
             )
             episode_limits = (
                 aired_episode_limits(details)
-                if target.media_type == MediaType.tv
+                if target.media_type in {MediaType.tv, MediaType.anime}
                 else {}
             )
             invalid_urls: set[str] = set()
@@ -603,8 +606,12 @@ async def supplement_catalog(
             )
             .order_by(
                 case(
-                    (CatalogTarget.source.in_(["douban_hot", "tmdb_trending"]), 0),
-                    (CatalogTarget.source == "douban_top250", 1),
+                    (CatalogTarget.source == "anilist_seasonal", 0),
+                    (CatalogTarget.source.in_(["douban_hot", "tmdb_trending"]), 1),
+                    (CatalogTarget.source.in_([
+                        "anilist_classic_global", "anilist_classic_cn"
+                    ]), 2),
+                    (CatalogTarget.source == "douban_top250", 3),
                     else_=2,
                 ),
                 CatalogTarget.source_rank.asc().nullslast(),
@@ -619,11 +626,24 @@ async def supplement_catalog(
         )
         return list((await session.execute(query)).scalars().all())
 
-    movie_count = max(1, limit // 2)
-    tv_count = max(1, limit - movie_count)
+    anime_ready = int(
+        (
+            await session.execute(
+                select(func.count()).select_from(CatalogTarget).where(
+                    *eligible,
+                    CatalogTarget.media_type == MediaType.anime,
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    anime_count = min(anime_ready, max(1, limit // 4))
+    remaining = max(1, limit - anime_count)
+    movie_count = max(1, remaining // 2)
+    tv_count = max(1, remaining - movie_count)
     targets = (await load_targets(MediaType.movie, movie_count)) + (
         await load_targets(MediaType.tv, tv_count)
-    )
+    ) + (await load_targets(MediaType.anime, anime_count) if anime_count else [])
     target_semaphore = asyncio.Semaphore(
         max(1, settings.catalog_supplement_target_concurrency)
     )
@@ -709,6 +729,8 @@ async def supplement_catalog(
             target.status = CatalogTargetStatus.not_found
             target.next_search_at = _retry_at(target.search_attempts)
             result.not_found += 1
+            if target.matched_media_item_id:
+                result.media_item_ids.add(target.matched_media_item_id)
             failures.record(
                 "resource",
                 f"catalog_target:{target.id}",
@@ -735,8 +757,23 @@ async def supplement_catalog(
                     )
                 )
             ).scalar_one_or_none()
-            if item is None:
+            item_created = item is None
+            if item_created:
                 item_id = _stable_id("qmi", f"{target.media_type.value}:{target.tmdb_id}")
+                initial_meta = {"source": "targeted_search_quark"}
+                if target.media_type == MediaType.anime:
+                    try:
+                        ranks = json.loads(target.collection_ranks or "{}")
+                    except (TypeError, ValueError):
+                        ranks = {}
+                    initial_meta.update(
+                        {
+                            "anime_directory_v1": True,
+                            "anime_collection": (
+                                "新番" if "anilist_seasonal" in ranks else "经典"
+                            ),
+                        }
+                    )
                 item = MediaItem(
                     id=item_id,
                     media_type=target.media_type,
@@ -744,7 +781,9 @@ async def supplement_catalog(
                     year=target.year,
                     tmdb_id=target.tmdb_id,
                     status=ItemStatus.active,
-                    extra_meta='{"source":"targeted_search_quark"}',
+                    extra_meta=json.dumps(
+                        initial_meta, ensure_ascii=False, separators=(",", ":")
+                    ),
                 )
                 session.add(item)
                 await session.flush()

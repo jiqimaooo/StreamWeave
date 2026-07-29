@@ -69,6 +69,15 @@ class Settings(BaseSettings):
     tmdb_sync_interval_hours: int = 24
     tmdb_movie_release_delay_days: int = 60
 
+    # AniList candidate discovery (public GraphQL; no credentials required)
+    anilist_api_url: str = "https://graphql.anilist.co"
+    anilist_timeout_seconds: float = 20.0
+    anilist_max_retries: int = 4
+    anilist_min_request_interval_seconds: float = 2.05
+    anime_seasonal_limit: int = 50
+    anime_classic_global_limit: int = 80
+    anime_classic_cn_limit: int = 20
+
     # Independent public-channel search -> Quark
     search_channel_concurrency: int = 96
     search_index_prefetch_enabled: bool = True
@@ -84,9 +93,9 @@ class Settings(BaseSettings):
     # OpenList
     openlist_url: str = "http://openlist:5244"
     openlist_username: str = "admin"
-    openlist_password: str = "admin123"
+    openlist_password: str = ""
     openlist_webdav_user: str = "emby"
-    openlist_webdav_password: str = "emby-webdav-readonly"
+    openlist_webdav_password: str = ""
     openlist_media_mount: str = "/Media"
 
     # WebDAV / rclone

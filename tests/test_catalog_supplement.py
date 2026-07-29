@@ -216,16 +216,25 @@ async def test_candidate_exceeding_tmdb_episode_limit_is_rejected(session):
     settings = get_settings().model_copy(
         update={"quark_cookie": "cookie", "tmdb_api_key": "tmdb"}
     )
+    existing_item = MediaItem(
+        id="overcomplete-existing-item",
+        media_type=MediaType.tv,
+        title="十集剧",
+        year=2026,
+        tmdb_id="1010",
+        status=ItemStatus.active,
+    )
     target = CatalogTarget(
         id="overcomplete-target",
-        source="douban_hot",
+        source="repair",
         media_type=MediaType.tv,
         title="十集剧",
         year=2026,
         tmdb_id="1010",
         status=CatalogTargetStatus.pending,
+        matched_media_item_id=existing_item.id,
     )
-    session.add(target)
+    session.add_all([existing_item, target])
     await session.flush()
 
     def search_handler(request: httpx.Request) -> httpx.Response:
@@ -292,4 +301,5 @@ async def test_candidate_exceeding_tmdb_episode_limit_is_rejected(session):
     assert result.matched == 0
     assert result.not_found == 1
     assert target.status == CatalogTargetStatus.not_found
-    assert not list((await session.execute(select(MediaItem))).scalars())
+    assert result.media_item_ids == {existing_item.id}
+    assert list((await session.execute(select(MediaItem))).scalars()) == [existing_item]

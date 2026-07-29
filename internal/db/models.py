@@ -80,6 +80,12 @@ class CatalogTargetStatus(str, enum.Enum):
     skipped = "skipped"
 
 
+class AnimeMatchStatus(str, enum.Enum):
+    pending = "pending"
+    matched = "matched"
+    unmatched = "unmatched"
+
+
 class MediaItem(Base):
     __tablename__ = "media_items"
 
@@ -135,6 +141,36 @@ class CatalogTarget(Base):
     matched_media_item_id: Mapped[Optional[str]] = mapped_column(
         String(64), ForeignKey("media_items.id", ondelete="SET NULL"), index=True
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AnimeCandidate(Base):
+    """A bounded AniList candidate, independent from playable media sources."""
+
+    __tablename__ = "anime_candidates"
+
+    anilist_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    aliases: Mapped[Optional[str]] = mapped_column(Text)  # JSON list
+    season: Mapped[Optional[str]] = mapped_column(String(16))
+    season_year: Mapped[Optional[int]] = mapped_column(Integer)
+    airing_status: Mapped[Optional[str]] = mapped_column(String(32))
+    score: Mapped[Optional[int]] = mapped_column(Integer)
+    popularity: Mapped[int] = mapped_column(Integer, default=0)
+    media_format: Mapped[Optional[str]] = mapped_column(String(16))
+    episode_count: Mapped[Optional[int]] = mapped_column(Integer)
+    country_of_origin: Mapped[Optional[str]] = mapped_column(String(8))
+    collections: Mapped[Optional[str]] = mapped_column(Text)  # JSON rank mapping
+    tmdb_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    match_status: Mapped[AnimeMatchStatus] = mapped_column(
+        Enum(AnimeMatchStatus), default=AnimeMatchStatus.pending, index=True
+    )
+    match_error: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

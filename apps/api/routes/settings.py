@@ -4,7 +4,7 @@ import logging
 from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -15,7 +15,7 @@ from internal.db.models import CopyStatus, PersonalCopy, SystemSetting
 from internal.emby.client import EmbyClient
 from internal.monitoring import add_event
 from internal.openlist.client import OpenListClient
-from internal.security.auth import encrypt_secret
+from internal.security.auth import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger("streamweave.settings")
 
@@ -68,6 +68,28 @@ async def get_public_settings(db: DbSession, admin: CurrentAdmin):
             for group, keys in GROUPS.items()
         }
     }
+
+
+@router.get("/{group}/secrets")
+async def get_group_secrets(
+    group: str, response: Response, db: DbSession, admin: CurrentAdmin
+):
+    keys = GROUPS.get(group)
+    if keys is None:
+        raise HTTPException(status_code=404, detail="配置分组不存在")
+    secret_keys = [key for key in keys if key in SECRET_KEYS]
+    rows = (
+        await db.execute(
+            select(SystemSetting).where(
+                SystemSetting.key.in_(secret_keys),
+                SystemSetting.is_secret.is_(True),
+            )
+        )
+    ).scalars().all()
+    stored = {row.key: decrypt_secret(row.value or "") for row in rows}
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return {"values": {key: stored.get(key, "") for key in secret_keys}}
 
 
 @router.patch("")

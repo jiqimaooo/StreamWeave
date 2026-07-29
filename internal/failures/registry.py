@@ -16,6 +16,7 @@ FAILURE_CATEGORIES = {
     "share_expand": "分享拆分失败",
     "generate": "目录生成失败",
     "emby_metadata": "Emby刮削失败",
+    "anime_search": "搜索失败",
 }
 
 
@@ -30,11 +31,18 @@ class FailureRegistry:
     def _digest(stable_key: str) -> str:
         return hashlib.sha1(stable_key.encode("utf-8")).hexdigest()[:12]
 
+    @staticmethod
+    def _entry_dir_name(stable_key: str) -> str:
+        return sanitize_name(stable_key.replace(":", "-"), max_len=96, max_bytes=120)
+
     def _category_dir(self, kind: str) -> Path:
         return self.root / FAILURE_CATEGORIES.get(kind, sanitize_name(kind))
 
     def _find_marker(self, kind: str, stable_key: str) -> Path | None:
         category = self._category_dir(kind)
+        if kind == "anime_search":
+            marker = category / self._entry_dir_name(stable_key) / "诊断信息.json"
+            return marker if marker.is_file() else None
         suffix = f" [{self._digest(stable_key)}].json"
         if not category.is_dir():
             return None
@@ -63,7 +71,13 @@ class FailureRegistry:
                 previous = {}
         now = datetime.now(timezone.utc).isoformat()
         digest = self._digest(stable_key)
-        marker = category / f"{sanitize_name(title, max_len=140, max_bytes=180)} [{digest}].json"
+        marker = (
+            category / self._entry_dir_name(stable_key) / "诊断信息.json"
+            if kind == "anime_search"
+            else category
+            / f"{sanitize_name(title, max_len=140, max_bytes=180)} [{digest}].json"
+        )
+        marker.parent.mkdir(parents=True, exist_ok=True)
         if existing and existing != marker:
             existing.unlink(missing_ok=True)
         payload = {
@@ -84,7 +98,12 @@ class FailureRegistry:
         if marker is None:
             return False
         marker.unlink(missing_ok=True)
-        category = marker.parent
+        category = self._category_dir(kind)
+        if kind == "anime_search":
+            try:
+                marker.parent.rmdir()
+            except OSError:
+                pass
         try:
             category.rmdir()
         except OSError:
@@ -97,6 +116,12 @@ class FailureRegistry:
 
     def counts(self) -> dict[str, int]:
         return {
-            kind: len(list(self._category_dir(kind).glob("*.json")))
+            kind: len(
+                list(
+                    self._category_dir(kind).rglob("诊断信息.json")
+                    if kind == "anime_search"
+                    else self._category_dir(kind).glob("*.json")
+                )
+            )
             for kind in FAILURE_CATEGORIES
         }

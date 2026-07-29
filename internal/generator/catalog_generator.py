@@ -81,20 +81,39 @@ LOCAL_ARTWORK_RE = re.compile(
 )
 
 
+class PublishPathConflict(RuntimeError):
+    """Raised when a generated media directory already belongs to another item."""
+
+
 def is_short_drama(item: MediaItem) -> bool:
     return False  # 短剧已禁用
 
 
 def is_publishable_media(item: MediaItem) -> bool:
-    """Reject obvious non-film posts before they can become visible STRM entries."""
+    """Only expose matched media with at least one verified playable source."""
     title = (item.title or "").strip()
     if not (title and title.lower() != "unknown" and not NON_MEDIA_TITLE_RE.search(title)):
+        return False
+    if item.status != ItemStatus.active or not item.tmdb_id:
         return False
     try:
         metadata = json.loads(item.extra_meta or "{}")
     except (TypeError, ValueError):
         metadata = {}
-    return metadata.get("publishable", True) is not False
+    if metadata.get("metadata_hydrated") is not True:
+        return False
+    if metadata.get("metadata_unavailable") is True:
+        return False
+    if metadata.get("publishable", True) is False:
+        return False
+    return any(
+        media_file.status == ItemStatus.active
+        and any(
+            source.status == SourceStatus.available and source.share_file_id
+            for source in media_file.sources
+        )
+        for media_file in item.files
+    )
 
 
 def media_region(item: MediaItem) -> str:
@@ -298,13 +317,25 @@ class CatalogGenerator:
                 "short_drama" if is_short_drama(item) else item.media_type.value
             )
         )
+        parent = Path("STRM") / root_name
+        anime_section = self._anime_section(item)
+        parent /= anime_section or media_region(item)
         return ensure_within(
-            self.root,
-            Path("STRM")
-            / root_name
-            / media_region(item)
-            / movie_folder(item.title, item.year),
+            self.root, parent / movie_folder(item.title, item.year)
         )
+
+    @staticmethod
+    def _anime_section(item: MediaItem) -> str | None:
+        if item.media_type != MediaType.anime:
+            return None
+        try:
+            metadata = json.loads(item.extra_meta or "{}")
+        except (TypeError, ValueError):
+            return None
+        if not metadata.get("anime_directory_v1"):
+            return None
+        section = str(metadata.get("anime_collection") or "")
+        return section if section in {"新番", "经典"} else None
 
     @staticmethod
     def _set_artwork_cache_state(item: MediaItem, complete: bool) -> None:
@@ -375,7 +406,7 @@ class CatalogGenerator:
             selectinload(MediaItem.files).selectinload(MediaFile.sources),
             selectinload(MediaItem.episodes),
         ).execution_options(populate_existing=True)
-        if not include_inactive:
+        if not include_inactive and item_ids is None:
             q = q.where(MediaItem.status.in_([ItemStatus.active, ItemStatus.unmatched]))
         if item_ids is not None:
             if not item_ids:
@@ -385,6 +416,12 @@ class CatalogGenerator:
             q = q.where(MediaItem.id.in_(item_ids))
 
         rows = (await self.session.execute(q)).scalars().all()
+        previous_logical_paths = {
+            item.id: {
+                media_file.id: media_file.logical_path for media_file in item.files
+            }
+            for item in rows
+        }
         douban_hot_items = {
             item_id: rank
             for item_id, rank in (
@@ -430,6 +467,8 @@ class CatalogGenerator:
                 douban_top250_items[target.matched_media_item_id] = rank
         expected_dirs: set[Path] = set()
         expected_files: set[Path] = set()
+        processed_items: dict[str, MediaItem] = {}
+        expected_files_by_item: dict[str, set[Path]] = {}
 
         image_client = httpx.AsyncClient(
             timeout=20,
@@ -450,6 +489,8 @@ class CatalogGenerator:
                 if item.title != cleaned_title:
                     item.title = cleaned_title
                 if not is_publishable_media(item):
+                    processed_items[item.id] = item
+                    expected_files_by_item[item.id] = set()
                     continue
                 try:
                     cache_artwork = any(
@@ -462,6 +503,7 @@ class CatalogGenerator:
                         )
                         expected_dirs.update(dirs)
                         expected_files.update(files)
+                        item_files = set(files)
                         if item.id in douban_hot_items:
                             hot_dirs, hot_files = self._mirror_hot_paths(
                                 files,
@@ -471,6 +513,7 @@ class CatalogGenerator:
                             )
                             expected_dirs.update(hot_dirs)
                             expected_files.update(hot_files)
+                            item_files.update(hot_files)
                         if item.id in douban_top250_items:
                             top_dirs, top_files = self._mirror_hot_paths(
                                 files,
@@ -480,6 +523,7 @@ class CatalogGenerator:
                             )
                             expected_dirs.update(top_dirs)
                             expected_files.update(top_files)
+                            item_files.update(top_files)
                         result.movies += 1
                     elif item.media_type in (
                         MediaType.tv,
@@ -504,6 +548,7 @@ class CatalogGenerator:
                         )
                         expected_dirs.update(dirs)
                         expected_files.update(files)
+                        item_files = set(files)
                         if (
                             item.id in douban_hot_items
                             and item.media_type == MediaType.tv
@@ -517,9 +562,15 @@ class CatalogGenerator:
                             )
                             expected_dirs.update(hot_dirs)
                             expected_files.update(hot_files)
+                            item_files.update(hot_files)
                         result.shows += 1
+                    processed_items[item.id] = item
+                    expected_files_by_item[item.id] = item_files
                     self.failures.resolve("generate", f"media_item:{item.id}")
                 except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc, PublishPathConflict):
+                        processed_items[item.id] = item
+                        expected_files_by_item[item.id] = set()
                     logger.exception("Generate failed for %s", item.title)
                     result.errors.append(f"{item.title}: {exc}")
                     self.failures.record(
@@ -532,6 +583,17 @@ class CatalogGenerator:
         finally:
             await image_client.aclose()
 
+        removed, changed_paths = self._remove_stale_item_files(
+            processed_items,
+            expected_files_by_item,
+            previous_logical_paths,
+        )
+        result.removed += removed
+        for path in sorted(changed_paths):
+            relative = str(path.relative_to(self.root))
+            if relative not in result.paths:
+                result.paths.append(relative)
+
         if cleanup_hot:
             result.removed += self._remove_stale_hot_files(expected_files)
         elif item_ids is None:
@@ -540,6 +602,243 @@ class CatalogGenerator:
             result.removed += self._cleanup_orphans(expected_dirs)
             self._prune_empty_dirs()
         return result
+
+    def _remove_stale_item_files(
+        self,
+        items: dict[str, MediaItem],
+        expected_by_item: dict[str, set[Path]],
+        previous_logical_paths: dict[str, dict[str, str | None]],
+    ) -> tuple[int, set[Path]]:
+        """Remove only generated aliases and sidecars owned by processed items."""
+        if not items or not self.strm_root.exists():
+            return 0, set()
+
+        canonical_owner: dict[Path, tuple[str, str]] = {}
+        for item_id, item in items.items():
+            for media_file in item.files:
+                canonical_owner[self._canonical_strm_path(media_file.id)] = (
+                    item_id,
+                    media_file.id,
+                )
+
+        stale: dict[str, set[Path]] = {item_id: set() for item_id in items}
+        for item_id, old_paths in previous_logical_paths.items():
+            if item_id not in items:
+                continue
+            expected = expected_by_item.get(item_id, set())
+            for media_file_id, old_value in old_paths.items():
+                if not old_value:
+                    continue
+                relative = Path(old_value)
+                old_path = self.root / relative
+                if (
+                    relative.is_absolute()
+                    or not old_path.parent.resolve().is_relative_to(self.root)
+                    or old_path in expected
+                ):
+                    continue
+                if self._strm_belongs_to(old_path, media_file_id):
+                    stale[item_id].add(old_path)
+
+        for hot_name in (
+            DOUBAN_HOT_TV_ROOT,
+            DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_TOP250_ROOT,
+        ):
+            hot_root = self.strm_root / hot_name
+            if not hot_root.exists():
+                continue
+            for path in hot_root.rglob("*.strm"):
+                owner = (
+                    canonical_owner.get(self._symlink_target_path(path))
+                    if path.is_symlink()
+                    else None
+                )
+                if owner and path not in expected_by_item.get(owner[0], set()):
+                    stale[owner[0]].add(path)
+
+        root_owners: dict[tuple[str, Path], bool] = {}
+        changed_paths: set[Path] = set()
+        for item_id, paths in stale.items():
+            for path in paths:
+                entry_root = self._published_entry_root(path)
+                if entry_root is not None:
+                    key = (item_id, entry_root)
+                    if key not in root_owners:
+                        root_owners[key] = self._entry_nfo_belongs_to(
+                            entry_root, item_id
+                        )
+                    changed_paths.add(entry_root)
+                else:
+                    changed_paths.add(path.parent)
+
+        removed = 0
+        for paths in stale.values():
+            for path in paths:
+                for generated in (
+                    path,
+                    path.with_suffix(".nfo"),
+                    path.with_name(f"{path.stem}-thumb.jpg"),
+                ):
+                    if generated.is_file() or generated.is_symlink():
+                        generated.unlink(missing_ok=True)
+                        removed += 1
+
+        for (item_id, entry_root), owned in root_owners.items():
+            if not owned or any(entry_root.rglob("*.strm")):
+                continue
+            expected = expected_by_item.get(item_id, set())
+            if any(path == entry_root or entry_root in path.parents for path in expected):
+                continue
+            generated_files = (
+                candidate
+                for candidate in entry_root.rglob("*")
+                if candidate.is_file() or candidate.is_symlink()
+            )
+            for path in sorted(
+                generated_files,
+                key=lambda candidate: len(candidate.parts),
+                reverse=True,
+            ):
+                if path.suffix.lower() == ".nfo" or LOCAL_ARTWORK_RE.fullmatch(path.name):
+                    path.unlink(missing_ok=True)
+                    removed += 1
+            for directory in sorted(
+                (candidate for candidate in entry_root.rglob("*") if candidate.is_dir()),
+                key=lambda candidate: len(candidate.parts),
+                reverse=True,
+            ):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+            try:
+                entry_root.rmdir()
+            except OSError:
+                pass
+
+        for item_id, item in items.items():
+            expected = expected_by_item.get(item_id, set())
+            for media_file in item.files:
+                canonical = self.link_root / f"{media_file.id}.strm"
+                has_published_alias = any(
+                    path.suffix.lower() == ".strm"
+                    and path.is_symlink()
+                    and self._symlink_target_path(path)
+                    == self._canonical_strm_path(media_file.id)
+                    for path in expected
+                )
+                if not has_published_alias and (
+                    canonical.is_file() or canonical.is_symlink()
+                ):
+                    canonical.unlink(missing_ok=True)
+                    removed += 1
+                if not media_file.logical_path:
+                    continue
+                relative = Path(media_file.logical_path)
+                logical_path = self.root / relative
+                if (
+                    relative.is_absolute()
+                    or not logical_path.parent.resolve().is_relative_to(self.root)
+                ):
+                    media_file.logical_path = None
+                    continue
+                if logical_path not in expected:
+                    media_file.logical_path = None
+
+        return removed, changed_paths
+
+    def _strm_belongs_to(self, path: Path, media_file_id: str) -> bool:
+        return self._strm_media_file_id(path) == media_file_id
+
+    def _strm_media_file_id(self, path: Path) -> str | None:
+        if path.is_symlink():
+            target = self._symlink_target_path(path)
+            if target.parent == self.link_root.resolve() and re.fullmatch(
+                r"[A-Za-z0-9_-]+\.strm", target.name
+            ):
+                return target.stem
+            return None
+        if not path.is_file() or path.stat().st_size > 16 * 1024:
+            return None
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None
+        match = re.search(r"/api/v1/play/([A-Za-z0-9_-]+)", content)
+        return match.group(1) if match else None
+
+    def _canonical_strm_path(self, media_file_id: str) -> Path:
+        return self.link_root.resolve() / f"{media_file_id}.strm"
+
+    @staticmethod
+    def _symlink_target_path(path: Path) -> Path:
+        target = Path(os.readlink(path))
+        if not target.is_absolute():
+            target = path.parent / target
+        return target.parent.resolve() / target.name
+
+    def _ensure_entry_available(self, entry_root: Path, item: MediaItem) -> None:
+        if not entry_root.exists():
+            return
+        owner = self._entry_streamweave_id(entry_root)
+        if owner and owner != item.id:
+            raise PublishPathConflict(
+                f"发布目录已属于其他媒体条目: {entry_root.relative_to(self.root)}"
+            )
+        media_file_ids = {media_file.id for media_file in item.files}
+        foreign_strm = any(
+            self._strm_media_file_id(path) not in media_file_ids
+            for path in entry_root.rglob("*.strm")
+        )
+        if foreign_strm:
+            raise PublishPathConflict(
+                f"发布目录包含其他媒体文件: {entry_root.relative_to(self.root)}"
+            )
+
+    def _published_entry_root(self, path: Path) -> Path | None:
+        try:
+            relative = path.relative_to(self.strm_root)
+        except ValueError:
+            return None
+        parts = relative.parts
+        if len(parts) < 3:
+            return None
+        category = parts[0]
+        if category in {
+            DOUBAN_HOT_TV_ROOT,
+            DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_TOP250_ROOT,
+        }:
+            return self.strm_root / category / parts[1]
+        if category not in {"电影", "电视剧", "短剧", "动漫", "纪录片"}:
+            return None
+        if parts[1] in KNOWN_REGIONS or (
+            category == "动漫" and parts[1] in {"新番", "经典"}
+        ):
+            if len(parts) < 4:
+                return None
+            return self.strm_root / category / parts[1] / parts[2]
+        return self.strm_root / category / parts[1]
+
+    @staticmethod
+    def _entry_nfo_belongs_to(entry_root: Path, item_id: str) -> bool:
+        return CatalogGenerator._entry_streamweave_id(entry_root) == item_id
+
+    @staticmethod
+    def _entry_streamweave_id(entry_root: Path) -> str | None:
+        for name in ("movie.nfo", "tvshow.nfo"):
+            nfo = entry_root / name
+            if not (nfo.is_file() or nfo.is_symlink()):
+                continue
+            try:
+                root = ET.parse(nfo).getroot()
+            except (ET.ParseError, OSError):
+                continue
+            for node in root.findall("uniqueid"):
+                if node.get("type") == "streamweave" and (node.text or "").strip():
+                    return (node.text or "").strip()
+        return None
 
     def _remove_stale_hot_files(self, expected: set[Path]) -> int:
         """Remove obsolete aliases only from the generated hot-list roots."""
@@ -623,12 +922,13 @@ class CatalogGenerator:
             self.root, Path("STRM") / "电影" / media_region(item)
         )
         folder = ensure_within(self.root, region_dir.relative_to(self.root) / folder_name)
+        self._ensure_entry_available(folder, item)
         folder.mkdir(parents=True, exist_ok=True)
 
         active_files = [
             f
             for f in item.files
-            if f.status in (ItemStatus.active, ItemStatus.unmatched)
+            if f.status == ItemStatus.active
             and any(
                 source.status == SourceStatus.available and source.share_file_id
                 for source in f.sources
@@ -674,9 +974,13 @@ class CatalogGenerator:
         )
         folder_name = movie_folder(item.title, item.year)
         region_dir = ensure_within(
-            self.root, Path("STRM") / root_name / media_region(item)
+            self.root,
+            Path("STRM") / root_name / (
+                self._anime_section(item) or media_region(item)
+            ),
         )
         show_dir = ensure_within(self.root, region_dir.relative_to(self.root) / folder_name)
+        self._ensure_entry_available(show_dir, item)
         show_dir.mkdir(parents=True, exist_ok=True)
         strm_paths: list[Path] = []
         episode_rows: list[
@@ -684,7 +988,7 @@ class CatalogGenerator:
         ] = []
 
         for mf in item.files:
-            if mf.status not in (ItemStatus.active, ItemStatus.unmatched):
+            if mf.status != ItemStatus.active:
                 continue
             if not any(
                 source.status == SourceStatus.available and source.share_file_id

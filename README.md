@@ -330,7 +330,7 @@ docker exec sw-emby /bin/ffprobe -v error \
 | `CATALOG_SUPPLEMENT_BATCH_SIZE` | `200` | 每轮补库目标数 |
 | `EMBY_URL` / `EMBY_API_KEY` | 空 | Emby API 连接与刷新凭据 |
 
-管理后台保存的 Cookie、Token 和密码使用项目加密密钥加密，接口只返回“已配置”状态。数据库、Redis、加密密钥等基础配置应放入未跟踪的 `.env` 或外部 Secret 管理器。
+管理后台保存的 Cookie、Token 和密码使用项目加密密钥加密。常规设置接口只返回“已配置”状态；打开编辑弹窗时，后台才按当前分组读取已加密保存的凭据，且响应禁止缓存。数据库、Redis、加密密钥等基础配置应放入未跟踪的 `.env` 或外部 Secret 管理器。
 
 ## 管理后台
 
