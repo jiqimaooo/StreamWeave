@@ -1,8 +1,13 @@
+import asyncio
+import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
+from apps.api.routes import dashboard
 from apps.api.routes.dashboard import _scan_catalog
 from internal.db.models import SystemEvent, SystemSetting, TaskState
 from internal.monitoring import recover_interrupted_tasks
@@ -46,6 +51,52 @@ def test_dashboard_catalog_counts_titles_not_episodes(tmp_path: Path):
         "anime": 1,
         "documentary": 1,
     }
+
+
+@pytest.mark.asyncio
+async def test_dashboard_uses_stale_snapshot_while_refreshing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = tmp_path / "media-library" / "STRM"
+    root.mkdir(parents=True)
+    cached_categories = [
+        {"key": "movie", "label": "电影", "count": 12},
+        {"key": "series", "label": "剧集", "count": 8},
+    ]
+    (root.parent / dashboard.CATALOG_CACHE_FILENAME).write_text(
+        json.dumps(
+            {
+                "root": str(root.resolve()),
+                "scanned_at": time.time() - dashboard.CATALOG_CACHE_TTL_SECONDS - 1,
+                "categories": cached_categories,
+                "strm_count": 120,
+            }
+        ),
+        encoding="utf-8",
+    )
+    refresh_started = threading.Event()
+    allow_refresh = threading.Event()
+
+    def slow_refresh(_root: Path):
+        refresh_started.set()
+        while not allow_refresh.is_set():
+            time.sleep(0.001)
+        return cached_categories, 120
+
+    monkeypatch.setattr(dashboard, "_catalog_cache", None)
+    monkeypatch.setattr(dashboard, "_catalog_refresh_task", None)
+    monkeypatch.setattr(dashboard, "_refresh_catalog_cache", slow_refresh)
+
+    started = time.perf_counter()
+    categories, strm_count = await dashboard._catalog_stats(root)
+
+    assert time.perf_counter() - started < 0.1
+    assert categories == cached_categories
+    assert strm_count == 120
+    assert await asyncio.to_thread(refresh_started.wait, 1)
+    allow_refresh.set()
+    assert dashboard._catalog_refresh_task is not None
+    await dashboard._catalog_refresh_task
 
 
 @pytest.mark.asyncio

@@ -1,18 +1,22 @@
 from __future__ import annotations
 
-import time
+import asyncio
+import json
 import os
+import time
 from pathlib import Path
 
 from fastapi import APIRouter
 from pydantic import BaseModel
 
 from apps.api.deps import CurrentAdmin, DbSession
+from internal.common.logging import get_logger
 from internal.config.runtime import get_effective_settings
 from internal.emby.client import EmbyClient
 from internal.openlist.client import OpenListClient
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+logger = get_logger(__name__)
 
 CATEGORY_ORDER = (
     ("movie", "电影", "电影", "movie.nfo"),
@@ -21,7 +25,10 @@ CATEGORY_ORDER = (
     ("anime", "动漫", "动漫", "tvshow.nfo"),
     ("documentary", "纪录片", "纪录片", "tvshow.nfo"),
 )
+CATALOG_CACHE_TTL_SECONDS = 300
+CATALOG_CACHE_FILENAME = ".streamweave-dashboard.json"
 _catalog_cache: tuple[float, str, list[dict], int] | None = None
+_catalog_refresh_task: asyncio.Task[None] | None = None
 
 
 class CategoryStat(BaseModel):
@@ -63,15 +70,73 @@ def _scan_catalog(root: Path) -> tuple[list[dict], int]:
     return categories, strm_count
 
 
-def _catalog_stats(root: Path) -> tuple[list[dict], int]:
+def _cache_path(root: Path) -> Path:
+    return root.parent / CATALOG_CACHE_FILENAME
+
+
+def _load_catalog_cache(root: Path) -> tuple[float, str, list[dict], int] | None:
     global _catalog_cache
-    now = time.monotonic()
     root_key = str(root.resolve())
-    if _catalog_cache and _catalog_cache[1] == root_key and now - _catalog_cache[0] < 30:
-        return _catalog_cache[2], _catalog_cache[3]
+    if _catalog_cache and _catalog_cache[1] == root_key:
+        return _catalog_cache
+    try:
+        payload = json.loads(_cache_path(root).read_text(encoding="utf-8"))
+        categories = payload["categories"]
+        strm_count = int(payload["strm_count"])
+        scanned_at = float(payload["scanned_at"])
+        if payload["root"] != root_key or not isinstance(categories, list):
+            return None
+    except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    _catalog_cache = (scanned_at, root_key, categories, strm_count)
+    return _catalog_cache
+
+
+def _refresh_catalog_cache(root: Path) -> tuple[list[dict], int]:
+    global _catalog_cache
+    root_key = str(root.resolve())
     categories, strm_count = _scan_catalog(root)
-    _catalog_cache = (now, root_key, categories, strm_count)
+    scanned_at = time.time()
+    _catalog_cache = (scanned_at, root_key, categories, strm_count)
+    payload = {
+        "root": root_key,
+        "scanned_at": scanned_at,
+        "categories": categories,
+        "strm_count": strm_count,
+    }
+    cache_path = _cache_path(root)
+    temporary_path = cache_path.with_suffix(f"{cache_path.suffix}.tmp")
+    temporary_path.write_text(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    temporary_path.replace(cache_path)
     return categories, strm_count
+
+
+async def _refresh_catalog_cache_in_background(root: Path) -> None:
+    global _catalog_refresh_task
+    try:
+        await asyncio.to_thread(_refresh_catalog_cache, root)
+    except Exception:  # noqa: BLE001
+        logger.exception("Dashboard catalog cache refresh failed")
+    finally:
+        _catalog_refresh_task = None
+
+
+async def _catalog_stats(root: Path) -> tuple[list[dict], int]:
+    global _catalog_refresh_task
+    cached = _load_catalog_cache(root)
+    if cached:
+        if (
+            time.time() - cached[0] >= CATALOG_CACHE_TTL_SECONDS
+            and _catalog_refresh_task is None
+        ):
+            _catalog_refresh_task = asyncio.create_task(
+                _refresh_catalog_cache_in_background(root)
+            )
+        return cached[2], cached[3]
+    return await asyncio.to_thread(_refresh_catalog_cache, root)
 
 
 @router.get("", response_model=DashboardResponse)
@@ -79,9 +144,11 @@ async def dashboard(db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
     lib = Path(settings.media_library_path)
     strm_root = lib / "STRM"
-    categories, strm_count = _catalog_stats(strm_root)
-    openlist = await OpenListClient(settings).ping()
-    emby = await EmbyClient(settings).test_connection()
+    (categories, strm_count), openlist, emby = await asyncio.gather(
+        _catalog_stats(strm_root),
+        OpenListClient(settings).ping(),
+        EmbyClient(settings).test_connection(),
+    )
     mount = Path(settings.webdav_mount_path)
     mount_ok = mount.exists() and any(mount.iterdir()) if mount.exists() else False
     return DashboardResponse(
