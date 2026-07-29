@@ -221,7 +221,11 @@ function TaskCard({ task }: { task: Task }) {
 function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void }) {
   const client = useQueryClient();
   const [scheduleType, setScheduleType] = useState<ScheduleType>(task.schedule_type);
-  const [startAt, setStartAt] = useState(() => toShanghaiDateTimeInput(task.schedule_start_at));
+  const [startAtParts, setStartAtParts] = useState(() => {
+    const [date, time] = toShanghaiDateTimeInput(task.schedule_start_at).split("T");
+    return { date, time };
+  });
+  const startAt = startAtParts.date && startAtParts.time ? `${startAtParts.date}T${startAtParts.time}` : "";
   const [cronExpression, setCronExpression] = useState(task.cron_expression || "");
   const cronValid = scheduleType !== "cron" || cronExpression.trim().split(/\s+/).length === 5;
   const formValid = Boolean(startAt) && cronValid;
@@ -287,17 +291,30 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
 
         <div className="space-y-5 px-5 py-5">
           <div>
-            <label htmlFor={`task-start-${task.key}`} className="text-sm font-medium text-slate-800">
-              起始日期与时间
-            </label>
-            <input
-              id={`task-start-${task.key}`}
-              type="datetime-local"
-              step={60}
-              value={startAt}
-              onChange={(event) => setStartAt(event.target.value)}
-              className="mt-2 min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm tabular-nums text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
-            />
+            <div className="text-sm font-medium text-slate-800">起始日期与时间</div>
+            <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_10rem]">
+              <label htmlFor={`task-start-date-${task.key}`} className="block">
+                <span className="mb-1.5 block text-xs text-slate-500">日期</span>
+                <input
+                  id={`task-start-date-${task.key}`}
+                  type="date"
+                  value={startAtParts.date}
+                  onChange={(event) => setStartAtParts((current) => ({ ...current, date: event.target.value }))}
+                  className="min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm tabular-nums text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </label>
+              <label htmlFor={`task-start-time-${task.key}`} className="block">
+                <span className="mb-1.5 block text-xs text-slate-500">时间</span>
+                <input
+                  id={`task-start-time-${task.key}`}
+                  type="time"
+                  step={60}
+                  value={startAtParts.time}
+                  onChange={(event) => setStartAtParts((current) => ({ ...current, time: event.target.value }))}
+                  className="min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm tabular-nums text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </label>
+            </div>
             <p className="mt-1.5 text-2xs text-slate-400">
               北京时间；如果起始时间已过去，将从下一次符合规则的时间执行。
             </p>
