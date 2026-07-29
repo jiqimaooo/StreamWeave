@@ -125,6 +125,16 @@ async def list_tasks(db: DbSession, admin: CurrentAdmin):
         )
     ).all()
     counts = {status.value: int(count) for status, count in status_rows}
+    repair_status_rows = (
+        await db.execute(
+            select(CatalogTarget.status, func.count())
+            .where(CatalogTarget.source == "repair")
+            .group_by(CatalogTarget.status)
+        )
+    ).all()
+    repair_counts = {
+        status.value: int(count) for status, count in repair_status_rows
+    }
     now = datetime.now(timezone.utc)
     ready = int(
         (
@@ -170,10 +180,43 @@ async def list_tasks(db: DbSession, admin: CurrentAdmin):
         "unresolved_shares": unresolved_shares,
         "waiting_retry": max(0, (counts.get("pending", 0) + counts.get("not_found", 0)) - ready),
     }
-    return [
-        _serialize(by_key[key], catalog if key == "catalog_supplement" else None)
-        for key in TASK_LABELS
-    ]
+    payloads = []
+    supplement = by_key["catalog_supplement"]
+    for key in TASK_LABELS:
+        payload = _serialize(
+            by_key[key], catalog if key == "catalog_supplement" else None
+        )
+        cleanup_waiting_for_supplement = (
+            key == "catalog_cleanup"
+            and payload["status"] == "running"
+            and payload["total"] == 0
+            and supplement.status == "running"
+        )
+        if cleanup_waiting_for_supplement:
+            repair_total = sum(repair_counts.values())
+            repair_completed = (
+                repair_counts.get("matched", 0)
+                + repair_counts.get("not_found", 0)
+            )
+            repair_phase = (
+                f"正在补搜失效资源 {repair_completed}/{repair_total}"
+                if repair_total
+                else "正在补搜失效资源"
+            )
+            payload.update(
+                phase=(
+                    f"{repair_phase} · "
+                    f"{supplement.phase or '正在处理'}"
+                ),
+                completed=(
+                    repair_completed if repair_total else supplement.completed
+                ),
+                total=repair_total or supplement.total,
+                rate_per_hour=supplement.rate_per_hour,
+                eta_seconds=supplement.eta_seconds,
+            )
+        payloads.append(payload)
+    return payloads
 
 
 @router.patch("/{key}/schedule")

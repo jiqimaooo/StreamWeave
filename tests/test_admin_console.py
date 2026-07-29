@@ -211,6 +211,44 @@ async def test_task_commands_are_persistent(client, auth_headers, session):
 
 
 @pytest.mark.asyncio
+async def test_cleanup_exposes_linked_supplement_progress(
+    client,
+    auth_headers,
+    session,
+):
+    listed = await client.get("/api/v1/tasks", headers=auth_headers)
+    assert listed.status_code == 200
+    cleanup = await session.get(TaskState, "catalog_cleanup")
+    supplement = await session.get(TaskState, "catalog_supplement")
+    assert cleanup is not None and supplement is not None
+    cleanup.status = "running"
+    cleanup.phase = "正在启动"
+    cleanup.completed = 0
+    cleanup.total = 0
+    supplement.status = "running"
+    supplement.phase = "正在验证本批资源 55/100"
+    supplement.completed = 55
+    supplement.total = 100
+    supplement.rate_per_hour = 600
+    supplement.eta_seconds = 5106
+    await session.commit()
+
+    listed = await client.get("/api/v1/tasks", headers=auth_headers)
+
+    assert listed.status_code == 200
+    cleanup_payload = next(
+        row for row in listed.json() if row["key"] == "catalog_cleanup"
+    )
+    assert cleanup_payload["phase"] == (
+        "正在补搜失效资源 · 正在验证本批资源 55/100"
+    )
+    assert cleanup_payload["completed"] == 55
+    assert cleanup_payload["total"] == 100
+    assert cleanup_payload["rate_per_hour"] == 600
+    assert cleanup_payload["eta_seconds"] == 5106
+
+
+@pytest.mark.asyncio
 async def test_removed_management_endpoints_return_404(client, auth_headers):
     assert (await client.get("/api/v1/media", headers=auth_headers)).status_code == 404
     assert (await client.get("/api/v1/transfers", headers=auth_headers)).status_code == 404

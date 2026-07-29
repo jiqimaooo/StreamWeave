@@ -620,6 +620,7 @@ async def test_disabled_linked_supplement_drains_productive_batches(monkeypatch)
     from apps.worker import main as worker
 
     calls = 0
+    batches = []
 
     async def fake_run_monitored(*args, **kwargs):
         nonlocal calls
@@ -639,6 +640,9 @@ async def test_disabled_linked_supplement_drains_productive_batches(monkeypatch)
     async def reset_schedule(**_kwargs):
         return None
 
+    async def after_batch(result):
+        batches.append(result["completed"])
+
     monkeypatch.setattr(worker, "run_monitored", fake_run_monitored)
     monkeypatch.setattr(worker, "_task_paused", paused)
     monkeypatch.setattr(worker, "_catalog_work_remaining", remaining)
@@ -648,8 +652,12 @@ async def test_disabled_linked_supplement_drains_productive_batches(monkeypatch)
         reset_schedule,
     )
 
-    await worker.run_catalog_supplement(allow_disabled=True)
+    await worker.run_catalog_supplement(
+        allow_disabled=True,
+        after_batch=after_batch,
+    )
     assert calls == 2
+    assert batches == [1, 1]
 
 
 @pytest.mark.asyncio
