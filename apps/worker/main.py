@@ -688,7 +688,7 @@ async def op_catalog_cleanup() -> dict:
             }
             for status in repair_states
         )
-        if unresolved or unsearchable:
+        if unresolved:
             return {
                 "completed": len(repair_target_ids) - unresolved,
                 "total": len(repair_target_ids) + unsearchable,
@@ -699,17 +699,6 @@ async def op_catalog_cleanup() -> dict:
                 "repair_unsearchable": unsearchable,
                 "phase": "补搜未完成，本轮未执行删除",
             }
-    elif unsearchable:
-        return {
-            "completed": 0,
-            "total": unsearchable,
-            "success": 0,
-            "failed": 0,
-            "repair_queued": 0,
-            "repair_unresolved": 0,
-            "repair_unsearchable": unsearchable,
-            "phase": "存在无法定向搜索的孤儿资源，本轮未执行删除",
-        }
     async with expand_lock:
         async with factory() as progress_session:
             await update_task_progress(
@@ -733,6 +722,7 @@ async def op_catalog_cleanup() -> dict:
         "removed": result.removed,
         "strm_files": result.strm_files,
         "repair_queued": len(repair_target_ids),
+        "repair_unsearchable": unsearchable,
     }
 
 

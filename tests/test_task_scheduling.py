@@ -424,6 +424,50 @@ async def test_orphan_cleanup_queues_repair_before_deletion(session):
 
 
 @pytest.mark.asyncio
+async def test_orphan_cleanup_deletes_unsearchable_items(
+    session,
+    monkeypatch,
+):
+    from apps.worker import main as worker
+
+    await ensure_task_states(session)
+    await session.commit()
+    generated = False
+
+    class FakeResult:
+        movies = 1
+        shows = 0
+        removed = 3
+        errors = []
+        strm_files = 0
+
+    class FakeGenerator:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def generate_all(self):
+            nonlocal generated
+            generated = True
+            return FakeResult()
+
+    async def fake_settings():
+        return object()
+
+    async def fake_queue(_session):
+        return set(), 3
+
+    monkeypatch.setattr(worker, "_settings", fake_settings)
+    monkeypatch.setattr(worker, "_queue_orphan_repairs", fake_queue)
+    monkeypatch.setattr(worker, "CatalogGenerator", FakeGenerator)
+
+    result = await worker.op_catalog_cleanup()
+
+    assert generated is True
+    assert result["removed"] == 3
+    assert result["repair_unsearchable"] == 3
+
+
+@pytest.mark.asyncio
 async def test_wake_only_moves_enabled_task_forward(session):
     await ensure_task_states(session)
     state = await session.get(TaskState, "catalog_supplement")
