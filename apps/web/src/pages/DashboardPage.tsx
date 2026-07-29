@@ -75,8 +75,13 @@ function TaskCard({ task }: { task: Task }) {
   }, [task.enabled]);
 
   const command = useMutation({
-    mutationFn: (action: string) => api(`/api/v1/tasks/${task.key}/${action}`, { method: "POST" }),
-    onSuccess: () => client.invalidateQueries({ queryKey: ["tasks"] }),
+    mutationFn: (action: string) => api<Task>(`/api/v1/tasks/${task.key}/${action}`, { method: "POST" }),
+    onSuccess: (updated: Task) => {
+      client.setQueryData<Task[]>(["tasks"], (current) =>
+        current?.map((row) => row.key === updated.key ? updated : row),
+      );
+      client.invalidateQueries({ queryKey: ["tasks"] });
+    },
   });
   const toggle = useMutation({
     mutationFn: (nextEnabled: boolean) => api(`/api/v1/tasks/${task.key}/schedule`, {
@@ -87,8 +92,8 @@ function TaskCard({ task }: { task: Task }) {
     onSettled: () => client.invalidateQueries({ queryKey: ["tasks"] }),
   });
 
-  const running = task.status === "running";
-  const stopping = running && task.stop_requested;
+  const active = task.status === "queued" || task.status === "running";
+  const stopping = active && task.stop_requested;
   const cleanup = task.key === "catalog_cleanup";
   const interactionError = toggle.error || command.error;
 
@@ -200,14 +205,14 @@ function TaskCard({ task }: { task: Task }) {
             编辑
           </Button>
           <Button
-            variant={running ? "danger" : "primary"}
+            variant={active ? "danger" : "primary"}
             disabled={command.isPending || stopping}
-            onClick={() => command.mutate(running ? "stop" : task.status === "failed" ? "retry" : "run")}
+            onClick={() => command.mutate(active ? "stop" : task.status === "failed" ? "retry" : "run")}
           >
             {command.isPending
-              ? running ? "正在停止…" : "提交中…"
+              ? active ? "正在停止…" : "提交中…"
               : stopping ? "正在停止…"
-              : running ? "停止执行"
+              : active ? "停止执行"
               : task.status === "failed" ? "重试" : "立即运行"}
           </Button>
         </div>
@@ -421,7 +426,7 @@ function ProgressLine({ label, completed, total, color }: { label: string; compl
 
 function TaskBadge({ status }: { status: string }) {
   const config: Record<string, [string, "default" | "success" | "warning" | "danger" | "info"]> = {
-    running: ["运行中", "info"], success: ["已完成", "success"], failed: ["失败", "danger"], paused: ["已暂停", "warning"], idle: ["等待中", "default"],
+    queued: ["等待执行", "info"], running: ["运行中", "info"], success: ["已完成", "success"], failed: ["失败", "danger"], paused: ["已暂停", "warning"], idle: ["等待中", "default"],
   };
   const [label, tone] = config[status] || [status, "default"];
   return <Badge tone={tone}>{label}</Badge>;
