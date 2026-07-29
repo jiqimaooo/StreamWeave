@@ -670,7 +670,41 @@ async def op_catalog_cleanup() -> dict:
         )
         await repair_session.commit()
     if repair_target_ids:
-        await run_catalog_supplement(allow_disabled=True)
+        async def publish_repair_progress(_result: dict | None = None) -> None:
+            async with factory() as progress_session:
+                repair_states = list(
+                    (
+                        await progress_session.execute(
+                            select(CatalogTarget.status).where(
+                                CatalogTarget.id.in_(repair_target_ids)
+                            )
+                        )
+                    ).scalars()
+                )
+                resolved = sum(
+                    status in {
+                        CatalogTargetStatus.matched,
+                        CatalogTargetStatus.not_found,
+                    }
+                    for status in repair_states
+                )
+                await update_task_progress(
+                    progress_session,
+                    "catalog_cleanup",
+                    status="running",
+                    phase=(
+                        f"正在补搜失效资源 {resolved}/{len(repair_target_ids)}"
+                    ),
+                    completed=resolved,
+                    total=len(repair_target_ids) + unsearchable,
+                )
+                await progress_session.commit()
+
+        await publish_repair_progress()
+        await run_catalog_supplement(
+            allow_disabled=True,
+            after_batch=publish_repair_progress,
+        )
         async with factory() as check_session:
             repair_states = list(
                 (
@@ -914,17 +948,26 @@ async def reset_catalog_supplement_idle_schedule(
     return next_run_at
 
 
-async def run_catalog_supplement(*, allow_disabled: bool = False) -> dict:
+async def run_catalog_supplement(
+    *,
+    allow_disabled: bool = False,
+    after_batch: Callable[[dict], Awaitable[None]] | None = None,
+) -> dict:
     """Drain productive supplement batches, then return to the idle schedule."""
     if supplement_drain_lock.locked():
         return {"skipped": True}
     async with supplement_drain_lock:
         return await _drain_catalog_supplement(
             allow_disabled=allow_disabled,
+            after_batch=after_batch,
         )
 
 
-async def _drain_catalog_supplement(*, allow_disabled: bool = False) -> dict:
+async def _drain_catalog_supplement(
+    *,
+    allow_disabled: bool = False,
+    after_batch: Callable[[dict], Awaitable[None]] | None = None,
+) -> dict:
     first_batch = True
     result: dict = {"completed": 0, "total": 0}
     while True:
@@ -941,6 +984,8 @@ async def _drain_catalog_supplement(*, allow_disabled: bool = False) -> dict:
         )
         if result.get("skipped"):
             return result
+        if after_batch is not None:
+            await after_batch(result)
         if int(result.get("work_progressed", 0)) <= 0:
             await reset_catalog_supplement_idle_schedule()
             return result
