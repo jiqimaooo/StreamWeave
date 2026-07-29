@@ -709,6 +709,8 @@ async def supplement_catalog(
             target.status = CatalogTargetStatus.not_found
             target.next_search_at = _retry_at(target.search_attempts)
             result.not_found += 1
+            if target.matched_media_item_id:
+                result.media_item_ids.add(target.matched_media_item_id)
             failures.record(
                 "resource",
                 f"catalog_target:{target.id}",

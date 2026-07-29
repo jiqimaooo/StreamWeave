@@ -15,7 +15,8 @@
       "demo_data": true,
       "metadata": {
         "genre": ["Sci-Fi", "Drama"],
-        "note": "demo_data"
+        "note": "demo_data",
+        "metadata_hydrated": true
       },
       "files": [
         {
@@ -54,6 +55,9 @@
       "tmdb_id": "demo-tmdb-329865",
       "status": "active",
       "demo_data": true,
+      "metadata": {
+        "metadata_hydrated": true
+      },
       "files": [
         {
           "id": "mf_test_002",
@@ -99,6 +103,9 @@
       "tmdb_id": "demo-tmdb-tv-90001",
       "status": "active",
       "demo_data": true,
+      "metadata": {
+        "metadata_hydrated": true
+      },
       "episodes": [
         {
           "id": "me_demo_s01e01",
@@ -201,6 +208,9 @@
       "tmdb_id": "demo-tmdb-anime-70001",
       "status": "active",
       "demo_data": true,
+      "metadata": {
+        "metadata_hydrated": true
+      },
       "episodes": [
         {
           "id": "me_demo_anime_s01e01",

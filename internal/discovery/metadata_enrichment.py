@@ -140,6 +140,7 @@ async def enrich_metadata_batch(
                     "metadata_hydrated": True,
                     "metadata_unavailable": True,
                     "region": "其他",
+                    "publishable": False,
                 }
             )
             item.extra_meta = json.dumps(

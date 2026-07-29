@@ -431,10 +431,10 @@ async def op_supplement() -> dict:
             # Generation can take minutes on large libraries and must not keep the
             # whole supplement batch invisible in an open transaction.
             await session.commit()
-            if expanded.items_expanded or matched:
-                affected_item_ids = expanded.item_ids | (
-                    result.media_item_ids if result else set()
-                )
+            affected_item_ids = expanded.item_ids | (
+                result.media_item_ids if result else set()
+            )
+            if affected_item_ids:
                 async with factory() as progress_session:
                     await update_task_progress(
                         progress_session, "catalog_supplement", status="running",
@@ -455,7 +455,7 @@ async def op_supplement() -> dict:
                     )
                     await progress_session.commit()
                 await session.commit()
-            if expanded.items_expanded or matched:
+            if affected_item_ids:
                 await EmbyClient(settings).notify_media_updated(generated.paths)
             target_processed = (
                 result.matched + result.not_found + result.skipped if result else 0

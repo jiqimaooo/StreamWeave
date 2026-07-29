@@ -192,6 +192,7 @@ def apply_tmdb_details(item: MediaItem, details: dict) -> None:
         except (TypeError, ValueError):
             raw_meta = {}
     raw_meta.update(metadata_from_details(media_type, details))
+    raw_meta.pop("metadata_unavailable", None)
     if previous_artwork != (item.poster_path, item.backdrop_path):
         raw_meta["artwork_cached"] = False
     item.extra_meta = json.dumps(raw_meta, ensure_ascii=False, separators=(",", ":"))
