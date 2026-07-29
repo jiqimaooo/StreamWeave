@@ -45,6 +45,7 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "cron_expression": row.cron_expression,
         "timezone": TASK_TIMEZONE_NAME,
         "status": row.status,
+        "stop_requested": row.cancel_requested,
         "phase": row.phase,
         "completed": row.completed,
         "total": row.total,
@@ -265,6 +266,16 @@ async def _command(key: str, command: str, db: DbSession) -> dict:
         state = await request_task_run(db, key)
     elif command == "retry":
         state = await request_task_run(db, key, retry=True)
+    elif command == "stop":
+        state.run_requested = False
+        state.retry_requested = False
+        if state.status == "running":
+            state.cancel_requested = True
+            state.phase = "正在停止"
+        else:
+            state.cancel_requested = False
+            state.status = "idle"
+            state.phase = "已停止"
     await add_event(
         db, level="info", module="tasks", event_type=f"task.{command}",
         task_key=key, message=f"{state.label}：{command}",
@@ -292,3 +303,8 @@ async def resume_task(key: str, db: DbSession, admin: CurrentAdmin):
 @router.post("/{key}/retry")
 async def retry_task(key: str, db: DbSession, admin: CurrentAdmin):
     return await _command(key, "retry", db)
+
+
+@router.post("/{key}/stop")
+async def stop_task(key: str, db: DbSession, admin: CurrentAdmin):
+    return await _command(key, "stop", db)

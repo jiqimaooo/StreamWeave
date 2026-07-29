@@ -98,10 +98,13 @@ export function Button({
   );
 }
 
-export function PageHeader({ title, desc }: { title: string; desc?: string }) {
+export function PageHeader({ title, desc, action }: { title: string; desc?: string; action?: React.ReactNode }) {
   return (
     <div className="mb-5">
-      <h1 className="text-lg font-semibold text-slate-900">{title}</h1>
+      <div className="flex items-center gap-1">
+        <h1 className="text-lg font-semibold text-slate-900">{title}</h1>
+        {action}
+      </div>
       {desc && <p className="text-sm text-slate-500 mt-1">{desc}</p>}
     </div>
   );

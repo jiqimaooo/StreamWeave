@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import { Alert, Badge, Button, Card, PageHeader, Stat } from "../components/ui";
+import { Alert, Badge, Button, PageHeader, Stat } from "../components/ui";
 
 type Dash = {
   category_count: number;
@@ -15,7 +15,7 @@ type Dash = {
 };
 
 type Task = {
-  key: string; label: string; status: string; phase?: string; completed: number; total: number;
+  key: string; label: string; status: string; stop_requested: boolean; phase?: string; completed: number; total: number;
   success_count: number; failure_count: number; rate_per_hour?: number; eta_seconds?: number;
   last_error?: string; last_started_at?: string; last_finished_at?: string; next_run_at?: string;
   description: string; enabled: boolean; schedule_type: ScheduleType;
@@ -36,22 +36,15 @@ export default function DashboardPage() {
 
   return (
     <div>
-      <PageHeader title="仪表盘" desc="资源库概览、服务健康状态与后台任务进度" />
+      <PageHeader
+        title="仪表盘"
+        action={<HealthIndicator data={data} />}
+        desc="资源库概览与后台任务进度"
+      />
       <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
         <Stat label="资源分类" value={`${data.category_count} 类`} />
         <Stat label="STRM 文件" value={data.strm_count.toLocaleString()} />
         {visible.map((category) => <Stat key={category.key} label={category.label} value={`${category.count.toLocaleString()} 部`} />)}
-      </div>
-
-      <div className="mb-4">
-        <Card title="服务状态">
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <ServiceRow label="OpenList" ok={data.openlist.ok} detail={data.openlist.message} />
-            <ServiceRow label="Emby" ok={data.emby.ok} detail={[data.emby.server_name, data.emby.version].filter(Boolean).join(" · ") || data.emby.message} />
-            <ServiceRow label="媒体库目录" ok={data.media_library.exists} detail={data.media_library.path} />
-            <ServiceRow label="WebDAV 挂载" ok={data.webdav_mount.has_content} detail={data.webdav_mount.path} />
-          </div>
-        </Card>
       </div>
 
       <section aria-labelledby="scheduled-tasks-title">
@@ -95,6 +88,7 @@ function TaskCard({ task }: { task: Task }) {
   });
 
   const running = task.status === "running";
+  const stopping = running && task.stop_requested;
   const cleanup = task.key === "catalog_cleanup";
   const interactionError = toggle.error || command.error;
 
@@ -206,10 +200,15 @@ function TaskCard({ task }: { task: Task }) {
             编辑
           </Button>
           <Button
-            disabled={command.isPending || running}
-            onClick={() => command.mutate(task.status === "failed" ? "retry" : "run")}
+            variant={running ? "danger" : "primary"}
+            disabled={command.isPending || stopping}
+            onClick={() => command.mutate(running ? "stop" : task.status === "failed" ? "retry" : "run")}
           >
-            {command.isPending ? "提交中…" : task.status === "failed" ? "重试" : "立即运行"}
+            {command.isPending
+              ? running ? "正在停止…" : "提交中…"
+              : stopping ? "正在停止…"
+              : running ? "停止执行"
+              : task.status === "failed" ? "重试" : "立即运行"}
           </Button>
         </div>
       </div>
@@ -428,8 +427,53 @@ function TaskBadge({ status }: { status: string }) {
   return <Badge tone={tone}>{label}</Badge>;
 }
 
-function ServiceRow({ label, ok, detail }: { label: string; ok: boolean; detail: string }) {
-  return <div className="flex items-start justify-between gap-4"><div className="min-w-0"><div className="font-medium text-slate-900">{label}</div><div className="mt-0.5 break-all text-2xs text-slate-400">{detail}</div></div><Badge tone={ok ? "success" : "warning"}>{ok ? "正常" : "待检查"}</Badge></div>;
+function HealthIndicator({ data }: { data: Dash }) {
+  const services = [
+    { label: "OpenList", ok: data.openlist.ok, fatal: !data.openlist.ok, detail: data.openlist.message },
+    {
+      label: "Emby",
+      ok: data.emby.ok,
+      fatal: !data.emby.ok,
+      detail: [data.emby.server_name, data.emby.version].filter(Boolean).join(" · ") || data.emby.message,
+    },
+    { label: "媒体库目录", ok: data.media_library.exists, fatal: !data.media_library.exists, detail: data.media_library.path },
+    { label: "WebDAV 挂载", ok: data.webdav_mount.has_content, fatal: false, detail: data.webdav_mount.path },
+  ];
+  const hasFatal = services.some((service) => service.fatal);
+
+  return (
+    <span className="group relative inline-flex align-middle">
+      <button
+        type="button"
+        aria-label={hasFatal ? "服务存在致命异常，查看详情" : "服务运行正常，查看详情"}
+        aria-describedby="dashboard-health-details"
+        className="relative grid size-8 cursor-help place-items-center rounded-full outline-none transition hover:bg-slate-100 focus-visible:ring-2 focus-visible:ring-blue-300"
+      >
+        <span className={`size-2.5 rounded-full ${hasFatal ? "bg-red-500" : "bg-emerald-500"}`} />
+        {!hasFatal && <span className="absolute size-2.5 animate-ping rounded-full bg-emerald-400 opacity-30 motion-reduce:animate-none" />}
+      </button>
+      <span
+        id="dashboard-health-details"
+        role="tooltip"
+        className="pointer-events-none absolute left-0 top-full z-40 mt-2 w-80 max-w-[calc(100vw-2rem)] translate-y-1 rounded-xl border border-slate-200 bg-white p-3 text-left opacity-0 shadow-xl transition group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:translate-y-0 group-focus-within:opacity-100"
+      >
+        <span className="mb-2 block text-xs font-semibold text-slate-900">服务状态</span>
+        <span className="grid gap-2.5">
+          {services.map((service) => (
+            <span key={service.label} className="flex items-start justify-between gap-3">
+              <span className="min-w-0">
+                <span className="block text-xs font-medium text-slate-700">{service.label}</span>
+                <span className="mt-0.5 block break-all text-2xs font-normal leading-4 text-slate-400">{service.detail}</span>
+              </span>
+              <Badge tone={service.fatal ? "danger" : service.ok ? "success" : "warning"}>
+                {service.fatal ? "异常" : service.ok ? "正常" : "待检查"}
+              </Badge>
+            </span>
+          ))}
+        </span>
+      </span>
+    </span>
+  );
 }
 function toShanghaiDateTimeInput(value?: string | null) {
   const date = value ? new Date(value) : new Date(Date.now() + 60 * 60 * 1000);

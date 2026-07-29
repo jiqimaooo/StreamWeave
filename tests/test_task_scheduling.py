@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from internal.db.models import CatalogTarget, MediaType, TaskState
+from internal.db.models import (
+    CatalogTarget,
+    CatalogTargetStatus,
+    MediaFile,
+    MediaItem,
+    MediaSource,
+    MediaType,
+    SourceStatus,
+    TaskState,
+)
 from internal.monitoring import (
     TASK_DEFINITIONS,
     ensure_task_states,
@@ -277,6 +287,108 @@ async def test_disabling_running_task_keeps_run_status_and_manual_run_available(
 
 
 @pytest.mark.asyncio
+async def test_running_task_can_request_stop(client, auth_headers, session):
+    await ensure_task_states(session)
+    state = await session.get(TaskState, "catalog_cleanup")
+    assert state is not None
+    state.status = "running"
+    state.run_requested = True
+    await session.commit()
+
+    stopped = await client.post(
+        "/api/v1/tasks/catalog_cleanup/stop",
+        headers=auth_headers,
+    )
+
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["status"] == "running"
+    assert stopped.json()["stop_requested"] is True
+    assert stopped.json()["phase"] == "正在停止"
+    await session.refresh(state)
+    assert state.cancel_requested is True
+    assert state.run_requested is False
+    assert state.retry_requested is False
+
+
+@pytest.mark.asyncio
+async def test_worker_records_cancelled_task_as_stopped(session):
+    from apps.worker import main as worker
+
+    await ensure_task_states(session)
+    await session.commit()
+    worker.running_tasks.clear()
+    worker.running_task_handles.clear()
+    started = asyncio.Event()
+
+    async def operation():
+        started.set()
+        await asyncio.Event().wait()
+        return {}
+
+    task = asyncio.create_task(
+        worker.run_monitored("catalog_cleanup", operation, allow_disabled=True)
+    )
+    started_waiter = asyncio.create_task(started.wait())
+    done, _ = await asyncio.wait(
+        {task, started_waiter}, timeout=1, return_when=asyncio.FIRST_COMPLETED
+    )
+    assert started_waiter in done, (
+        f"worker task exited before operation: {task.result() if task.done() else 'timeout'}"
+    )
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    state = await session.get(TaskState, "catalog_cleanup")
+    assert state is not None
+    await session.refresh(state)
+    assert state.status == "idle"
+    assert state.phase == "已停止"
+    assert state.cancel_requested is False
+    assert state.last_finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_orphan_cleanup_queues_repair_before_deletion(session):
+    from apps.worker.main import _queue_orphan_repairs
+
+    item = MediaItem(
+        id="orphan-item",
+        media_type=MediaType.movie,
+        title="待修复电影",
+        year=2026,
+        tmdb_id="98765",
+    )
+    media_file = MediaFile(
+        id="orphan-file",
+        media_item_id=item.id,
+        filename="待修复电影.mkv",
+        logical_path="STRM/电影/中国/待修复电影/待修复电影.strm",
+    )
+    source = MediaSource(
+        id="orphan-source",
+        media_file_id=media_file.id,
+        share_file_id="expired-file",
+        status=SourceStatus.invalid,
+    )
+    session.add_all([item, media_file, source])
+    await session.flush()
+
+    queued, unsearchable = await _queue_orphan_repairs(session)
+
+    target = (
+        await session.execute(
+            select(CatalogTarget).where(CatalogTarget.tmdb_id == "98765")
+        )
+    ).scalar_one()
+    assert queued == {target.id}
+    assert unsearchable == 0
+    assert target.status == CatalogTargetStatus.pending
+    assert target.matched_media_item_id == item.id
+    assert target.next_search_at is not None
+
+
+@pytest.mark.asyncio
 async def test_wake_only_moves_enabled_task_forward(session):
     await ensure_task_states(session)
     state = await session.get(TaskState, "catalog_supplement")
@@ -418,6 +530,7 @@ async def test_runtime_migration_adds_schedule_and_channel_cursor_columns(
         "interval_minutes",
         "schedule_start_at",
         "cron_expression",
+        "cancel_requested",
     } <= task_columns
     assert "last_message_id" in channel_columns
     await engine.dispose()

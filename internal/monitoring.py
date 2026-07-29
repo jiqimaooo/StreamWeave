@@ -63,7 +63,7 @@ TASK_DEFINITIONS = {
         TaskDefinition(
             key="catalog_cleanup",
             label="全库孤儿清理",
-            description="清理已失去有效媒体来源的孤儿文件和目录。",
+            description="失效来源先定向补搜，确认未找到后再清理孤儿文件和目录。",
             schedule_type="daily",
             default_schedule_time="03:30",
         ),
@@ -254,6 +254,7 @@ async def recover_interrupted_tasks(session: AsyncSession) -> int:
         state.last_finished_at = finished_at
         state.run_requested = False
         state.retry_requested = False
+        state.cancel_requested = False
     await session.flush()
     return len(states)
 
@@ -277,6 +278,7 @@ async def request_task_run(
 ) -> TaskState:
     """Queue one run without changing the task's saved schedule switch."""
     state = await get_task_state(session, key)
+    state.cancel_requested = False
     state.run_requested = True
     if retry:
         state.retry_requested = True
@@ -354,6 +356,7 @@ async def update_task_progress(
         state.last_finished_at = datetime.now(timezone.utc)
         state.run_requested = False
         state.retry_requested = False
+        state.cancel_requested = False
     await session.flush()
     return state
 

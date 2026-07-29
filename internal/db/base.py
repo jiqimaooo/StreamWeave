@@ -103,6 +103,7 @@ async def init_db() -> None:
                     if conn.dialect.name == "postgresql"
                     else "DATETIME",
                     "cron_expression": "VARCHAR(128)",
+                    "cancel_requested": "BOOLEAN NOT NULL DEFAULT FALSE",
                 },
             )
             await _ensure_columns(

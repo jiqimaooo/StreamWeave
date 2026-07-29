@@ -429,6 +429,7 @@ class TaskState(Base):
     paused: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     run_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     retry_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     last_error: Mapped[Optional[str]] = mapped_column(Text)
     last_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     last_finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

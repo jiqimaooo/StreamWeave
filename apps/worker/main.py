@@ -63,6 +63,7 @@ expand_lock = asyncio.Lock()
 search_index_lock = asyncio.Lock()
 supplement_drain_lock = asyncio.Lock()
 running_tasks: set[str] = set()
+running_task_handles: dict[str, asyncio.Task] = {}
 
 Operation = Callable[[], Awaitable[dict]]
 
@@ -91,6 +92,9 @@ async def run_monitored(
     if key in running_tasks or (not allow_disabled and await _task_paused(key)):
         return {"skipped": True}
     running_tasks.add(key)
+    current_task = asyncio.current_task()
+    if current_task is not None:
+        running_task_handles[key] = current_task
     started = time.monotonic()
     factory = get_session_factory()
     try:
@@ -110,6 +114,7 @@ async def run_monitored(
             state.last_error = None
             state.run_requested = False
             state.retry_requested = False
+            state.cancel_requested = False
             await add_event(
                 session, level="info", module="worker", event_type="task.started",
                 task_key=key, message=f"{state.label}开始运行",
@@ -120,7 +125,7 @@ async def run_monitored(
         completed = int(result.get("completed", 0))
         async with factory() as session:
             state = await update_task_progress(
-                session, key, status="success", phase="已完成",
+                session, key, status="success", phase=str(result.get("phase") or "已完成"),
                 completed=completed, total=int(result.get("total", completed)),
                 success_count=int(result.get("success", completed)),
                 failure_count=int(result.get("failed", 0)), duration_seconds=duration,
@@ -136,6 +141,26 @@ async def run_monitored(
             )
             await session.commit()
         return result
+    except asyncio.CancelledError:
+        async with factory() as session:
+            state = await session.get(TaskState, key)
+            if state is not None:
+                state.status = "idle"
+                state.phase = "已停止"
+                state.run_requested = False
+                state.retry_requested = False
+                state.cancel_requested = False
+                state.last_finished_at = datetime.now(timezone.utc)
+                await add_event(
+                    session,
+                    level="warning",
+                    module="worker",
+                    event_type="task.stopped",
+                    task_key=key,
+                    message=f"{state.label}已停止",
+                )
+                await session.commit()
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.exception("task failed key=%s", key)
         async with factory() as session:
@@ -151,6 +176,8 @@ async def run_monitored(
         return {"failed": 1, "error": str(exc)}
     finally:
         running_tasks.discard(key)
+        if running_task_handles.get(key) is current_task:
+            running_task_handles.pop(key, None)
 
 
 async def op_tmdb_sync() -> dict:
@@ -637,6 +664,52 @@ async def op_catalog_metadata() -> dict:
 async def op_catalog_cleanup() -> dict:
     settings = await _settings()
     factory = get_session_factory()
+    async with factory() as repair_session:
+        repair_target_ids, unsearchable = await _queue_orphan_repairs(
+            repair_session
+        )
+        await repair_session.commit()
+    if repair_target_ids:
+        await run_catalog_supplement(allow_disabled=True)
+        async with factory() as check_session:
+            repair_states = list(
+                (
+                    await check_session.execute(
+                        select(CatalogTarget.status).where(
+                            CatalogTarget.id.in_(repair_target_ids)
+                        )
+                    )
+                ).scalars()
+            )
+        unresolved = sum(
+            status not in {
+                CatalogTargetStatus.matched,
+                CatalogTargetStatus.not_found,
+            }
+            for status in repair_states
+        )
+        if unresolved or unsearchable:
+            return {
+                "completed": len(repair_target_ids) - unresolved,
+                "total": len(repair_target_ids) + unsearchable,
+                "success": 0,
+                "failed": 0,
+                "repair_queued": len(repair_target_ids),
+                "repair_unresolved": unresolved,
+                "repair_unsearchable": unsearchable,
+                "phase": "补搜未完成，本轮未执行删除",
+            }
+    elif unsearchable:
+        return {
+            "completed": 0,
+            "total": unsearchable,
+            "success": 0,
+            "failed": 0,
+            "repair_queued": 0,
+            "repair_unresolved": 0,
+            "repair_unsearchable": unsearchable,
+            "phase": "存在无法定向搜索的孤儿资源，本轮未执行删除",
+        }
     async with expand_lock:
         async with factory() as progress_session:
             await update_task_progress(
@@ -659,7 +732,70 @@ async def op_catalog_cleanup() -> dict:
         "failed": len(result.errors),
         "removed": result.removed,
         "strm_files": result.strm_files,
+        "repair_queued": len(repair_target_ids),
     }
+
+
+async def _queue_orphan_repairs(session) -> tuple[set[str], int]:
+    """Queue published items with no usable source before deleting their files."""
+    available_source = (
+        select(MediaSource.id)
+        .join(MediaFile, MediaFile.id == MediaSource.media_file_id)
+        .where(
+            MediaFile.media_item_id == MediaItem.id,
+            MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
+            MediaSource.status == SourceStatus.available,
+            MediaSource.share_file_id.is_not(None),
+            MediaSource.share_file_id != "",
+        )
+        .exists()
+    )
+    items = list(
+        (
+            await session.execute(
+                select(MediaItem)
+                .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
+                .where(
+                    MediaItem.status.in_([ItemStatus.active, ItemStatus.unmatched]),
+                    MediaFile.logical_path.is_not(None),
+                    MediaFile.logical_path != "",
+                    ~available_source,
+                )
+                .distinct()
+            )
+        ).scalars()
+    )
+    queued: set[str] = set()
+    unsearchable = 0
+    now = datetime.now(timezone.utc)
+    for item in items:
+        if not item.tmdb_id:
+            unsearchable += 1
+            continue
+        target = (
+            await session.execute(
+                select(CatalogTarget).where(
+                    CatalogTarget.media_type == item.media_type,
+                    CatalogTarget.tmdb_id == item.tmdb_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if target is None:
+            target = CatalogTarget(
+                source="repair",
+                media_type=item.media_type,
+                title=item.title,
+                year=item.year,
+                tmdb_id=item.tmdb_id,
+            )
+            session.add(target)
+            await session.flush()
+        target.status = CatalogTargetStatus.pending
+        target.next_search_at = now
+        target.matched_media_item_id = item.id
+        queued.add(target.id)
+    await session.flush()
+    return queued, unsearchable
 
 
 async def sync_featured_library_order() -> None:
@@ -848,6 +984,21 @@ async def control_loop() -> None:
                 )
             ).scalars().all()
             keys = [row.key for row in rows if row.key not in running_tasks]
+            stop_rows = (
+                await session.execute(
+                    select(TaskState).where(TaskState.cancel_requested.is_(True))
+                )
+            ).scalars().all()
+            for row in stop_rows:
+                handle = running_task_handles.get(row.key)
+                if handle is not None and not handle.done():
+                    handle.cancel()
+                elif row.key not in running_tasks:
+                    row.status = "idle"
+                    row.phase = "已停止"
+                    row.cancel_requested = False
+                    row.run_requested = False
+                    row.retry_requested = False
             await session.commit()
         for key in keys:
             if key in OPERATIONS:
