@@ -158,12 +158,12 @@ async def test_task_commands_are_persistent(client, auth_headers, session):
     assert cleanup["enabled"] is True
     assert cleanup["status"] == "idle"
     assert cleanup["schedule_type"] == "daily"
-    assert cleanup["schedule_time"] == "03:30"
-    assert cleanup["interval_minutes"] is None
+    assert cleanup["schedule_start_at"] is not None
+    assert cleanup["cron_expression"] is None
     assert cleanup["timezone"] == "Asia/Shanghai"
     supplement = next(row for row in listed.json() if row["key"] == "catalog_supplement")
-    assert supplement["schedule_type"] == "interval"
-    assert supplement["interval_minutes"] == 60
+    assert supplement["schedule_type"] == "cron"
+    assert supplement["cron_expression"] == "0 * * * *"
     assert supplement["catalog"] == {
         "total": 0,
         "matched": 0,

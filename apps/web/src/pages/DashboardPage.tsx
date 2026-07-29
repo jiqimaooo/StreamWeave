@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { Alert, Badge, Button, Card, PageHeader, Stat } from "../components/ui";
@@ -17,10 +18,12 @@ type Task = {
   key: string; label: string; status: string; phase?: string; completed: number; total: number;
   success_count: number; failure_count: number; rate_per_hour?: number; eta_seconds?: number;
   last_error?: string; last_started_at?: string; last_finished_at?: string; next_run_at?: string;
-  description: string; enabled: boolean; schedule_type: "daily" | "interval";
-  schedule_time?: string | null; interval_minutes?: number | null; timezone: string;
+  description: string; enabled: boolean; schedule_type: ScheduleType;
+  schedule_start_at?: string | null; cron_expression?: string | null; timezone: string;
   catalog?: { total: number; matched: number; pending: number; not_found: number; processed: number; ready: number; unresolved_shares: number; waiting_retry: number };
 };
+
+type ScheduleType = "daily" | "weekly" | "monthly" | "cron";
 
 export default function DashboardPage() {
   const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api<Dash>("/api/v1/dashboard"), refetchInterval: 15000 });
@@ -49,7 +52,7 @@ export default function DashboardPage() {
           <span className="shrink-0 text-2xs text-slate-400">每 5 秒更新</span>
         </div>
         {tasks.error ? <Alert tone="danger">{(tasks.error as Error).message}</Alert> : (
-          <div className="grid auto-rows-fr grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 items-start gap-3 md:grid-cols-2 xl:grid-cols-3">
             {(tasks.data || []).map((task) => <TaskCard key={task.key} task={task} />)}
           </div>
         )}
@@ -72,20 +75,11 @@ export default function DashboardPage() {
 function TaskCard({ task }: { task: Task }) {
   const client = useQueryClient();
   const [enabled, setEnabled] = useState(task.enabled);
-  const serverScheduleValue = task.schedule_type === "daily"
-    ? (task.schedule_time || "")
-    : String(task.interval_minutes ?? "");
-  const [scheduleValue, setScheduleValue] = useState(serverScheduleValue);
-  const [scheduleDirty, setScheduleDirty] = useState(false);
+  const [editing, setEditing] = useState(false);
 
   useEffect(() => {
     setEnabled(task.enabled);
   }, [task.enabled]);
-
-  useEffect(() => {
-    setScheduleValue(serverScheduleValue);
-    setScheduleDirty(false);
-  }, [serverScheduleValue]);
 
   const command = useMutation({
     mutationFn: (action: string) => api(`/api/v1/tasks/${task.key}/${action}`, { method: "POST" }),
@@ -99,32 +93,11 @@ function TaskCard({ task }: { task: Task }) {
     onError: () => setEnabled(task.enabled),
     onSettled: () => client.invalidateQueries({ queryKey: ["tasks"] }),
   });
-  const schedule = useMutation({
-    mutationFn: () => api(`/api/v1/tasks/${task.key}/schedule`, {
-      method: "PATCH",
-      body: JSON.stringify(task.schedule_type === "daily"
-        ? { schedule_time: scheduleValue }
-        : { interval_minutes: Number(scheduleValue) }),
-    }),
-    onSuccess: () => {
-      setScheduleDirty(false);
-      client.invalidateQueries({ queryKey: ["tasks"] });
-    },
-  });
 
   const running = task.status === "running";
   const cleanup = task.key === "catalog_cleanup";
-  const intervalValue = Number(scheduleValue);
-  const scheduleValid = task.schedule_type === "daily"
-    ? /^([01]\d|2[0-3]):[0-5]\d$/.test(scheduleValue)
-    : Number.isInteger(intervalValue) && intervalValue >= 5 && intervalValue <= 1440;
-  const interactionError = toggle.error || schedule.error || command.error;
+  const interactionError = toggle.error || command.error;
 
-  const changeSchedule = (value: string) => {
-    schedule.reset();
-    setScheduleValue(value);
-    setScheduleDirty(value !== serverScheduleValue);
-  };
   const changeEnabled = () => {
     const nextEnabled = !enabled;
     setEnabled(nextEnabled);
@@ -132,14 +105,14 @@ function TaskCard({ task }: { task: Task }) {
   };
 
   return (
-    <article className="flex h-full min-h-[26rem] flex-col rounded-2xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04),0_8px_24px_rgba(15,23,42,0.035)] sm:p-5">
+    <article className="rounded-xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
       <div className="flex items-start gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="font-semibold tracking-tight text-slate-950">{task.label}</h3>
             <TaskBadge status={task.status} />
           </div>
-          <p className="mt-1.5 line-clamp-2 min-h-9 text-xs leading-5 text-slate-500">{task.description}</p>
+          <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">{task.description}</p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
           <button
@@ -159,8 +132,8 @@ function TaskCard({ task }: { task: Task }) {
         </div>
       </div>
 
-      <div className="mt-4">
-        <div className="mb-3 flex items-center justify-between gap-3">
+      <div className="mt-3">
+        <div className="mb-2 flex items-center justify-between gap-3">
           <span className="truncate text-xs text-slate-500">
             {task.phase || (enabled ? "等待下一次调度" : "自动调度已关闭，可手动运行")}
           </span>
@@ -181,7 +154,7 @@ function TaskCard({ task }: { task: Task }) {
           {cleanup && <span className="text-red-600">失败 {task.failure_count.toLocaleString()}</span>}
         </div>
         {task.catalog && (
-          <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 rounded-xl bg-slate-50 px-3 py-2.5 text-2xs text-slate-600">
+          <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 rounded-lg bg-slate-50 px-3 py-2 text-2xs text-slate-600">
             <span>匹配 {task.catalog.matched.toLocaleString()}</span>
             <span>未找到 {task.catalog.not_found.toLocaleString()}</span>
             <span>待处理 {task.catalog.pending.toLocaleString()}</span>
@@ -189,7 +162,7 @@ function TaskCard({ task }: { task: Task }) {
             <span className="col-span-2">待展开分享 {task.catalog.unresolved_shares.toLocaleString()}</span>
           </div>
         )}
-        <dl className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 text-2xs">
+        <dl className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-100 pt-2.5 text-2xs">
           <div>
             <dt className="text-slate-400">上次完成</dt>
             <dd className="mt-0.5 text-slate-600">{formatTime(task.last_finished_at)}</dd>
@@ -201,63 +174,17 @@ function TaskCard({ task }: { task: Task }) {
         </dl>
       </div>
 
-      <div className="mt-auto pt-4">
+      <div className="pt-3">
         {(task.last_error || interactionError) && (
-          <div className="mb-3 rounded-lg border border-red-100 bg-red-50 px-2.5 py-2 text-xs text-red-700">
+          <div className="mb-3 max-h-16 overflow-auto rounded-lg border border-red-100 bg-red-50 px-2.5 py-2 text-xs text-red-700">
             {(interactionError as Error | null)?.message || task.last_error}
           </div>
         )}
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-          <div className="mb-2 flex items-center justify-between gap-3">
-            <label htmlFor={`task-schedule-${task.key}`} className="text-xs font-medium text-slate-700">
-              {task.schedule_type === "daily"
-                ? "每日执行时刻"
-                : task.key === "catalog_supplement"
-                  ? "空闲检查间隔"
-                  : "执行间隔"}
-            </label>
-            {scheduleDirty && <span className="text-2xs font-medium text-amber-700">未保存</span>}
-          </div>
-          <div className="flex items-center gap-2">
-            {task.schedule_type === "daily" ? (
-              <input
-                id={`task-schedule-${task.key}`}
-                type="time"
-                value={scheduleValue}
-                onChange={(event) => changeSchedule(event.target.value)}
-                className="min-h-9 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 text-sm tabular-nums text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
-              />
-            ) : (
-              <div className="flex min-w-0 flex-1 items-center rounded-lg border border-slate-200 bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100">
-                <input
-                  id={`task-schedule-${task.key}`}
-                  type="number"
-                  min={5}
-                  max={1440}
-                  step={1}
-                  value={scheduleValue}
-                  onChange={(event) => changeSchedule(event.target.value)}
-                  className="min-h-9 min-w-0 flex-1 rounded-lg bg-transparent px-2.5 text-sm tabular-nums text-slate-900 outline-none"
-                />
-                <span className="pr-2.5 text-xs text-slate-400">分钟</span>
-              </div>
-            )}
-            <Button
-              variant="secondary"
-              disabled={!scheduleDirty || !scheduleValid || schedule.isPending}
-              onClick={() => schedule.mutate()}
-              className="shrink-0"
-            >
-              {schedule.isPending ? "保存中…" : "保存时间"}
-            </Button>
-          </div>
-          <div className={`mt-1.5 text-2xs ${scheduleDirty && !scheduleValid ? "text-red-600" : "text-slate-400"}`}>
-            {scheduleDirty && !scheduleValid
-              ? (task.schedule_type === "daily" ? "请输入合法的 HH:mm 时刻" : "间隔须为 5–1440 分钟")
-              : `时区：${task.timezone || "Asia/Shanghai"}`}
-          </div>
-        </div>
-        <div className="mt-3 flex justify-end">
+        <div className="flex items-center justify-between border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={() => setEditing(true)}>
+            <EditIcon />
+            编辑
+          </Button>
           <Button
             disabled={command.isPending || running}
             onClick={() => command.mutate(task.status === "failed" ? "retry" : "run")}
@@ -266,8 +193,169 @@ function TaskCard({ task }: { task: Task }) {
           </Button>
         </div>
       </div>
+      {editing && <TaskScheduleDialog task={task} onClose={() => setEditing(false)} />}
     </article>
   );
+}
+
+function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void }) {
+  const client = useQueryClient();
+  const [scheduleType, setScheduleType] = useState<ScheduleType>(task.schedule_type);
+  const [startAt, setStartAt] = useState(() => toShanghaiDateTimeInput(task.schedule_start_at));
+  const [cronExpression, setCronExpression] = useState(task.cron_expression || "");
+  const cronValid = scheduleType !== "cron" || cronExpression.trim().split(/\s+/).length === 5;
+  const formValid = Boolean(startAt) && cronValid;
+
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [onClose]);
+
+  const save = useMutation({
+    mutationFn: () => api(`/api/v1/tasks/${task.key}/schedule`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        schedule_type: scheduleType,
+        schedule_start_at: toShanghaiIso(startAt),
+        cron_expression: scheduleType === "cron" ? cronExpression.trim().replace(/\s+/g, " ") : null,
+      }),
+    }),
+    onSuccess: async () => {
+      await client.invalidateQueries({ queryKey: ["tasks"] });
+      onClose();
+    },
+  });
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/35 p-0 backdrop-blur-[2px] sm:items-center sm:p-6"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={`task-dialog-title-${task.key}`}
+        className="max-h-[92vh] w-full overflow-y-auto rounded-t-2xl border border-white/70 bg-white shadow-2xl sm:max-w-lg sm:rounded-2xl"
+      >
+        <div className="flex items-start justify-between border-b border-slate-100 px-5 py-4">
+          <div>
+            <div className="text-2xs font-medium uppercase tracking-[0.16em] text-blue-600">计划任务</div>
+            <h3 id={`task-dialog-title-${task.key}`} className="mt-1 text-lg font-semibold tracking-tight text-slate-950">
+              编辑「{task.label}」
+            </h3>
+            <p className="mt-1 text-xs text-slate-500">设置首次生效时间与后续重复规则</p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭编辑窗口"
+            onClick={onClose}
+            className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
+          >
+            <CloseIcon />
+          </button>
+        </div>
+
+        <div className="space-y-5 px-5 py-5">
+          <div>
+            <label htmlFor={`task-start-${task.key}`} className="text-sm font-medium text-slate-800">
+              起始日期与时间
+            </label>
+            <input
+              id={`task-start-${task.key}`}
+              type="datetime-local"
+              step={60}
+              value={startAt}
+              onChange={(event) => setStartAt(event.target.value)}
+              className="mt-2 min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm tabular-nums text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+            />
+            <p className="mt-1.5 text-2xs text-slate-400">
+              北京时间；如果起始时间已过去，将从下一次符合规则的时间执行。
+            </p>
+          </div>
+
+          <fieldset>
+            <legend className="text-sm font-medium text-slate-800">重复方式</legend>
+            <div role="radiogroup" className="mt-2 grid grid-cols-2 gap-2">
+              {([
+                ["daily", "每日重复", "每天同一时间"],
+                ["weekly", "每周重复", "按所选星期"],
+                ["monthly", "每月重复", "按所选日期"],
+                ["cron", "自定义", "使用 Cron 表达式"],
+              ] as Array<[ScheduleType, string, string]>).map(([value, label, detail]) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={scheduleType === value}
+                  onClick={() => setScheduleType(value)}
+                  className={`cursor-pointer rounded-xl border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-200 ${
+                    scheduleType === value
+                      ? "border-blue-500 bg-blue-50/70 shadow-[0_0_0_1px_rgba(37,99,235,0.08)]"
+                      : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
+                  }`}
+                >
+                  <span className={`block text-sm font-medium ${scheduleType === value ? "text-blue-700" : "text-slate-800"}`}>{label}</span>
+                  <span className="mt-0.5 block text-2xs text-slate-400">{detail}</span>
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
+          {scheduleType === "cron" && (
+            <div>
+              <label htmlFor={`task-cron-${task.key}`} className="text-sm font-medium text-slate-800">
+                Cron 表达式
+              </label>
+              <input
+                id={`task-cron-${task.key}`}
+                value={cronExpression}
+                onChange={(event) => setCronExpression(event.target.value)}
+                placeholder="0 */6 * * *"
+                spellCheck={false}
+                className="mt-2 min-h-11 w-full rounded-xl border border-slate-200 bg-slate-950 px-3 font-mono text-sm text-slate-50 outline-none transition placeholder:text-slate-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+              <div className={`mt-1.5 text-2xs ${cronValid ? "text-slate-400" : "text-red-600"}`}>
+                {cronValid ? "格式：分钟 小时 日期 月份 星期，例如 0 */6 * * *" : "请输入标准的 5 段 Cron 表达式"}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3">
+            <div className="text-2xs font-medium uppercase tracking-wide text-slate-400">当前规则预览</div>
+            <div className="mt-1 text-sm font-medium text-slate-800">{schedulePreview(scheduleType, startAt, cronExpression)}</div>
+          </div>
+
+          {save.error && <Alert tone="danger">{(save.error as Error).message}</Alert>}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-4">
+          <Button variant="secondary" onClick={onClose}>取消</Button>
+          <Button disabled={!formValid || save.isPending} onClick={() => save.mutate()}>
+            {save.isPending ? "保存中…" : "保存计划"}
+          </Button>
+        </div>
+      </section>
+    </div>,
+    document.body,
+  );
+}
+
+function EditIcon() {
+  return <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="mr-1.5 h-4 w-4"><path d="M13.7 3.3a1.4 1.4 0 0 1 2 2L7.2 13.8l-3 .8.8-3 8.7-8.3Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" /><path d="m12.5 4.7 2.8 2.8" stroke="currentColor" strokeWidth="1.5" /></svg>;
+}
+
+function CloseIcon() {
+  return <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="h-5 w-5"><path d="m5 5 10 10M15 5 5 15" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>;
 }
 
 function ProgressLine({ label, completed, total, color }: { label: string; completed: number; total: number; color: string }) {
@@ -295,6 +383,33 @@ function TaskBadge({ status }: { status: string }) {
 
 function ServiceRow({ label, ok, detail }: { label: string; ok: boolean; detail: string }) {
   return <div className="flex items-start justify-between gap-4"><div className="min-w-0"><div className="font-medium text-slate-900">{label}</div><div className="mt-0.5 break-all text-2xs text-slate-400">{detail}</div></div><Badge tone={ok ? "success" : "warning"}>{ok ? "正常" : "待检查"}</Badge></div>;
+}
+function toShanghaiDateTimeInput(value?: string | null) {
+  const date = value ? new Date(value) : new Date(Date.now() + 60 * 60 * 1000);
+  const parts = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value || "";
+  return `${part("year")}-${part("month")}-${part("day")}T${part("hour")}:${part("minute")}`;
+}
+function toShanghaiIso(value: string) { return `${value}:00+08:00`; }
+function schedulePreview(type: ScheduleType, startAt: string, cronExpression: string) {
+  if (!startAt) return "请选择起始日期与时间";
+  const [datePart, timePart] = startAt.split("T");
+  const date = new Date(`${startAt}:00+08:00`);
+  if (type === "daily") return `从 ${datePart} 开始，每天 ${timePart} 执行`;
+  if (type === "weekly") {
+    const weekday = new Intl.DateTimeFormat("zh-CN", { weekday: "long", timeZone: "Asia/Shanghai" }).format(date);
+    return `从 ${datePart} 开始，每${weekday} ${timePart} 执行`;
+  }
+  if (type === "monthly") return `从 ${datePart} 开始，每月 ${Number(datePart.slice(-2))} 日 ${timePart} 执行`;
+  return cronExpression.trim() ? `从 ${datePart} 开始，按 ${cronExpression.trim()} 执行` : "请输入 Cron 表达式";
 }
 function formatTime(value?: string) { return value ? new Date(value).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }) : "—"; }
 function formatDuration(value?: number) { if (!value) return "—"; const h = Math.floor(value / 3600); const m = Math.ceil((value % 3600) / 60); return h ? `${h} 小时 ${m} 分` : `${m} 分钟`; }

@@ -14,8 +14,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
@@ -53,6 +51,7 @@ from internal.monitoring import (
     prune_events,
     recover_interrupted_tasks,
     task_next_run_at,
+    task_trigger,
     update_task_progress,
     wake_task_soon,
 )
@@ -848,24 +847,8 @@ def task_schedule_fingerprint(state: TaskState) -> tuple:
     return (
         not state.paused,
         state.schedule_type,
-        state.schedule_time,
-        state.interval_minutes,
-    )
-
-
-def task_trigger(state: TaskState):
-    if state.schedule_type == "daily":
-        assert state.schedule_time is not None
-        hour, minute = (int(part) for part in state.schedule_time.split(":"))
-        return CronTrigger(
-            hour=hour,
-            minute=minute,
-            timezone=TASK_TIMEZONE,
-        )
-    assert state.interval_minutes is not None
-    return IntervalTrigger(
-        minutes=state.interval_minutes,
-        timezone=TASK_TIMEZONE,
+        state.schedule_start_at,
+        state.cron_expression,
     )
 
 

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, StrictBool
 from sqlalchemy import func, or_, select
 
 from apps.api.deps import CurrentAdmin, DbSession
@@ -36,6 +37,8 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "schedule_type": row.schedule_type,
         "schedule_time": row.schedule_time,
         "interval_minutes": row.interval_minutes,
+        "schedule_start_at": row.schedule_start_at,
+        "cron_expression": row.cron_expression,
         "timezone": TASK_TIMEZONE_NAME,
         "status": row.status,
         "phase": row.phase,
@@ -58,8 +61,9 @@ class TaskSchedulePatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: StrictBool | None = None
-    schedule_time: str | None = None
-    interval_minutes: StrictInt | None = None
+    schedule_type: Literal["daily", "weekly", "monthly", "cron"] | None = None
+    schedule_start_at: datetime | None = None
+    cron_expression: str | None = None
 
 
 def _validate_schedule_patch(
@@ -74,29 +78,34 @@ def _validate_schedule_patch(
     if "enabled" in fields and payload.enabled is None:
         raise HTTPException(status_code=422, detail="enabled 必须是布尔值")
 
-    definition = TASK_DEFINITIONS[key]
-    if definition.schedule_type == "daily":
-        if "interval_minutes" in fields:
-            raise HTTPException(status_code=422, detail="每日任务不接受执行间隔")
-        if "schedule_time" in fields:
-            value = payload.schedule_time
-            if (
-                value is None
-                or len(value) != 5
-                or value[2] != ":"
-                or not value[:2].isdigit()
-                or not value[3:].isdigit()
-                or int(value[:2]) > 23
-                or int(value[3:]) > 59
-            ):
-                raise HTTPException(status_code=422, detail="每日执行时刻必须为合法的 HH:mm")
-    else:
-        if "schedule_time" in fields:
-            raise HTTPException(status_code=422, detail="间隔任务不接受每日执行时刻")
-        if "interval_minutes" in fields:
-            value = payload.interval_minutes
-            if value is None or isinstance(value, bool) or not 5 <= value <= 1440:
-                raise HTTPException(status_code=422, detail="执行间隔必须为 5–1440 分钟")
+    schedule_fields = {
+        "schedule_type",
+        "schedule_start_at",
+        "cron_expression",
+    }
+    if fields & schedule_fields:
+        if payload.schedule_type is None or payload.schedule_start_at is None:
+            raise HTTPException(
+                status_code=422,
+                detail="保存计划时必须同时提供起始日期时间和重复方式",
+            )
+        if payload.schedule_start_at.tzinfo is None:
+            raise HTTPException(
+                status_code=422,
+                detail="起始日期时间必须包含时区",
+            )
+        if payload.schedule_type == "cron":
+            expression = " ".join((payload.cron_expression or "").split())
+            if len(expression.split()) != 5:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Cron 表达式必须包含 5 个字段",
+                )
+        elif payload.cron_expression not in {None, ""}:
+            raise HTTPException(
+                status_code=422,
+                detail="仅自定义计划接受 Cron 表达式",
+            )
     return fields
 
 
@@ -179,17 +188,38 @@ async def update_task_schedule(
         paused = not bool(payload.enabled)
         changed = changed or state.paused != paused
         state.paused = paused
-    if "schedule_time" in fields:
-        changed = changed or state.schedule_time != payload.schedule_time
-        state.schedule_time = payload.schedule_time
-    if "interval_minutes" in fields:
-        changed = changed or state.interval_minutes != payload.interval_minutes
-        state.interval_minutes = payload.interval_minutes
+    schedule_changed = bool(
+        fields & {"schedule_type", "schedule_start_at", "cron_expression"}
+    )
+    validated_next_run = None
+    if schedule_changed:
+        assert payload.schedule_type is not None
+        assert payload.schedule_start_at is not None
+        start_at = payload.schedule_start_at.astimezone(timezone.utc)
+        cron_expression = (
+            " ".join((payload.cron_expression or "").split())
+            if payload.schedule_type == "cron"
+            else None
+        )
+        changed = changed or (
+            state.schedule_type != payload.schedule_type
+            or state.schedule_start_at != start_at
+            or state.cron_expression != cron_expression
+        )
+        state.schedule_type = payload.schedule_type
+        state.schedule_start_at = start_at
+        state.cron_expression = cron_expression
+        state.schedule_time = None
+        state.interval_minutes = None
+        try:
+            validated_next_run = task_next_run_at(state)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if state.paused:
         state.next_run_at = None
     elif changed or state.next_run_at is None:
-        state.next_run_at = task_next_run_at(state)
+        state.next_run_at = validated_next_run or task_next_run_at(state)
 
     await add_event(
         db,
@@ -201,8 +231,12 @@ async def update_task_schedule(
         detail={
             "enabled": not state.paused,
             "schedule_type": state.schedule_type,
-            "schedule_time": state.schedule_time,
-            "interval_minutes": state.interval_minutes,
+            "schedule_start_at": (
+                state.schedule_start_at.isoformat()
+                if state.schedule_start_at
+                else None
+            ),
+            "cron_expression": state.cron_expression,
             "timezone": TASK_TIMEZONE_NAME,
         },
     )

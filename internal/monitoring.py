@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,9 +24,9 @@ class TaskDefinition:
     key: str
     label: str
     description: str
-    schedule_type: Literal["daily", "interval"]
+    schedule_type: Literal["daily", "cron"]
     default_schedule_time: str | None = None
-    default_interval_minutes: int | None = None
+    default_cron_expression: str | None = None
 
 
 TASK_DEFINITIONS = {
@@ -35,8 +36,8 @@ TASK_DEFINITIONS = {
             key="catalog_supplement",
             label="资源补库",
             description="为待处理影视定向搜索可用资源，入库后刷新媒体库。",
-            schedule_type="interval",
-            default_interval_minutes=60,
+            schedule_type="cron",
+            default_cron_expression="0 * * * *",
         ),
         TaskDefinition(
             key="catalog_metadata",
@@ -56,8 +57,8 @@ TASK_DEFINITIONS = {
             key="search_index_prefetch",
             label="搜索索引预抓取",
             description="增量抓取启用频道的最近更新，加快目标搜索命中。",
-            schedule_type="interval",
-            default_interval_minutes=360,
+            schedule_type="cron",
+            default_cron_expression="0 */6 * * *",
         ),
         TaskDefinition(
             key="tmdb_sync",
@@ -90,25 +91,101 @@ def _valid_daily_time(value: str | None) -> bool:
     return 0 <= hour <= 23 and 0 <= minute <= 59
 
 
+def _aware_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _default_schedule_start_at(
+    definition: TaskDefinition,
+    *,
+    now: datetime | None = None,
+) -> datetime:
+    current = _aware_utc(now or datetime.now(timezone.utc))
+    local_now = current.astimezone(TASK_TIMEZONE)
+    if definition.default_schedule_time:
+        hour, minute = (
+            int(part) for part in definition.default_schedule_time.split(":")
+        )
+        candidate = local_now.replace(
+            hour=hour,
+            minute=minute,
+            second=0,
+            microsecond=0,
+        )
+        if candidate <= local_now:
+            candidate += timedelta(days=1)
+        return candidate.astimezone(timezone.utc)
+    return (
+        local_now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    ).astimezone(timezone.utc)
+
+
+def _cron_fields(expression: str | None) -> tuple[str, str, str, str, str]:
+    fields = tuple((expression or "").split())
+    if len(fields) != 5:
+        raise ValueError("Cron 表达式必须包含 5 个字段")
+    return fields  # type: ignore[return-value]
+
+
 def apply_task_defaults(state: TaskState, definition: TaskDefinition) -> None:
-    if state.schedule_type != definition.schedule_type:
-        # Legacy rows may still carry the old hard-coded scheduler's next run.
-        # Clear it only while initializing the new persisted schedule.
-        state.next_run_at = None
     state.label = definition.label
+    if (
+        state.schedule_type in {"daily", "weekly", "monthly", "cron"}
+        and state.schedule_start_at is not None
+    ):
+        if state.schedule_type != "cron" or state.cron_expression:
+            return
+
+    legacy_next_run = state.next_run_at
     state.schedule_type = definition.schedule_type
+    state.schedule_start_at = legacy_next_run or _default_schedule_start_at(
+        definition
+    )
+    state.cron_expression = definition.default_cron_expression
+    # Retain the columns for rolling-upgrade compatibility, but new schedules
+    # are fully represented by the start date and recurrence fields above.
     if definition.schedule_type == "daily":
         if not _valid_daily_time(state.schedule_time):
             state.schedule_time = definition.default_schedule_time
         state.interval_minutes = None
     else:
-        if (
-            state.interval_minutes is None
-            or state.interval_minutes < 5
-            or state.interval_minutes > 1440
-        ):
-            state.interval_minutes = definition.default_interval_minutes
         state.schedule_time = None
+        state.interval_minutes = None
+
+
+def task_trigger(state: TaskState) -> CronTrigger:
+    if state.schedule_start_at is None:
+        definition = TASK_DEFINITIONS[state.key]
+        state.schedule_start_at = _default_schedule_start_at(definition)
+    local_start = _aware_utc(state.schedule_start_at).astimezone(TASK_TIMEZONE)
+    common = {
+        "hour": local_start.hour,
+        "minute": local_start.minute,
+        "start_date": local_start,
+        "timezone": TASK_TIMEZONE,
+    }
+    if state.schedule_type == "daily":
+        return CronTrigger(**common)
+    if state.schedule_type == "weekly":
+        return CronTrigger(day_of_week=local_start.weekday(), **common)
+    if state.schedule_type == "monthly":
+        return CronTrigger(day=local_start.day, **common)
+    if state.schedule_type == "cron":
+        minute, hour, day, month, day_of_week = _cron_fields(
+            state.cron_expression
+        )
+        return CronTrigger(
+            minute=minute,
+            hour=hour,
+            day=day,
+            month=month,
+            day_of_week=day_of_week,
+            start_date=local_start,
+            timezone=TASK_TIMEZONE,
+        )
+    raise ValueError(f"Unsupported schedule type: {state.schedule_type}")
 
 
 def task_next_run_at(
@@ -116,28 +193,11 @@ def task_next_run_at(
     *,
     now: datetime | None = None,
 ) -> datetime:
-    definition = TASK_DEFINITIONS[state.key]
-    current = now or datetime.now(timezone.utc)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    if definition.schedule_type == "interval":
-        minutes = state.interval_minutes or definition.default_interval_minutes
-        assert minutes is not None
-        return current.astimezone(timezone.utc) + timedelta(minutes=minutes)
-
-    schedule_time = state.schedule_time or definition.default_schedule_time
-    assert schedule_time is not None
-    hour, minute = (int(part) for part in schedule_time.split(":"))
-    local_now = current.astimezone(TASK_TIMEZONE)
-    candidate = local_now.replace(
-        hour=hour,
-        minute=minute,
-        second=0,
-        microsecond=0,
-    )
-    if candidate <= local_now:
-        candidate += timedelta(days=1)
-    return candidate.astimezone(timezone.utc)
+    current = _aware_utc(now or datetime.now(timezone.utc))
+    next_run = task_trigger(state).get_next_fire_time(None, current)
+    if next_run is None:
+        raise ValueError("当前调度规则没有可执行的下一次时间")
+    return next_run.astimezone(timezone.utc)
 
 
 async def wake_task_soon(

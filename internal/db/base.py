@@ -99,6 +99,10 @@ async def init_db() -> None:
                     "schedule_type": "VARCHAR(16)",
                     "schedule_time": "VARCHAR(5)",
                     "interval_minutes": "INTEGER",
+                    "schedule_start_at": "TIMESTAMP WITH TIME ZONE"
+                    if conn.dialect.name == "postgresql"
+                    else "DATETIME",
+                    "cron_expression": "VARCHAR(128)",
                 },
             )
             await _ensure_columns(

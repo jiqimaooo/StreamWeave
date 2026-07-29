@@ -413,6 +413,10 @@ class TaskState(Base):
     schedule_type: Mapped[Optional[str]] = mapped_column(String(16))
     schedule_time: Mapped[Optional[str]] = mapped_column(String(5))
     interval_minutes: Mapped[Optional[int]] = mapped_column(Integer)
+    schedule_start_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    cron_expression: Mapped[Optional[str]] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(32), default="idle", index=True)
     phase: Mapped[Optional[str]] = mapped_column(String(256))
     completed: Mapped[int] = mapped_column(Integer, default=0)
