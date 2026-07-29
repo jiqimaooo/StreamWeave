@@ -20,7 +20,7 @@ const sections: Array<{ key: string; title: string; desc: string; fields: Field[
     { key: "tmdb_language", label: "元数据语言" },
     { key: "tmdb_movie_release_delay_days", label: "电影上映后等待天数", type: "number" },
   ]},
-  { key: "emby", title: "Jellyfin", desc: "媒体库刮削与刷新（兼容 Emby API）", test: true, fields: [
+  { key: "emby", title: "Emby", desc: "媒体库刮削与刷新", test: true, fields: [
     { key: "emby_url", label: "服务地址" },
     { key: "emby_api_key", label: "API Key", type: "password" },
   ]},
@@ -45,7 +45,6 @@ const sections: Array<{ key: string; title: string; desc: string; fields: Field[
     { key: "search_index_prefetch_concurrency", label: "索引预抓取并发", type: "number" },
     { key: "search_index_prefetch_interval_minutes", label: "索引预抓取间隔（分钟）", type: "number" },
     { key: "tmdb_sync_interval_hours", label: "热门影视同步间隔（小时）", type: "number" },
-    { key: "catalog_target_sync_interval_hours", label: "目标库同步间隔（小时）", type: "number" },
   ]},
 ];
 

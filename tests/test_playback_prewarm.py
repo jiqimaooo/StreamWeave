@@ -13,7 +13,7 @@ from internal.playback.prewarm import (
     _published_media_file_id,
     _scheduled,
     _suppress_scheduling,
-    _warm_jellyfin,
+    _warm_emby,
     find_next_episode,
     prewarm_next_episode,
     schedule_next_episode_prewarm,
@@ -27,11 +27,14 @@ def test_media_probe_user_agents_do_not_trigger_prewarm():
     assert _is_media_probe("SenPlayer/1.0") is False
 
 
-def test_media_probe_ranges_are_not_bounded():
-    assert _proxy_range(None, 8 * 1024 * 1024, "Lavf/61.7.100") is None
+def test_media_probe_ranges_are_bounded_for_fast_cdn_reads():
+    assert (
+        _proxy_range(None, 8 * 1024 * 1024, "Lavf/61.7.100")
+        == "bytes=0-8388607"
+    )
     assert (
         _proxy_range("bytes=123-", 8 * 1024 * 1024, "ffprobe/7.1")
-        == "bytes=123-"
+        == "bytes=123-8388730"
     )
     assert (
         _proxy_range(None, 8 * 1024 * 1024, "SenPlayer/1.0")
@@ -110,17 +113,17 @@ async def test_prewarm_uses_media_id_currently_published_in_strm(
     )
 
 
-def test_jellyfin_probe_does_not_schedule_another_episode():
-    _suppress_scheduling.add("jellyfin-probe")
+def test_emby_probe_does_not_schedule_another_episode():
+    _suppress_scheduling.add("emby-probe")
     try:
         schedule_next_episode_prewarm("internal-playback")
         assert "internal-playback" not in _scheduled
     finally:
-        _suppress_scheduling.discard("jellyfin-probe")
+        _suppress_scheduling.discard("emby-probe")
 
 
 @pytest.mark.asyncio
-async def test_jellyfin_prewarm_matches_path_and_requests_playback_info():
+async def test_emby_prewarm_matches_path_and_requests_playback_info():
     seen: list[str] = []
     episode = NextEpisode(
         media_file_id="mf-next",
@@ -159,9 +162,9 @@ async def test_jellyfin_prewarm_matches_path_and_requests_playback_info():
         return httpx.Response(404)
 
     settings = get_settings().model_copy(
-        update={"emby_url": "http://jellyfin", "emby_api_key": "test-key"}
+        update={"emby_url": "http://emby", "emby_api_key": "test-key"}
     )
-    ready = await _warm_jellyfin(
+    ready = await _warm_emby(
         settings,
         episode,
         transport=httpx.MockTransport(handler),

@@ -77,6 +77,21 @@ async def init_db() -> None:
                         "ADD COLUMN source_rank INTEGER"
                     )
                 )
+            collection_ranks_exists = await conn.scalar(
+                text(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'catalog_targets' "
+                    "AND column_name = 'collection_ranks'"
+                )
+            )
+            if collection_ranks_exists is None:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE catalog_targets "
+                        "ADD COLUMN collection_ranks TEXT"
+                    )
+                )
         if conn.dialect.name in {"postgresql", "sqlite"}:
             # create_all does not add a new index to an existing table. Keep the
             # Keep the runtime schema safe for existing installations.
@@ -85,6 +100,12 @@ async def init_db() -> None:
                     "CREATE UNIQUE INDEX IF NOT EXISTS "
                     "uq_personal_copies_ready_media_file "
                     "ON personal_copies (media_file_id) WHERE status = 'ready'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_search_index_entry_id "
+                    "ON search_index_terms (entry_id)"
                 )
             )
 

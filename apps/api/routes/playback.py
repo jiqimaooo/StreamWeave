@@ -41,9 +41,27 @@ def _proxy_range(
     chunk_size: int,
     user_agent: str | None,
 ) -> str | None:
-    if _is_media_probe(user_agent):
-        return range_header
     return _bounded_proxy_range(range_header, chunk_size)
+
+
+def _content_range(value: str | None) -> tuple[int, int, int] | None:
+    match = re.fullmatch(
+        r"bytes\s+(\d+)-(\d+)/(\d+)",
+        (value or "").strip(),
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    start, end, total = (int(part) for part in match.groups())
+    if start > end or end >= total:
+        return None
+    return start, end, total
+
+
+def _is_open_ended_range(value: str | None) -> bool:
+    return value is None or bool(
+        re.fullmatch(r"bytes=\d+-", value.strip(), re.IGNORECASE)
+    )
 
 
 @router.api_route("/play/{media_file_id}", methods=["GET", "HEAD"])
@@ -89,13 +107,16 @@ async def play(
                     ),
                 )
                 request.app.state.playback_http_client = client
-            async def open_upstream(resolve_result):
+            async def open_upstream(
+                resolve_result,
+                range_override: str | None = None,
+            ):
                 headers = dict(resolve_result.upstream_headers or {})
                 if request.method == "GET":
                     chunk_size = (
                         resolver.settings.playback_proxy_chunk_size_mb * 1024 * 1024
                     )
-                    proxy_range = _proxy_range(
+                    proxy_range = range_override or _proxy_range(
                         request.headers.get("range"),
                         chunk_size,
                         request.headers.get("user-agent"),
@@ -136,12 +157,26 @@ async def play(
                 result = refreshed
                 upstream = await open_upstream(result)
 
-            async def stream_upstream():
-                try:
-                    async for chunk in upstream.aiter_raw():
-                        yield chunk
-                finally:
-                    await upstream.aclose()
+            request_range = request.headers.get("range")
+            if (
+                request.method == "GET"
+                and upstream.status_code == 200
+                and request_range
+                and _is_open_ended_range(request_range)
+                and _proxy_range(
+                    request_range,
+                    resolver.settings.playback_proxy_chunk_size_mb * 1024 * 1024,
+                    request.headers.get("user-agent"),
+                )
+                != request_range
+            ):
+                # Some CDNs ignore a bounded Range whose calculated end runs
+                # past EOF and return the entire file with 200. This happens
+                # when a player seeks near an MP4's trailing moov atom. Retry
+                # the client's original open-ended Range so the CDN can clamp
+                # the response to the real file end and return a valid 206.
+                await upstream.aclose()
+                upstream = await open_upstream(result, request_range)
 
             response_headers = {
                 key: value
@@ -156,11 +191,33 @@ async def play(
                     "last-modified",
                 }
             }
+            stitch_chunks = (
+                request.method == "GET"
+                and _is_media_probe(request.headers.get("user-agent"))
+                and _is_open_ended_range(request_range)
+            )
+            first_content_range = _content_range(
+                upstream.headers.get("content-range")
+            )
+            if stitch_chunks and first_content_range:
+                first_start, _, total_size = first_content_range
+                response_headers["content-length"] = str(total_size - first_start)
+                if request_range:
+                    response_headers["content-range"] = (
+                        f"bytes {first_start}-{total_size - 1}/{total_size}"
+                    )
+                    upstream_status = 206
+                else:
+                    response_headers.pop("content-range", None)
+                    upstream_status = 200
+
             # When proxy chunks the response, always signal to the player
             # that this is a partial response so it will request more chunks.
-            upstream_status = upstream.status_code
+            else:
+                upstream_status = upstream.status_code
             if (
-                not request.headers.get("range")
+                not stitch_chunks
+                and not request.headers.get("range")
                 and "content-length" in response_headers
             ):
                 chunk_len = int(upstream.headers.get("content-length", "0"))
@@ -176,7 +233,7 @@ async def play(
                         f"bytes 0-{chunk_len - 1}/{total}"
                     )
                     upstream_status = 206
-            range_header = request.headers.get("range")
+            range_header = request_range
             if (
                 request.method == "GET"
                 and upstream_status in {200, 206}
@@ -187,8 +244,63 @@ async def play(
                 )
             ):
                 schedule_next_episode_prewarm(media_file_id)
+            async def stream_proxy():
+                current = upstream
+                current_range = first_content_range
+                try:
+                    while True:
+                        async for chunk in current.aiter_raw():
+                            yield chunk
+                        await current.aclose()
+                        if not stitch_chunks or not current_range:
+                            return
+                        _, current_end, total_size = current_range
+                        if current_end >= total_size - 1:
+                            return
+                        next_start = current_end + 1
+                        next_end = min(
+                            next_start
+                            + resolver.settings.playback_proxy_chunk_size_mb
+                            * 1024
+                            * 1024
+                            - 1,
+                            total_size - 1,
+                        )
+                        current = await open_upstream(
+                            result, f"bytes={next_start}-{next_end}"
+                        )
+                        if current.status_code in {403, 412}:
+                            await current.aclose()
+                            resolver.invalidate_playback_cache(media_file_id)
+                            refreshed = await resolver.resolve(
+                                media_file_id, token, client_ip=client_ip
+                            )
+                            await db.commit()
+                            if (
+                                refreshed.status_code != 302
+                                or not refreshed.location
+                                or refreshed.mode != "proxy"
+                            ):
+                                return
+                            result.location = refreshed.location
+                            result.upstream_headers = refreshed.upstream_headers
+                            current = await open_upstream(
+                                result, f"bytes={next_start}-{next_end}"
+                            )
+                        if current.status_code != 206:
+                            await current.aclose()
+                            return
+                        current_range = _content_range(
+                            current.headers.get("content-range")
+                        )
+                        if not current_range or current_range[0] != next_start:
+                            await current.aclose()
+                            return
+                finally:
+                    await current.aclose()
+
             return StreamingResponse(
-                stream_upstream(),
+                stream_proxy(),
                 status_code=upstream_status,
                 headers=response_headers,
             )

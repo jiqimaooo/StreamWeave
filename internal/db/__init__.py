@@ -10,6 +10,8 @@ from internal.db.models import (
     PlaybackLog,
     SearchIndexEntry,
     SearchIndexTerm,
+    SearchSourceChannel,
+    SearchSourceConfig,
     SystemSetting,
     TransferJob,
 )
@@ -30,6 +32,8 @@ __all__ = [
     "PlaybackLog",
     "SearchIndexEntry",
     "SearchIndexTerm",
+    "SearchSourceChannel",
+    "SearchSourceConfig",
     "SystemSetting",
     "TransferJob",
 ]

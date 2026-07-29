@@ -28,6 +28,7 @@ from internal.db.base import get_session_factory, init_db
 from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
+    ItemStatus,
     MediaFile,
     MediaItem,
     MediaSource,
@@ -35,15 +36,21 @@ from internal.db.models import (
     SourceStatus,
     TaskState,
 )
-from internal.discovery.hot_targets import sync_hot_targets
+from internal.discovery.hot_targets import sync_hot_targets, sync_top250_targets
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
 from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index, supplement_catalog
+from internal.discovery.search_sources import enabled_search_channels, sync_pansou_if_due
 from internal.discovery.tmdb import TMDBClient
-from internal.discovery.xiaoya_catalog import sync_xiaoya_targets
 from internal.emby.client import EmbyClient
 from internal.failures.registry import FailureRegistry
 from internal.generator.catalog_generator import CatalogGenerator
-from internal.monitoring import add_event, ensure_task_states, prune_events, update_task_progress
+from internal.monitoring import (
+    add_event,
+    ensure_task_states,
+    prune_events,
+    recover_interrupted_tasks,
+    update_task_progress,
+)
 
 setup_logging()
 logger = get_logger("worker")
@@ -140,41 +147,127 @@ async def op_tmdb_sync() -> dict:
     if not client.configured:
         return {"completed": 0, "total": 0}
     factory = get_session_factory()
-    async with factory() as session:
-        result = await sync_hot_targets(session, settings, client)
-        await session.commit()
-        return {
-            "completed": result.fetched,
-            "total": result.fetched,
-            "success": result.created + result.reprioritized,
-            "resolved": result.resolved,
-            "created": result.created,
-            "reprioritized": result.reprioritized,
-            "already_matched": result.already_matched,
-            "source": settings.trending_source,
-        }
+    async with expand_lock:
+        async with factory() as progress_session:
+            await update_task_progress(
+                progress_session,
+                "tmdb_sync",
+                status="running",
+                phase="正在抓取并解析热门榜单",
+            )
+            await progress_session.commit()
+        async with factory() as session:
+            result = await sync_hot_targets(session, settings, client)
+            top250 = await sync_top250_targets(session, settings, client)
+            source = (
+                "douban_hot"
+                if settings.trending_source == "douban"
+                else "tmdb_trending"
+            )
+            await session.commit()
 
+        async with factory() as progress_session:
+            await update_task_progress(
+                progress_session,
+                "tmdb_sync",
+                status="running",
+                phase=(
+                    "榜单解析完成，正在重建精选目录"
+                    f"（热门 {result.resolved} 条，Top250 {top250.resolved} 条）"
+                ),
+                completed=result.resolved + top250.resolved,
+                total=result.fetched + top250.fetched,
+            )
+            await progress_session.commit()
 
-async def op_target_sync() -> dict:
-    settings = await _settings()
-    if not settings.xiaoya_catalog_path.is_file():
-        raise RuntimeError("目标库文件不可用")
-    factory = get_session_factory()
-    async with factory() as session:
-        result = await sync_xiaoya_targets(session, settings.xiaoya_catalog_path)
-        await session.commit()
-        return {"completed": result.parsed, "total": result.parsed, "success": result.created + result.already_known}
+        async with factory() as session:
+            hot_item_ids = set(
+                (
+                    await session.execute(
+                        select(CatalogTarget.matched_media_item_id).where(
+                            CatalogTarget.source == source,
+                            CatalogTarget.status == CatalogTargetStatus.matched,
+                            CatalogTarget.matched_media_item_id.is_not(None),
+                        )
+                    )
+                ).scalars()
+            )
+            top250_item_ids = set(
+                (
+                    await session.execute(
+                        select(CatalogTarget.matched_media_item_id).where(
+                            CatalogTarget.collection_ranks.contains(
+                                '"douban_top250":'
+                            ),
+                            CatalogTarget.status == CatalogTargetStatus.matched,
+                            CatalogTarget.matched_media_item_id.is_not(None),
+                        )
+                    )
+                ).scalars()
+            )
+            generated = await CatalogGenerator(session, settings).generate_all(
+                item_ids=hot_item_ids | top250_item_ids,
+                cleanup_hot=True,
+                fetch_episode_metadata=False,
+            )
+            await session.commit()
+    async with factory() as progress_session:
+        await update_task_progress(
+            progress_session,
+            "tmdb_sync",
+            status="running",
+            phase="精选目录已重建，正在刷新媒体库",
+            completed=result.fetched + top250.fetched,
+            total=result.fetched + top250.fetched,
+        )
+        await progress_session.commit()
+    refresh = await EmbyClient(settings).notify_media_updated(
+        generated.paths
+        + [
+            "STRM/豆瓣热门电影",
+            "STRM/豆瓣热门剧集",
+            "STRM/豆瓣电影Top250",
+        ]
+    )
+    return {
+        "completed": result.fetched + top250.fetched,
+        "total": result.fetched + top250.fetched,
+        "success": (
+            result.created
+            + result.reprioritized
+            + top250.created
+            + top250.reprioritized
+        ),
+        "resolved": result.resolved + top250.resolved,
+        "created": result.created + top250.created,
+        "reprioritized": result.reprioritized + top250.reprioritized,
+        "already_matched": result.already_matched + top250.already_matched,
+        "source": settings.trending_source,
+        "hot_items": len(hot_item_ids),
+        "top250_items": len(top250_item_ids),
+        "generated": generated.strm_files,
+        "removed": generated.removed,
+        "refresh": refresh,
+    }
 
 
 async def op_search_index() -> dict:
     settings = await _settings()
-    client = IndependentSearchClient(settings)
+    factory = get_session_factory()
+    async with factory() as channel_session:
+        try:
+            await sync_pansou_if_due(channel_session)
+            await channel_session.commit()
+        except Exception:  # noqa: BLE001
+            await channel_session.commit()
+            logger.exception("PanSou channel synchronization failed; using stored channels")
+        channels = await enabled_search_channels(channel_session)
+    client = IndependentSearchClient(settings, channels=channels)
     if not settings.search_index_prefetch_enabled or not client.configured:
         return {"completed": 0, "total": 0}
     if search_index_lock.locked() or expand_lock.locked():
         return {"completed": 0, "total": 0}
     async with search_index_lock, expand_lock:
-        factory = get_session_factory()
         async with factory() as session:
             seen, inserted = await prefetch_search_index(session, settings, client)
             await session.commit()
@@ -183,7 +276,10 @@ async def op_search_index() -> dict:
 
 async def op_supplement() -> dict:
     settings = await _settings()
-    search_client = IndependentSearchClient(settings)
+    factory = get_session_factory()
+    async with factory() as channel_session:
+        channels = await enabled_search_channels(channel_session)
+    search_client = IndependentSearchClient(settings, channels=channels)
     tmdb = TMDBClient(settings)
     adapter = get_quark_adapter(settings)
     if not isinstance(adapter, DirectQuarkAdapter):
@@ -191,7 +287,6 @@ async def op_supplement() -> dict:
     if expand_lock.locked():
         return {"completed": 0, "total": 0}
     now = datetime.now(timezone.utc)
-    factory = get_session_factory()
     async with factory() as counter_session:
         ready_total = int((await counter_session.execute(
             select(func.count()).select_from(CatalogTarget).where(
@@ -292,7 +387,7 @@ async def op_supplement() -> dict:
                         total=current_batch_total,
                     )
                     await progress_session.commit()
-                await CatalogGenerator(session, settings).generate_all(
+                generated = await CatalogGenerator(session, settings).generate_all(
                     item_ids=affected_item_ids
                 )
                 async with factory() as progress_session:
@@ -305,7 +400,7 @@ async def op_supplement() -> dict:
                     await progress_session.commit()
                 await session.commit()
             if expanded.items_expanded or matched:
-                await EmbyClient(settings).refresh_all_configured()
+                await EmbyClient(settings).notify_media_updated(generated.paths)
             target_processed = (
                 result.matched + result.not_found + result.skipped if result else 0
             )
@@ -328,24 +423,6 @@ async def op_supplement() -> dict:
             }
 
 
-async def op_emby_refresh() -> dict:
-    settings = await _settings()
-    client = EmbyClient(settings)
-    audit = await client.audit_metadata(FailureRegistry(settings))
-    featured_order = await client.order_featured_libraries()
-    result = await client.refresh_all_configured()
-    if not result.get("ok"):
-        raise RuntimeError(str(result.get("message") or result))
-    return {
-        "completed": int(audit.get("checked") or 0),
-        "total": int(audit.get("checked") or 0),
-        "success": int(audit.get("checked") or 0) - int(audit.get("failed") or 0),
-        "failed": int(audit.get("failed") or 0),
-        "metadata_audit": audit,
-        "featured_library_order": featured_order,
-    }
-
-
 async def op_catalog_metadata() -> dict:
     settings = await _settings()
     tmdb = TMDBClient(settings)
@@ -362,6 +439,7 @@ async def op_catalog_metadata() -> dict:
                         or_(
                             MediaItem.extra_meta.is_(None),
                             ~MediaItem.extra_meta.contains('"metadata_hydrated":true'),
+                            func.coalesce(func.trim(MediaItem.overview), "") == "",
                             (
                                 (MediaItem.media_type == MediaType.tv)
                                 & ~MediaItem.extra_meta.contains('"series_status":"Ended"')
@@ -412,24 +490,115 @@ async def op_catalog_metadata() -> dict:
 
     async with expand_lock:
         async with factory() as session:
-            generated = await CatalogGenerator(session, settings).generate_all()
+            generated = await CatalogGenerator(session, settings).generate_all(
+                item_ids=set(item_ids)
+            )
             await session.commit()
+    refresh_updates = 0
+    refresh_failures = 0
+    if generated.paths:
+        refresh = await EmbyClient(settings).notify_media_updated(generated.paths)
+        refresh_updates += int(refresh.get("updated") or 0)
+        refresh_failures += 0 if refresh.get("ok") else 1
+
+    async with factory() as artwork_count_session:
+        artwork_item_ids = list(
+            (
+                await artwork_count_session.execute(
+                    select(MediaItem.id)
+                    .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
+                    .where(
+                        MediaItem.status.in_(
+                            [ItemStatus.active, ItemStatus.unmatched]
+                        ),
+                        MediaFile.status.in_(
+                            [ItemStatus.active, ItemStatus.unmatched]
+                        ),
+                        MediaFile.logical_path.is_not(None),
+                        or_(
+                            MediaItem.poster_path.like("http://%"),
+                            MediaItem.poster_path.like("https://%"),
+                            MediaItem.backdrop_path.like("http://%"),
+                            MediaItem.backdrop_path.like("https://%"),
+                        ),
+                        or_(
+                            MediaItem.extra_meta.is_(None),
+                            ~MediaItem.extra_meta.contains(
+                                '"artwork_cached":true'
+                            ),
+                        ),
+                    )
+                    .distinct()
+                    .order_by(MediaItem.id)
+                )
+            ).scalars()
+        )
+
+    artwork_cached = 0
+    artwork_failed = 0
+    artwork_images = 0
+    artwork_batch_size = 100
+    total_work = len(item_ids) + len(artwork_item_ids)
+    for offset in range(0, len(artwork_item_ids), artwork_batch_size):
+        batch_ids = artwork_item_ids[offset : offset + artwork_batch_size]
+        async with factory() as session:
+            artwork = await CatalogGenerator(session, settings).backfill_artwork(
+                set(batch_ids)
+            )
+            await session.commit()
+        artwork_cached += artwork.artwork_items
+        artwork_failed += artwork.artwork_failures
+        artwork_images += artwork.images
+        if artwork.paths:
+            refresh = await EmbyClient(settings).notify_media_updated(artwork.paths)
+            refresh_updates += int(refresh.get("updated") or 0)
+            refresh_failures += 0 if refresh.get("ok") else 1
+        async with factory() as progress_session:
+            artwork_completed = min(
+                offset + artwork_batch_size, len(artwork_item_ids)
+            )
+            await update_task_progress(
+                progress_session,
+                "catalog_metadata",
+                status="running",
+                phase=(
+                    "正在缓存本地封面并刷新 Emby "
+                    f"{artwork_completed}/{len(artwork_item_ids)}"
+                ),
+                completed=len(item_ids) + artwork_completed,
+                total=total_work,
+            )
+            await progress_session.commit()
+
+    local_refresh = await EmbyClient(settings).refresh_missing_local_metadata()
+    refresh_updates += int(local_refresh.get("updated") or 0)
+    refresh_failures += 0 if local_refresh.get("ok") else 1
+
     return {
-        "completed": len(item_ids),
-        "total": len(item_ids),
-        "success": hydrated,
-        "failed": len(errors),
+        "completed": total_work,
+        "total": total_work,
+        "success": hydrated + artwork_cached,
+        "failed": (
+            len(errors)
+            + len(generated.errors)
+            + artwork_failed
+            + refresh_failures
+        ),
         "incomplete": incomplete,
         "generation_errors": len(generated.errors),
+        "artwork_cached": artwork_cached,
+        "artwork_failed": artwork_failed,
+        "artwork_images": artwork_images,
         "region_paths": {
             "ok": True,
             "ready": False,
             "message": "deferred until metadata-preserving library migration",
         },
         "refresh": {
-            "ok": True,
-            "ready": False,
-            "message": "deferred until metadata-preserving library migration",
+            "ok": refresh_failures == 0,
+            "updated": refresh_updates,
+            "failed_batches": refresh_failures,
+            "local_metadata": local_refresh,
         },
     }
 
@@ -466,15 +635,29 @@ async def sync_featured_library_order() -> None:
     """Keep featured libraries ordered without changing their media paths."""
     settings = await _settings()
     client = EmbyClient(settings)
+    visibility = await client.exclude_featured_libraries_from_search()
+    if not visibility.get("ok"):
+        logger.warning(
+            "Emby featured search visibility skipped: %s",
+            visibility.get("message") or "library information unavailable",
+        )
+    elif visibility.get("updated"):
+        logger.info(
+            "Emby featured libraries excluded from global search count=%s",
+            visibility["updated"],
+        )
     result = await client.order_featured_libraries()
     if result.get("ready"):
         if result.get("updated_users"):
             logger.info(
-                "Jellyfin featured libraries ordered users=%s",
+                "Emby featured libraries ordered users=%s",
                 result["updated_users"],
             )
         return
-    await client.refresh_library()
+    logger.warning(
+        "Emby featured library ordering skipped: %s",
+        result.get("message") or "library information unavailable",
+    )
 
 
 OPERATIONS: dict[str, Operation] = {
@@ -483,8 +666,6 @@ OPERATIONS: dict[str, Operation] = {
     "catalog_cleanup": op_catalog_cleanup,
     "search_index_prefetch": op_search_index,
     "tmdb_sync": op_tmdb_sync,
-    "catalog_target_sync": op_target_sync,
-    "emby_refresh": op_emby_refresh,
 }
 
 
@@ -509,9 +690,7 @@ async def schedule_monitor(scheduler: AsyncIOScheduler) -> None:
         settings = await _settings()
         desired = {
             "tmdb_sync": max(3600, settings.tmdb_sync_interval_hours * 3600),
-            "catalog_target_sync": max(3600, settings.catalog_target_sync_interval_hours * 3600),
             "search_index_prefetch": max(60, settings.search_index_prefetch_interval_minutes * 60),
-            "emby_refresh": 6 * 3600,
             "catalog_cleanup": 24 * 3600,
             "catalog_metadata": 24 * 3600,
         }
@@ -582,7 +761,10 @@ async def main() -> None:
     factory = get_session_factory()
     async with factory() as session:
         await ensure_task_states(session)
+        interrupted = await recover_interrupted_tasks(session)
         await session.commit()
+    if interrupted:
+        logger.warning("Recovered interrupted task states count=%s", interrupted)
     scheduler = AsyncIOScheduler()
     scheduler.add_job(heartbeat, "interval", minutes=5, id="heartbeat")
     scheduler.add_job(
@@ -595,9 +777,7 @@ async def main() -> None:
     )
     scheduler.add_job(cleanup, "interval", hours=6, id="cleanup")
     scheduler.add_job(run_scheduled, CronTrigger(hour=6, minute=0), args=["tmdb_sync"], id="tmdb_sync")
-    scheduler.add_job(run_scheduled, "interval", args=["catalog_target_sync"], hours=168, id="catalog_target_sync")
     scheduler.add_job(run_scheduled, "interval", args=["search_index_prefetch"], minutes=max(1, base_settings.search_index_prefetch_interval_minutes), id="search_index_prefetch")
-    scheduler.add_job(run_scheduled, "interval", args=["emby_refresh"], hours=6, id="emby_refresh")
     scheduler.add_job(run_scheduled, "interval", args=["catalog_cleanup"], hours=24, id="catalog_cleanup")
     scheduler.add_job(run_scheduled, CronTrigger(hour=4, minute=0), args=["catalog_metadata"], id="catalog_metadata")
     scheduler.start()

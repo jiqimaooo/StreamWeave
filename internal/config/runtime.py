@@ -45,7 +45,6 @@ EDITABLE_KEYS = {
     "search_index_prefetch_concurrency",
     "search_index_prefetch_interval_minutes",
     "tmdb_sync_interval_hours",
-    "catalog_target_sync_interval_hours",
 }
 
 

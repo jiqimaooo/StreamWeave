@@ -1,10 +1,9 @@
 import { FormEvent, useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { api, setToken } from "../lib/api";
+import { navigate } from "../lib/router";
 import { Button, Card } from "../components/ui";
 
 export default function LoginPage() {
-  const nav = useNavigate();
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("admin123");
   const [error, setError] = useState("");
@@ -20,7 +19,7 @@ export default function LoginPage() {
         body: JSON.stringify({ username, password }),
       });
       setToken(res.access_token);
-      nav("/");
+      navigate("/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
     } finally {

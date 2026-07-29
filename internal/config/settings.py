@@ -69,9 +69,7 @@ class Settings(BaseSettings):
     tmdb_sync_interval_hours: int = 24
     tmdb_movie_release_delay_days: int = 60
 
-    # Metadata-only Xiaoya catalog -> independent public-channel search -> Quark
-    xiaoya_catalog_path: Path = Path("/xiaoya/strm.txt")
-    search_channel_seed_path: Path = Path("./seed/search_channels.json")
+    # Independent public-channel search -> Quark
     search_channel_concurrency: int = 96
     search_index_prefetch_enabled: bool = True
     search_index_prefetch_concurrency: int = 16
@@ -82,7 +80,6 @@ class Settings(BaseSettings):
     quark_share_candidate_concurrency: int = 192
     quark_candidates_per_target: int = 8
     catalog_supplement_batch_size: int = 200
-    catalog_target_sync_interval_hours: int = 168
 
     # OpenList
     openlist_url: str = "http://openlist:5244"

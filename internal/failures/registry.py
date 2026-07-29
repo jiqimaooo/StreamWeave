@@ -15,7 +15,7 @@ FAILURE_CATEGORIES = {
     "resource": "资源获取失败",
     "share_expand": "分享拆分失败",
     "generate": "目录生成失败",
-    "emby_metadata": "Jellyfin刮削失败",
+    "emby_metadata": "Emby刮削失败",
 }
 
 

@@ -15,11 +15,11 @@ from internal.openlist.client import OpenListClient
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
 CATEGORY_ORDER = (
-    ("movie", "电影", "电影"),
-    ("series", "剧集", "电视剧"),
-    ("short_drama", "短剧", "短剧"),
-    ("anime", "动漫", "动漫"),
-    ("documentary", "纪录片", "纪录片"),
+    ("movie", "电影", "电影", "movie.nfo"),
+    ("series", "剧集", "电视剧", "tvshow.nfo"),
+    ("short_drama", "短剧", "短剧", "tvshow.nfo"),
+    ("anime", "动漫", "动漫", "tvshow.nfo"),
+    ("documentary", "纪录片", "纪录片", "tvshow.nfo"),
 )
 _catalog_cache: tuple[float, str, list[dict], int] | None = None
 
@@ -41,25 +41,24 @@ class DashboardResponse(BaseModel):
 
 
 def _scan_catalog(root: Path) -> tuple[list[dict], int]:
-    category_titles = {folder: set() for _, _, folder in CATEGORY_ORDER}
+    category_titles = {folder: set() for _, _, folder, _ in CATEGORY_ORDER}
     strm_count = 0
     if root.exists():
-        for folder in category_titles:
+        for _, _, folder, title_nfo in CATEGORY_ORDER:
             category_root = root / folder
             if not category_root.is_dir():
                 continue
             for current, dirs, files in os.walk(category_root):
                 dirs[:] = [name for name in dirs if not name.startswith(".")]
-                count = sum(1 for name in files if name.lower().endswith(".strm"))
-                if not count:
-                    continue
-                relative = Path(current).relative_to(category_root)
-                if relative.parts and not relative.parts[0].startswith("."):
-                    category_titles[folder].add(relative.parts[0])
-                    strm_count += count
+                names = [name.lower() for name in files]
+                strm_count += sum(1 for name in names if name.endswith(".strm"))
+                if title_nfo in names:
+                    category_titles[folder].add(
+                        Path(current).relative_to(category_root)
+                    )
     categories = [
         {"key": key, "label": label, "count": len(category_titles[folder])}
-        for key, label, folder in CATEGORY_ORDER
+        for key, label, folder, _ in CATEGORY_ORDER
     ]
     return categories, strm_count
 

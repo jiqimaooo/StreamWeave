@@ -5,14 +5,17 @@ from sqlalchemy import select
 
 from apps.api.routes.dashboard import _scan_catalog
 from internal.db.models import SystemEvent, SystemSetting, TaskState
+from internal.monitoring import recover_interrupted_tasks
 
 
 def test_dashboard_catalog_counts_titles_not_episodes(tmp_path: Path):
     root = tmp_path / "STRM"
     paths = [
         root / "电影" / "电影甲 (2024)" / "{tmdb-1}" / "电影甲.strm",
+        root / "电影" / "中国" / "电影乙 (2025)" / "电影乙.strm",
         root / "电视剧" / "长剧甲 (2025)" / "{tmdb-2}" / "Season 1" / "S01E01.strm",
         root / "电视剧" / "长剧甲 (2025)" / "{tmdb-2}" / "Season 1" / "S01E02.strm",
+        root / "电视剧" / "韩国" / "长剧乙 (2026)" / "Season 1" / "S01E01.strm",
         root / "短剧" / "短剧甲" / "Season 1" / "S01E01.strm",
         root / "动漫" / "动漫甲" / "Season 1" / "S01E01.strm",
         root / "纪录片" / "纪录片甲" / "Season 1" / "S01E01.strm",
@@ -20,17 +23,53 @@ def test_dashboard_catalog_counts_titles_not_episodes(tmp_path: Path):
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("https://example.invalid/video", encoding="utf-8")
+    nfos = [
+        root / "电影" / "电影甲 (2024)" / "movie.nfo",
+        root / "电影" / "中国" / "电影乙 (2025)" / "movie.nfo",
+        root / "电视剧" / "长剧甲 (2025)" / "tvshow.nfo",
+        root / "电视剧" / "韩国" / "长剧乙 (2026)" / "tvshow.nfo",
+        root / "短剧" / "短剧甲" / "tvshow.nfo",
+        root / "动漫" / "动漫甲" / "tvshow.nfo",
+        root / "纪录片" / "纪录片甲" / "tvshow.nfo",
+    ]
+    for path in nfos:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("<media />", encoding="utf-8")
     (root / "电视剧" / "空目录").mkdir(parents=True)
 
     categories, strm_count = _scan_catalog(root)
-    assert strm_count == 6
+    assert strm_count == 8
     assert {row["key"]: row["count"] for row in categories} == {
-        "movie": 1,
-        "series": 1,
+        "movie": 2,
+        "series": 2,
         "short_drama": 1,
         "anime": 1,
         "documentary": 1,
     }
+
+
+@pytest.mark.asyncio
+async def test_worker_restart_marks_stale_running_tasks_as_interrupted(session):
+    state = TaskState(
+        key="interrupted-test",
+        label="测试任务",
+        status="running",
+        run_requested=True,
+        retry_requested=True,
+    )
+    session.add(state)
+    await session.commit()
+
+    assert await recover_interrupted_tasks(session) == 1
+    await session.commit()
+    await session.refresh(state)
+
+    assert state.status == "failed"
+    assert state.phase == "服务重启导致任务中断，等待下次运行"
+    assert state.last_error == "worker restarted before the task completed"
+    assert state.last_finished_at is not None
+    assert state.run_requested is False
+    assert state.retry_requested is False
 
 
 @pytest.mark.asyncio
@@ -59,8 +98,9 @@ async def test_settings_secrets_are_encrypted_and_not_returned(
 async def test_task_commands_are_persistent(client, auth_headers, session):
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     assert listed.status_code == 200
-    assert len(listed.json()) == 7
+    assert len(listed.json()) == 5
     assert all(row["key"] != "quark_share_expand" for row in listed.json())
+    assert all(row["key"] != "emby_refresh" for row in listed.json())
     cleanup = next(row for row in listed.json() if row["key"] == "catalog_cleanup")
     assert cleanup["label"] == "全库孤儿清理"
     supplement = next(row for row in listed.json() if row["key"] == "catalog_supplement")

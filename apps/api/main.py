@@ -27,6 +27,7 @@ from apps.api.routes import (
     catalog,
     dashboard,
     playback,
+    search_sources,
     settings as settings_routes,
     system,
     tasks,
@@ -93,6 +94,7 @@ app.include_router(auth.router, prefix="/api/v1")
 app.include_router(dashboard.router, prefix="/api/v1")
 app.include_router(catalog.router, prefix="/api/v1")
 app.include_router(playback.router, prefix="/api/v1")
+app.include_router(search_sources.router, prefix="/api/v1")
 app.include_router(settings_routes.router, prefix="/api/v1")
 app.include_router(system.router, prefix="/api/v1")
 app.include_router(tasks.router, prefix="/api/v1")

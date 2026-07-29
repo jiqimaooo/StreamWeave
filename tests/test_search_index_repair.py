@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import httpx
@@ -18,6 +17,8 @@ from internal.db.models import (
     MediaItem,
     MediaSource,
     SearchIndexEntry,
+    SearchSourceChannel,
+    SearchSourceConfig,
     SourceStatus,
 )
 from internal.discovery.search_index import (
@@ -49,19 +50,19 @@ async def test_local_inverted_index_finds_chinese_title(session):
 
 
 @pytest.mark.asyncio
-async def test_public_page_prefetch_populates_local_index(session, tmp_path):
-    channels = tmp_path / "channels.json"
-    channels.write_text(
-        json.dumps([{"name": "测试", "channel_id": "test_channel"}]),
-        encoding="utf-8",
-    )
+async def test_public_page_prefetch_populates_local_index(session):
     settings = get_settings().model_copy(
         update={
-            "search_channel_seed_path": channels,
             "search_index_prefetch_pages_per_channel": 1,
             "search_index_prefetch_concurrency": 1,
         }
     )
+    session.add(SearchSourceConfig(id="default", provider="pansou"))
+    source = SearchSourceChannel(
+        provider="pansou", channel_id="test_channel", name="测试"
+    )
+    session.add(source)
+    await session.flush()
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -72,12 +73,43 @@ async def test_public_page_prefetch_populates_local_index(session, tmp_path):
     seen, inserted = await prefetch_search_index(
         session,
         settings,
-        IndependentSearchClient(settings, httpx.MockTransport(handler)),
+        IndependentSearchClient(
+            settings,
+            httpx.MockTransport(handler),
+            channels=[{"name": "测试", "channel_id": "test_channel"}],
+        ),
     )
     assert (seen, inserted) == (1, 1)
     rows = await search_local_candidates(session, "流浪地球2", 2023)
     assert [row.share_url for row in rows] == [
         "https://pan.quark.cn/s/prefetched"
+    ]
+    await session.refresh(source)
+    assert source.fetch_count == 1
+    assert source.success_count == 1
+    assert source.quark_links_found == 1
+
+
+def test_roundup_post_assigns_each_share_its_nearest_resource_title():
+    client = IndependentSearchClient(get_settings())
+    html = """
+    <div class="tgme_widget_message_wrap">
+      <div data-post="test_channel/322">
+        <div class="tgme_widget_message_text">
+          金特务：本色回归 更新10集<br>
+          夸克：https://pan.quark.cn/s/agentkim<br><br>
+          京城奇探 更新36集<br>
+          夸克：https://pan.quark.cn/s/citydetective
+        </div>
+      </div>
+    </div>
+    """
+
+    rows, _, _ = client._page_candidates(html, "test_channel")
+
+    assert [(row.share_url, row.title.splitlines()[0]) for row in rows] == [
+        ("https://pan.quark.cn/s/agentkim", "金特务：本色回归 更新10集"),
+        ("https://pan.quark.cn/s/citydetective", "京城奇探 更新36集"),
     ]
 
 
@@ -98,7 +130,7 @@ async def test_confirmed_expired_source_is_invalidated_and_requeued(session):
     source.status = SourceStatus.available
     target = CatalogTarget(
         id="repair-target",
-        source="xiaoya",
+        source="manual",
         media_type=source.media_file.media_item.media_type,
         title=source.media_file.media_item.title,
         year=source.media_file.media_item.year,

@@ -117,8 +117,9 @@ class CatalogTarget(Base):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
-    source: Mapped[str] = mapped_column(String(64), default="xiaoya", index=True)
+    source: Mapped[str] = mapped_column(String(64), default="manual", index=True)
     source_rank: Mapped[Optional[int]] = mapped_column(Integer)
+    collection_ranks: Mapped[Optional[str]] = mapped_column(Text)
     media_type: Mapped[MediaType] = mapped_column(Enum(MediaType), index=True)
     title: Mapped[str] = mapped_column(String(512), nullable=False)
     year: Mapped[Optional[int]] = mapped_column(Integer)
@@ -178,7 +179,10 @@ class SearchIndexTerm(Base):
     """Compact character n-gram inverted index for Chinese and Latin titles."""
 
     __tablename__ = "search_index_terms"
-    __table_args__ = (Index("ix_search_index_term", "term"),)
+    __table_args__ = (
+        Index("ix_search_index_term", "term"),
+        Index("ix_search_index_entry_id", "entry_id"),
+    )
 
     term: Mapped[str] = mapped_column(String(16), primary_key=True)
     entry_id: Mapped[str] = mapped_column(
@@ -188,6 +192,53 @@ class SearchIndexTerm(Base):
     )
 
     entry: Mapped[SearchIndexEntry] = relationship(back_populates="terms")
+
+
+class SearchSourceConfig(Base):
+    """Selected search-source provider and its last synchronization state."""
+
+    __tablename__ = "search_source_configs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    provider: Mapped[str] = mapped_column(String(32), default="pansou", index=True)
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_sync_error: Mapped[Optional[str]] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SearchSourceChannel(Base):
+    """A configurable Telegram channel with persisted crawl-health metrics."""
+
+    __tablename__ = "search_source_channels"
+    __table_args__ = (
+        UniqueConstraint("provider", "channel_id", name="uq_search_source_provider_channel"),
+        Index("ix_search_source_provider_health", "provider", "enabled", "health_score"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    provider: Mapped[str] = mapped_column(String(32), index=True)
+    channel_id: Mapped[str] = mapped_column(String(128), index=True)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    health_status: Mapped[str] = mapped_column(String(32), default="unknown", index=True)
+    health_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    fetch_count: Mapped[int] = mapped_column(Integer, default=0)
+    success_count: Mapped[int] = mapped_column(Integer, default=0)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    quark_links_found: Mapped[int] = mapped_column(Integer, default=0)
+    average_latency_ms: Mapped[Optional[int]] = mapped_column(Integer)
+    last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_post_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class MediaEpisode(Base):

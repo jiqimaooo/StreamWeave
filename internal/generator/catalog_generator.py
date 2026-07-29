@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import xml.etree.ElementTree as ET
 import os
 import json
@@ -42,10 +43,12 @@ from internal.db.models import (
     SourceStatus,
 )
 from internal.failures.registry import FailureRegistry
+from internal.discovery.tmdb import TMDBClient, tmdb_image_url
 
 logger = get_logger(__name__)
 DOUBAN_HOT_MOVIE_ROOT = "豆瓣热门电影"
 DOUBAN_HOT_TV_ROOT = "豆瓣热门剧集"
+DOUBAN_TOP250_ROOT = "豆瓣电影Top250"
 NON_MEDIA_TITLE_RE = re.compile(
     r"(?:图书|电子书|书籍|教程|课程|考研|办公|插件|软件|安卓游戏|"
     r"带货|变现|项目实操|思维课|聊天课|装修避坑|健身|工作流|考证|"
@@ -102,6 +105,10 @@ def media_region(item: MediaItem) -> str:
     return sanitize_name(str(metadata.get("region") or "其他"))
 
 
+def is_remote_artwork_url(value: str | None) -> bool:
+    return bool(value and value.startswith(("http://", "https://")))
+
+
 @dataclass
 class GenerateResult:
     movies: int = 0
@@ -110,6 +117,8 @@ class GenerateResult:
     strm_files: int = 0
     nfo_files: int = 0
     images: int = 0
+    artwork_items: int = 0
+    artwork_failures: int = 0
     removed: int = 0
     errors: list[str] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
@@ -120,9 +129,11 @@ class CatalogGenerator:
         self,
         session: AsyncSession,
         settings: Settings | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.session = session
         self.settings = settings or get_settings()
+        self.transport = transport
         # Always resolve so relative_to() works after ensure_within()
         self.root = Path(self.settings.media_library_path).expanduser().resolve()
         self.strm_root = self.root / "STRM"
@@ -231,15 +242,30 @@ class CatalogGenerator:
         episode: MediaEpisode | None,
         season: int,
         ep_num: int,
+        metadata: dict | None = None,
     ) -> None:
         root = ET.Element("episodedetails")
-        title = (episode.title if episode and episode.title else f"Episode {ep_num}")
+        metadata = metadata or {}
+        title = (
+            metadata.get("name")
+            or (episode.title if episode and episode.title else None)
+            or f"Episode {ep_num}"
+        )
         ET.SubElement(root, "title").text = title
         ET.SubElement(root, "showtitle").text = item.title
         ET.SubElement(root, "season").text = str(season)
         ET.SubElement(root, "episode").text = str(ep_num)
-        if episode and episode.overview:
-            ET.SubElement(root, "plot").text = episode.overview
+        overview = metadata.get("overview") or (
+            episode.overview if episode else None
+        )
+        if overview:
+            ET.SubElement(root, "plot").text = overview
+        if metadata.get("air_date"):
+            ET.SubElement(root, "aired").text = str(metadata["air_date"])
+        if metadata.get("id"):
+            ET.SubElement(root, "uniqueid", type="tmdb", default="true").text = str(
+                metadata["id"]
+            )
         if item.demo_data:
             ET.SubElement(root, "tag").text = "demo_data"
         self._write_xml(path, root)
@@ -263,6 +289,35 @@ class CatalogGenerator:
             if candidate.is_file():
                 return candidate.name
         return None
+
+    def _artwork_folder(self, item: MediaItem) -> Path:
+        root_name = (
+            "电影"
+            if item.media_type == MediaType.movie
+            else media_type_root(
+                "short_drama" if is_short_drama(item) else item.media_type.value
+            )
+        )
+        return ensure_within(
+            self.root,
+            Path("STRM")
+            / root_name
+            / media_region(item)
+            / movie_folder(item.title, item.year),
+        )
+
+    @staticmethod
+    def _set_artwork_cache_state(item: MediaItem, complete: bool) -> None:
+        try:
+            metadata = json.loads(item.extra_meta or "{}")
+        except (TypeError, ValueError):
+            metadata = {}
+        if metadata.get("artwork_cached") is complete:
+            return
+        metadata["artwork_cached"] = complete
+        item.extra_meta = json.dumps(
+            metadata, ensure_ascii=False, separators=(",", ":")
+        )
 
     def _placeholder_image(
         self,
@@ -297,12 +352,15 @@ class CatalogGenerator:
         *,
         include_inactive: bool = False,
         item_ids: set[str] | None = None,
+        cleanup_hot: bool = False,
+        fetch_episode_metadata: bool = True,
     ) -> GenerateResult:
         self.root.mkdir(parents=True, exist_ok=True)
         self.link_root.mkdir(parents=True, exist_ok=True)
         for sub in (
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_TOP250_ROOT,
             "电影",
             "电视剧",
             "短剧",
@@ -321,7 +379,9 @@ class CatalogGenerator:
             q = q.where(MediaItem.status.in_([ItemStatus.active, ItemStatus.unmatched]))
         if item_ids is not None:
             if not item_ids:
-                return GenerateResult()
+                if cleanup_hot:
+                    result.removed += self._remove_stale_hot_files(set())
+                return result
             q = q.where(MediaItem.id.in_(item_ids))
 
         rows = (await self.session.execute(q)).scalars().all()
@@ -345,10 +405,37 @@ class CatalogGenerator:
                 )
             ).all()
         }
+        douban_top250_items = {}
+        top250_targets = (
+            await self.session.execute(
+                select(CatalogTarget).where(
+                    CatalogTarget.collection_ranks.contains('"douban_top250":'),
+                    CatalogTarget.status == CatalogTargetStatus.matched,
+                    CatalogTarget.matched_media_item_id.is_not(None),
+                    *(
+                        [CatalogTarget.matched_media_item_id.in_(item_ids)]
+                        if item_ids is not None
+                        else []
+                    ),
+                )
+            )
+        ).scalars()
+        for target in top250_targets:
+            try:
+                ranks = json.loads(target.collection_ranks or "{}")
+                rank = int(ranks.get("douban_top250") or 0)
+            except (TypeError, ValueError):
+                continue
+            if rank > 0 and target.matched_media_item_id:
+                douban_top250_items[target.matched_media_item_id] = rank
         expected_dirs: set[Path] = set()
         expected_files: set[Path] = set()
 
-        image_client = httpx.AsyncClient(timeout=20, follow_redirects=True)
+        image_client = httpx.AsyncClient(
+            timeout=20,
+            follow_redirects=True,
+            transport=self.transport,
+        )
         try:
             for item in rows:
                 if item.media_type == MediaType.movie:
@@ -365,7 +452,10 @@ class CatalogGenerator:
                 if not is_publishable_media(item):
                     continue
                 try:
-                    cache_artwork = item.id in douban_hot_items
+                    cache_artwork = any(
+                        is_remote_artwork_url(value)
+                        for value in (item.poster_path, item.backdrop_path)
+                    )
                     if item.media_type == MediaType.movie:
                         dirs, files = await self._generate_movie(
                             item, result, image_client, cache_artwork
@@ -381,14 +471,36 @@ class CatalogGenerator:
                             )
                             expected_dirs.update(hot_dirs)
                             expected_files.update(hot_files)
+                        if item.id in douban_top250_items:
+                            top_dirs, top_files = self._mirror_hot_paths(
+                                files,
+                                self.strm_root / "电影",
+                                self.strm_root / DOUBAN_TOP250_ROOT,
+                                douban_top250_items[item.id],
+                            )
+                            expected_dirs.update(top_dirs)
+                            expected_files.update(top_files)
                         result.movies += 1
                     elif item.media_type in (
                         MediaType.tv,
                         MediaType.anime,
                         MediaType.documentary,
                     ):
+                        episode_image_size = (
+                            "original"
+                            if (
+                                item.id in douban_hot_items
+                                or item.id in douban_top250_items
+                            )
+                            else "w780"
+                        )
                         dirs, files = await self._generate_series(
-                            item, result, image_client, cache_artwork
+                            item,
+                            result,
+                            image_client,
+                            cache_artwork,
+                            fetch_episode_metadata,
+                            episode_image_size,
                         )
                         expected_dirs.update(dirs)
                         expected_files.update(files)
@@ -420,12 +532,40 @@ class CatalogGenerator:
         finally:
             await image_client.aclose()
 
-        if item_ids is None:
+        if cleanup_hot:
+            result.removed += self._remove_stale_hot_files(expected_files)
+        elif item_ids is None:
             result.removed += self._remove_stale_published_files(expected_files)
             # Remove orphaned active-looking folders only under known roots (safe cleanup)
             result.removed += self._cleanup_orphans(expected_dirs)
             self._prune_empty_dirs()
         return result
+
+    def _remove_stale_hot_files(self, expected: set[Path]) -> int:
+        """Remove obsolete aliases only from the generated hot-list roots."""
+        removed = 0
+        for name in (
+            DOUBAN_HOT_TV_ROOT,
+            DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_TOP250_ROOT,
+        ):
+            root = self.strm_root / name
+            if not root.exists():
+                continue
+            for path in root.rglob("*"):
+                if (path.is_file() or path.is_symlink()) and path not in expected:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+            for path in sorted(
+                (entry for entry in root.rglob("*") if entry.is_dir()),
+                key=lambda entry: len(entry.parts),
+                reverse=True,
+            ):
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+        return removed
 
     def _mirror_hot_paths(
         self,
@@ -446,10 +586,16 @@ class CatalogGenerator:
                     f"{rank:03d}. {relative.parts[0]}",
                     *relative.parts[1:],
                 )
-            alias = ensure_within(
-                self.root,
-                hot_root.relative_to(self.root) / relative,
-            )
+            # Validate the parent without resolving the final alias itself.
+            # Resolving an existing symlink here would turn ``alias`` into its
+            # regular-library target and the parent walk below would never
+            # reach ``hot_root``.
+            alias_path = hot_root / relative
+            alias_parent = alias_path.parent.resolve()
+            hot_root_resolved = hot_root.resolve()
+            if not alias_parent.is_relative_to(hot_root_resolved):
+                raise ValueError(f"Hot alias escapes hot root: {alias_path}")
+            alias = alias_parent / alias_path.name
             alias.parent.mkdir(parents=True, exist_ok=True)
             relative_target = os.path.relpath(source.resolve(), start=alias.parent)
             if not (alias.is_symlink() and os.readlink(alias) == relative_target):
@@ -458,9 +604,9 @@ class CatalogGenerator:
                 alias.symlink_to(relative_target)
             files.add(alias)
             parent = alias.parent
-            while parent != hot_root.parent:
+            while True:
                 directories.add(parent)
-                if parent == hot_root:
+                if parent == hot_root_resolved:
                     break
                 parent = parent.parent
         return directories, files
@@ -501,14 +647,16 @@ class CatalogGenerator:
             primary.logical_path = logical_path
 
         generated = [strm_path]
+        if cache_artwork:
+            artwork_paths, artwork_complete = await self._download_artwork(
+                item, folder, image_client, result
+            )
+            generated.extend(artwork_paths)
+            self._set_artwork_cache_state(item, artwork_complete)
         nfo_path = folder / "movie.nfo"
         self._write_movie_nfo(nfo_path, item)
         generated.append(nfo_path)
         result.nfo_files += 1
-        if cache_artwork:
-            generated.extend(
-                await self._download_artwork(item, folder, image_client, result)
-            )
         result.paths.append(str(folder.relative_to(self.root)))
         return [region_dir, folder], generated
 
@@ -518,6 +666,8 @@ class CatalogGenerator:
         result: GenerateResult,
         image_client: httpx.AsyncClient,
         cache_artwork: bool,
+        fetch_episode_metadata: bool,
+        episode_image_size: str,
     ) -> tuple[list[Path], list[Path]]:
         root_name = media_type_root(
             "short_drama" if is_short_drama(item) else item.media_type.value
@@ -529,6 +679,9 @@ class CatalogGenerator:
         show_dir = ensure_within(self.root, region_dir.relative_to(self.root) / folder_name)
         show_dir.mkdir(parents=True, exist_ok=True)
         strm_paths: list[Path] = []
+        episode_rows: list[
+            tuple[MediaFile, MediaEpisode | None, int, int, Path, str]
+        ] = []
 
         for mf in item.files:
             if mf.status not in (ItemStatus.active, ItemStatus.unmatched):
@@ -554,6 +707,7 @@ class CatalogGenerator:
             strm = season_dir / f"{base}.strm"
             self._write_strm(strm, mf.id)
             strm_paths.append(strm)
+            episode_rows.append((mf, ep_obj, season, ep_num, season_dir, base))
             result.strm_files += 1
             result.episodes += 1
 
@@ -562,18 +716,223 @@ class CatalogGenerator:
                 mf.logical_path = logical_path
 
         if strm_paths:
+            await self._write_episode_metadata(
+                item,
+                episode_rows,
+                strm_paths,
+                image_client,
+                result,
+                fetch_remote=fetch_episode_metadata,
+                image_size=episode_image_size,
+            )
+            if cache_artwork:
+                artwork_paths, artwork_complete = await self._download_artwork(
+                    item, show_dir, image_client, result
+                )
+                strm_paths.extend(artwork_paths)
+                self._set_artwork_cache_state(item, artwork_complete)
             nfo_path = show_dir / "tvshow.nfo"
             self._write_tvshow_nfo(nfo_path, item)
             strm_paths.append(nfo_path)
             result.nfo_files += 1
-            if cache_artwork:
-                strm_paths.extend(
-                    await self._download_artwork(
-                        item, show_dir, image_client, result
-                    )
-                )
         result.paths.append(str(show_dir.relative_to(self.root)))
         return [region_dir, show_dir], strm_paths
+
+    async def _write_episode_metadata(
+        self,
+        item: MediaItem,
+        rows: list[
+            tuple[MediaFile, MediaEpisode | None, int, int, Path, str]
+        ],
+        generated: list[Path],
+        image_client: httpx.AsyncClient,
+        result: GenerateResult,
+        *,
+        fetch_remote: bool,
+        image_size: str,
+    ) -> None:
+        """Cache per-episode metadata and stills without repeating completed work."""
+        try:
+            item_metadata = json.loads(item.extra_meta or "{}")
+        except (TypeError, ValueError):
+            item_metadata = {}
+        checked = set(item_metadata.get("episode_metadata_cached") or [])
+        image_size_changed = (
+            fetch_remote
+            and item_metadata.get("episode_image_size") != image_size
+        )
+        if image_size_changed:
+            checked.clear()
+        pending_seasons = {
+            season
+            for _, _, season, ep_num, _, _ in rows
+            if f"{season}:{ep_num}" not in checked
+        }
+        details_by_episode: dict[tuple[int, int], dict] = {}
+        if (
+            fetch_remote
+            and pending_seasons
+            and item.tmdb_id
+            and str(item.tmdb_id).isdigit()
+        ):
+            tmdb = TMDBClient(self.settings, self.transport)
+            if tmdb.configured:
+                for season in sorted(pending_seasons):
+                    try:
+                        details = await tmdb.season_details(str(item.tmdb_id), season)
+                    except Exception as exc:  # noqa: BLE001
+                        error = (
+                            f"HTTP {exc.response.status_code}"
+                            if isinstance(exc, httpx.HTTPStatusError)
+                            else type(exc).__name__
+                        )
+                        logger.warning(
+                            "Episode metadata fetch failed item=%s season=%s: %s",
+                            item.id,
+                            season,
+                            error,
+                        )
+                        continue
+                    for metadata in details.get("episodes") or []:
+                        ep_num = int(metadata.get("episode_number") or 0)
+                        if ep_num > 0:
+                            details_by_episode[(season, ep_num)] = metadata
+
+        for _, episode, season, ep_num, season_dir, base in rows:
+            key = f"{season}:{ep_num}"
+            metadata = details_by_episode.get((season, ep_num))
+            nfo_path = season_dir / f"{base}.nfo"
+            thumb_path = season_dir / f"{base}-thumb.jpg"
+            if key in checked:
+                if not nfo_path.is_file():
+                    self._write_episode_nfo(
+                        nfo_path, item, episode, season, ep_num
+                    )
+                    result.nfo_files += 1
+                generated.append(nfo_path)
+                if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+                    generated.append(thumb_path)
+                continue
+            self._write_episode_nfo(
+                nfo_path, item, episode, season, ep_num, metadata
+            )
+            generated.append(nfo_path)
+            result.nfo_files += 1
+            if not metadata:
+                continue
+
+            if episode:
+                title = str(metadata.get("name") or "").strip()
+                overview = str(metadata.get("overview") or "").strip()
+                if title and episode.title != title:
+                    episode.title = title
+                if overview and episode.overview != overview:
+                    episode.overview = overview
+
+            still_url = tmdb_image_url(metadata.get("still_path"), image_size)
+            image_ready = not still_url
+            if still_url:
+                if (
+                    not image_size_changed
+                    and thumb_path.is_file()
+                    and thumb_path.stat().st_size > 0
+                ):
+                    image_ready = True
+                else:
+                    try:
+                        response = await image_client.get(still_url)
+                        response.raise_for_status()
+                        if not response.content:
+                            raise ValueError("empty episode artwork response")
+                        atomic_write_bytes(thumb_path, response.content)
+                        result.images += 1
+                        image_ready = True
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Episode artwork download failed item=%s episode=%s: %s",
+                            item.id,
+                            key,
+                            exc,
+                        )
+            if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+                generated.append(thumb_path)
+            if image_ready:
+                checked.add(key)
+
+        cached = sorted(
+            checked,
+            key=lambda value: tuple(int(part) for part in value.split(":", 1)),
+        )
+        metadata_changed = False
+        if item_metadata.get("episode_metadata_cached") != cached:
+            item_metadata["episode_metadata_cached"] = cached
+            metadata_changed = True
+        if (
+            fetch_remote
+            and item_metadata.get("episode_image_size") != image_size
+        ):
+            item_metadata["episode_image_size"] = image_size
+            metadata_changed = True
+        if metadata_changed:
+            item.extra_meta = json.dumps(
+                item_metadata, ensure_ascii=False, separators=(",", ":")
+            )
+
+    async def backfill_artwork(
+        self,
+        item_ids: set[str],
+        *,
+        concurrency: int = 12,
+    ) -> GenerateResult:
+        """Cache artwork for already-published items without rebuilding STRM files."""
+        result = GenerateResult()
+        if not item_ids:
+            return result
+        rows = list(
+            (
+                await self.session.execute(
+                    select(MediaItem).where(MediaItem.id.in_(item_ids))
+                )
+            ).scalars()
+        )
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+        image_client = httpx.AsyncClient(
+            timeout=20,
+            follow_redirects=True,
+            transport=self.transport,
+            limits=httpx.Limits(
+                max_connections=max(2, concurrency * 2),
+                max_keepalive_connections=max(1, concurrency),
+            ),
+        )
+
+        async def cache_item(item: MediaItem) -> None:
+            if not is_publishable_media(item):
+                return
+            folder = self._artwork_folder(item)
+            if not folder.is_dir():
+                self._set_artwork_cache_state(item, False)
+                result.artwork_failures += 1
+                result.errors.append(f"{item.title}: published folder not found")
+                return
+            async with semaphore:
+                _, complete = await self._download_artwork(
+                    item, folder, image_client, result
+                )
+            self._set_artwork_cache_state(item, complete)
+            if item.media_type == MediaType.movie:
+                self._write_movie_nfo(folder / "movie.nfo", item)
+            else:
+                self._write_tvshow_nfo(folder / "tvshow.nfo", item)
+            result.nfo_files += 1
+            result.paths.append(str(folder.relative_to(self.root)))
+
+        try:
+            await asyncio.gather(*(cache_item(item) for item in rows))
+        finally:
+            await image_client.aclose()
+        result.paths = list(dict.fromkeys(result.paths))
+        return result
 
     async def _download_artwork(
         self,
@@ -581,13 +940,14 @@ class CatalogGenerator:
         folder: Path,
         client: httpx.AsyncClient,
         result: GenerateResult,
-    ) -> list[Path]:
+    ) -> tuple[list[Path], bool]:
         paths: list[Path] = []
+        complete = True
         for url, name in (
             (item.poster_path, "poster.jpg"),
             (item.backdrop_path, "fanart.jpg"),
         ):
-            if not url:
+            if not is_remote_artwork_url(url):
                 continue
             destination = folder / name
             if destination.exists() and destination.stat().st_size > 0:
@@ -596,12 +956,19 @@ class CatalogGenerator:
             try:
                 response = await client.get(url)
                 response.raise_for_status()
+                if not response.content:
+                    raise ValueError("empty artwork response")
                 atomic_write_bytes(destination, response.content)
                 paths.append(destination)
                 result.images += 1
             except Exception as exc:  # noqa: BLE001
+                complete = False
                 logger.warning("Artwork download failed item=%s url=%s: %s", item.id, url, exc)
-        return paths
+        if complete:
+            result.artwork_items += 1
+        else:
+            result.artwork_failures += 1
+        return paths, complete
 
     def _remove_stale_published_files(self, expected: set[Path]) -> int:
         """Remove stale generated files while retaining imported local artwork."""
@@ -624,6 +991,7 @@ class CatalogGenerator:
             for name in (
                 DOUBAN_HOT_TV_ROOT,
                 DOUBAN_HOT_MOVIE_ROOT,
+                DOUBAN_TOP250_ROOT,
                 "电影",
                 "电视剧",
                 "短剧",
@@ -650,6 +1018,7 @@ class CatalogGenerator:
         for category in (
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_TOP250_ROOT,
             "电影",
             "电视剧",
             "短剧",

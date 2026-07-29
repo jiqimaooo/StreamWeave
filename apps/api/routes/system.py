@@ -106,8 +106,7 @@ async def emby_refresh(db: DbSession, admin: CurrentAdmin):
         level="info" if result.get("ok") else "error",
         module="emby",
         event_type="emby.refresh",
-        task_key="emby_refresh",
-        message="Jellyfin 媒体库刷新完成" if result.get("ok") else "Jellyfin 媒体库刷新失败",
+        message="Emby 媒体库刷新完成" if result.get("ok") else "Emby 媒体库刷新失败",
         detail=result,
     )
     return result

@@ -18,7 +18,12 @@ from internal.db.models import (
     SourceStatus,
 )
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
-from internal.discovery.tmdb import TMDBClient, aired_episode_count
+from internal.discovery.tmdb import (
+    TMDBClient,
+    aired_episode_count,
+    aired_episode_limits,
+    merge_episode_language_fallback,
+)
 
 
 def test_aired_episode_count_excludes_future_episodes():
@@ -32,6 +37,79 @@ def test_aired_episode_count_excludes_future_episodes():
         "last_episode_to_air": {"season_number": 2, "episode_number": 3},
     }
     assert aired_episode_count(details) == 13
+    assert aired_episode_limits(details) == {1: 10, 2: 3}
+
+
+def test_episode_language_fallback_keeps_chinese_title_and_fills_missing_fields():
+    merged = merge_episode_language_fallback(
+        {
+            "episodes": [
+                {
+                    "episode_number": 1,
+                    "name": "中文标题",
+                    "overview": "",
+                    "still_path": "/zh.jpg",
+                }
+            ]
+        },
+        {
+            "episodes": [
+                {
+                    "episode_number": 1,
+                    "name": "English title",
+                    "overview": "English overview",
+                    "still_path": "/en.jpg",
+                }
+            ]
+        },
+    )
+
+    assert merged["episodes"][0]["name"] == "中文标题"
+    assert merged["episodes"][0]["overview"] == "English overview"
+    assert merged["episodes"][0]["still_path"] == "/zh.jpg"
+
+
+@pytest.mark.asyncio
+async def test_tmdb_details_keep_chinese_and_fill_missing_overview_from_english():
+    languages: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        language = request.url.params["language"]
+        languages.append(language)
+        if language == "zh-CN":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 123,
+                    "title": "中文片名",
+                    "overview": "",
+                    "poster_path": "/zh-poster.jpg",
+                },
+            )
+        assert language == "en-US"
+        return httpx.Response(
+            200,
+            json={
+                "id": 123,
+                "title": "English Title",
+                "overview": "English fallback overview",
+                "poster_path": "/en-poster.jpg",
+            },
+        )
+
+    tmdb = TMDBClient(
+        get_settings().model_copy(
+            update={"tmdb_api_key": "key", "tmdb_language": "zh-CN"}
+        ),
+        httpx.MockTransport(handler),
+    )
+
+    details = await tmdb.details("movie", "123")
+
+    assert details["title"] == "中文片名"
+    assert details["overview"] == "English fallback overview"
+    assert details["poster_path"] == "/zh-poster.jpg"
+    assert languages == ["zh-CN", "en-US"]
 
 
 @pytest.mark.asyncio
@@ -41,6 +119,8 @@ async def test_incomplete_series_is_unpublished_and_requeued(session):
         media_type=MediaType.tv,
         title="Incomplete",
         tmdb_id="123",
+        poster_path="https://image.test/old-poster.jpg",
+        extra_meta='{"artwork_cached":true}',
         status=ItemStatus.active,
     )
     episode = MediaEpisode(
@@ -107,4 +187,5 @@ async def test_incomplete_series_is_unpublished_and_requeued(session):
     metadata = json.loads(item.extra_meta)
     assert metadata["publishable"] is False
     assert metadata["region"] == "中国"
+    assert metadata["artwork_cached"] is False
     assert item.poster_path.endswith("/poster.jpg")

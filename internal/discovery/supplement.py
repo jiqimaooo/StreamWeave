@@ -7,6 +7,7 @@ import html
 import json
 import re
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -34,6 +35,7 @@ from internal.db.models import (
 from internal.discovery.tmdb import (
     TMDBClient,
     aired_episode_count,
+    aired_episode_limits,
     apply_tmdb_details,
 )
 from internal.failures.registry import FailureRegistry
@@ -43,6 +45,10 @@ from internal.discovery.search_index import (
     mark_index_verified,
     search_local_candidates,
     store_candidates,
+)
+from internal.discovery.search_sources import (
+    get_search_source_config,
+    record_channel_probes,
 )
 from internal.discovery.source_health import is_permanent_source_error
 
@@ -68,25 +74,37 @@ def _safe_quark_url(value: str) -> str | None:
     return urlunsplit(("https", "pan.quark.cn", f"/s/{match.group(1)}", "", ""))
 
 
+@dataclass(frozen=True)
+class ChannelProbe:
+    channel_id: str
+    ok: bool
+    latency_ms: int
+    name: str | None = None
+    link_count: int = 0
+    last_post_at: datetime | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class PrefetchBatch:
+    candidates: list[SearchCandidate]
+    probes: list[ChannelProbe]
+
+
 class IndependentSearchClient:
-    def __init__(self, settings: Settings, transport=None):
+    def __init__(
+        self,
+        settings: Settings,
+        transport=None,
+        *,
+        channels: list[dict[str, str]] | None = None,
+    ):
         self.settings = settings
         self.transport = transport
-        self.channels = self._load_channels()
+        self.channels = channels or []
         self._request_semaphore = asyncio.Semaphore(
             max(1, self.settings.search_channel_concurrency)
         )
-
-    def _load_channels(self) -> list[dict[str, str]]:
-        path = self.settings.search_channel_seed_path
-        if not path.is_file():
-            return []
-        rows = json.loads(path.read_text(encoding="utf-8"))
-        return [
-            {"name": str(row.get("name") or ""), "channel_id": str(row["channel_id"])}
-            for row in rows
-            if re.fullmatch(r"[A-Za-z0-9_]+", str(row.get("channel_id") or ""))
-        ]
 
     @property
     def configured(self) -> bool:
@@ -104,17 +122,50 @@ class IndependentSearchClient:
         raw = re.sub(r"<[^>]+>", " ", raw)
         return re.sub(r"[ \t]+", " ", html.unescape(raw)).strip()
 
+    @staticmethod
+    def _context_for_url(text: str, url: str) -> str:
+        """Keep each link attached to its nearest resource block in roundup posts."""
+        position = text.find(url)
+        if position < 0:
+            return text[:2000]
+        before = text[:position]
+        prior_urls = list(
+            re.finditer(
+                r"https?://pan\.quark\.cn/s/[A-Za-z0-9]+",
+                before,
+                re.I,
+            )
+        )
+        if prior_urls:
+            before = before[prior_urls[-1].end() :]
+        lines = [
+            line.strip()
+            for line in before.splitlines()
+            if line.strip()
+        ]
+        context = "\n".join(lines[-4:])
+        return f"{context}\n{url}"[-2000:]
+
     def _page_candidates(
         self, response_text: str, channel_id: str
-    ) -> tuple[list[SearchCandidate], int | None]:
+    ) -> tuple[list[SearchCandidate], int | None, datetime | None]:
         found: list[SearchCandidate] = []
         message_ids: list[int] = []
+        post_times: list[datetime] = []
         for block in re.split(r'class="tgme_widget_message_wrap', response_text)[1:]:
             text = self._text(block)
             post = re.search(r'data-post="[^"]+/(\d+)"', block)
             message_id = int(post.group(1)) if post else None
             if message_id:
                 message_ids.append(message_id)
+            posted = re.search(r'<time[^>]+datetime="([^"]+)"', block, re.I)
+            if posted:
+                try:
+                    post_times.append(
+                        datetime.fromisoformat(posted.group(1).replace("Z", "+00:00"))
+                    )
+                except ValueError:
+                    pass
             for raw_url in re.findall(
                 r"https?://pan\.quark\.cn/s/[A-Za-z0-9]+",
                 html.unescape(block),
@@ -124,10 +175,17 @@ class IndependentSearchClient:
                 if url:
                     found.append(
                         SearchCandidate(
-                            text[:2000], url, channel_id, message_id
+                            self._context_for_url(text, url),
+                            url,
+                            channel_id,
+                            message_id,
                         )
                     )
-        return found, min(message_ids) if message_ids else None
+        return (
+            found,
+            min(message_ids) if message_ids else None,
+            max(post_times) if post_times else None,
+        )
 
     async def _search_channel(
         self,
@@ -146,7 +204,7 @@ class IndependentSearchClient:
                 return False, []
         target_key = _key(title)
         found: list[SearchCandidate] = []
-        page_candidates, _ = self._page_candidates(response.text, channel["channel_id"])
+        page_candidates, _, _ = self._page_candidates(response.text, channel["channel_id"])
         for candidate in page_candidates:
             text = candidate.title
             if target_key not in _key(text):
@@ -203,51 +261,85 @@ class IndependentSearchClient:
         *,
         pages_per_channel: int,
         concurrency: int,
-    ) -> list[SearchCandidate]:
+    ) -> PrefetchBatch:
         """Fetch recent pages plus older backfill pages without title queries."""
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
-        async def crawl(channel: dict[str, str]) -> list[SearchCandidate]:
+        async def crawl(channel: dict[str, str]) -> tuple[list[SearchCandidate], ChannelProbe]:
             channel_id = channel["channel_id"]
             candidates: list[SearchCandidate] = []
             before = oldest_by_channel.get(channel_id)
-            async with semaphore:
-                async with httpx.AsyncClient(
-                    base_url="https://t.me",
-                    headers={"User-Agent": "Mozilla/5.0 (compatible; StreamWeave/1.0)"},
-                    timeout=httpx.Timeout(20, connect=10),
-                    follow_redirects=True,
-                    transport=self.transport,
-                ) as client:
-                    # Always refresh the latest page, then continue historical backfill.
-                    response = await client.get(f"/s/{channel_id}")
-                    response.raise_for_status()
-                    latest, latest_oldest = self._page_candidates(response.text, channel_id)
-                    candidates.extend(latest)
-                    cursor = before or latest_oldest
-                    for _ in range(max(0, pages_per_channel - 1)):
-                        if not cursor:
-                            break
-                        response = await client.get(
-                            f"/s/{channel_id}", params={"before": cursor}
-                        )
+            started = time.monotonic()
+            last_post_at = None
+            try:
+                async with semaphore:
+                    async with httpx.AsyncClient(
+                        base_url="https://t.me",
+                        headers={"User-Agent": "Mozilla/5.0 (compatible; StreamWeave/1.0)"},
+                        timeout=httpx.Timeout(20, connect=10),
+                        follow_redirects=True,
+                        transport=self.transport,
+                    ) as client:
+                        # Always refresh the latest page, then continue historical backfill.
+                        response = await client.get(f"/s/{channel_id}")
                         response.raise_for_status()
-                        rows, next_cursor = self._page_candidates(response.text, channel_id)
-                        candidates.extend(rows)
-                        if not next_cursor or next_cursor >= cursor:
-                            break
-                        cursor = next_cursor
-            return candidates
+                        title_match = re.search(
+                            r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"',
+                            response.text,
+                            re.I,
+                        )
+                        channel_name = (
+                            html.unescape(title_match.group(1)).strip()
+                            if title_match
+                            else None
+                        )
+                        latest, latest_oldest, last_post_at = self._page_candidates(
+                            response.text, channel_id
+                        )
+                        candidates.extend(latest)
+                        cursor = before or latest_oldest
+                        for _ in range(max(0, pages_per_channel - 1)):
+                            if not cursor:
+                                break
+                            response = await client.get(
+                                f"/s/{channel_id}", params={"before": cursor}
+                            )
+                            response.raise_for_status()
+                            rows, next_cursor, page_post_at = self._page_candidates(
+                                response.text, channel_id
+                            )
+                            candidates.extend(rows)
+                            if page_post_at and (
+                                last_post_at is None or page_post_at > last_post_at
+                            ):
+                                last_post_at = page_post_at
+                            if not next_cursor or next_cursor >= cursor:
+                                break
+                            cursor = next_cursor
+                latency_ms = round((time.monotonic() - started) * 1000)
+                return candidates, ChannelProbe(
+                    channel_id=channel_id,
+                    ok=True,
+                    latency_ms=latency_ms,
+                    name=channel_name,
+                    link_count=len({row.share_url for row in candidates}),
+                    last_post_at=last_post_at,
+                )
+            except Exception as exc:
+                return [], ChannelProbe(
+                    channel_id=channel_id,
+                    ok=False,
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                    error=str(exc) or type(exc).__name__,
+                )
 
         batches = await asyncio.gather(
-            *(crawl(channel) for channel in self.channels), return_exceptions=True
+            *(crawl(channel) for channel in self.channels)
         )
-        return [
-            candidate
-            for batch in batches
-            if isinstance(batch, list)
-            for candidate in batch
-        ]
+        return PrefetchBatch(
+            candidates=[candidate for candidates, _ in batches for candidate in candidates],
+            probes=[probe for _, probe in batches],
+        )
 
 
 @dataclass
@@ -309,6 +401,11 @@ async def _search_and_verify_target(
                 if target.media_type == MediaType.tv
                 else 0
             )
+            episode_limits = (
+                aired_episode_limits(details)
+                if target.media_type == MediaType.tv
+                else {}
+            )
             invalid_urls: set[str] = set()
 
             async def inspect(candidate: SearchCandidate):
@@ -319,11 +416,30 @@ async def _search_and_verify_target(
                         )
                         if not videos:
                             return None
-                        episodes = {
-                            episode_numbers(video["relative_path"], index)
-                            for index, video in enumerate(videos, start=1)
-                        }
-                        return candidate, videos, len(episodes)
+                        valid_videos: list[dict] = []
+                        episodes: set[tuple[int, int]] = set()
+                        has_out_of_range_episode = False
+                        for index, video in enumerate(videos, start=1):
+                            season, episode = episode_numbers(
+                                video["relative_path"], index
+                            )
+                            if season == 0:
+                                continue
+                            limit = episode_limits.get(season)
+                            if limit and 1 <= episode <= limit:
+                                valid_videos.append(video)
+                                episodes.add((season, episode))
+                            elif episode_limits:
+                                has_out_of_range_episode = True
+                            else:
+                                valid_videos.append(video)
+                                episodes.add((season, episode))
+                        return (
+                            candidate,
+                            valid_videos,
+                            len(episodes),
+                            has_out_of_range_episode,
+                        )
                     except Exception as exc:
                         if is_permanent_source_error(exc):
                             invalid_urls.add(candidate.share_url)
@@ -346,11 +462,17 @@ async def _search_and_verify_target(
                 complete = [
                     row
                     for row in inspected
-                    if not expected_episodes or row[2] >= expected_episodes
+                    if (
+                        not expected_episodes
+                        or (
+                            row[2] == expected_episodes
+                            and not row[3]
+                        )
+                    )
                 ]
                 if not complete:
                     return None
-                candidate, videos, _ = max(complete, key=lambda row: row[2])
+                candidate, videos, _, _ = complete[0]
                 return candidate, videos
 
             local_verified = await verify(local_candidates) if local_candidates else None
@@ -400,13 +522,15 @@ async def prefetch_search_index(
         )
     ).all()
     oldest = {str(channel): message_id for channel, message_id in rows}
-    candidates = await search_client.prefetch(
+    batch = await search_client.prefetch(
         oldest,
         pages_per_channel=max(1, settings.search_index_prefetch_pages_per_channel),
         concurrency=max(1, settings.search_index_prefetch_concurrency),
     )
-    inserted = await store_candidates(session, candidates)
-    return len({candidate.share_url for candidate in candidates}), inserted
+    config = await get_search_source_config(session)
+    await record_channel_probes(session, config.provider, batch.probes)
+    inserted = await store_candidates(session, batch.candidates)
+    return len({candidate.share_url for candidate in batch.candidates}), inserted
 
 
 async def supplement_catalog(
@@ -442,7 +566,8 @@ async def supplement_catalog(
             .order_by(
                 case(
                     (CatalogTarget.source.in_(["douban_hot", "tmdb_trending"]), 0),
-                    else_=1,
+                    (CatalogTarget.source == "douban_top250", 1),
+                    else_=2,
                 ),
                 CatalogTarget.source_rank.asc().nullslast(),
                 case(
@@ -581,26 +706,39 @@ async def supplement_catalog(
                     year=target.year,
                     tmdb_id=target.tmdb_id,
                     status=ItemStatus.active,
-                    extra_meta='{"source":"xiaoya_metadata_independent_search_quark"}',
+                    extra_meta='{"source":"targeted_search_quark"}',
                 )
                 session.add(item)
                 await session.flush()
             if outcome.tmdb_details:
                 apply_tmdb_details(item, outcome.tmdb_details)
-            has_verified_source = (
+            existing_candidate_source = (
                 await session.execute(
-                    select(MediaSource.id)
+                    select(MediaSource)
                     .join(MediaFile, MediaFile.id == MediaSource.media_file_id)
                     .where(
                         MediaFile.media_item_id == item.id,
-                        MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
-                        MediaSource.status == SourceStatus.available,
-                        MediaSource.share_file_id.is_not(None),
+                        MediaSource.share_url == candidate.share_url,
                     )
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            if not has_verified_source:
+            if existing_candidate_source:
+                placeholder = await session.get(
+                    MediaFile, existing_candidate_source.media_file_id
+                )
+                assert placeholder is not None
+                placeholder.status = ItemStatus.active
+                existing_candidate_source.status = SourceStatus.available
+                await materialize_verified_share(
+                    session,
+                    quark,
+                    item,
+                    placeholder,
+                    existing_candidate_source,
+                    videos,
+                )
+            else:
                 source_key = f"{item.id}:{candidate.share_url}"
                 placeholder_id = _stable_id("qmf", source_key)
                 placeholder = MediaFile(

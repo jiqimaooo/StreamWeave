@@ -46,7 +46,7 @@ export default function DashboardPage() {
         <Card title="服务状态">
           <div className="space-y-4">
             <ServiceRow label="OpenList" ok={data.openlist.ok} detail={data.openlist.message} />
-            <ServiceRow label="Jellyfin" ok={data.emby.ok} detail={[data.emby.server_name, data.emby.version].filter(Boolean).join(" · ") || data.emby.message} />
+            <ServiceRow label="Emby" ok={data.emby.ok} detail={[data.emby.server_name, data.emby.version].filter(Boolean).join(" · ") || data.emby.message} />
             <ServiceRow label="媒体库目录" ok={data.media_library.exists} detail={data.media_library.path} />
             <ServiceRow label="WebDAV 挂载" ok={data.webdav_mount.has_content} detail={data.webdav_mount.path} />
           </div>

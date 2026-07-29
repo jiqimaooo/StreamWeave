@@ -1,7 +1,8 @@
-"""Jellyfin client using its Emby-compatible API."""
+"""Emby media-server client."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from pathlib import Path
@@ -19,6 +20,16 @@ REGION_FOLDERS = {
     "中国", "美国", "日本", "韩国", "英国", "法国", "德国", "印度",
     "泰国", "加拿大", "澳大利亚", "西班牙", "意大利", "俄罗斯", "其他",
 }
+LIBRARY_ORDER = (
+    "豆瓣热门电影",
+    "豆瓣热门剧集",
+    "豆瓣电影Top250",
+    "电影",
+    "电视剧",
+    "动漫",
+    "纪录片",
+    "短剧",
+)
 
 
 @dataclass
@@ -83,10 +94,10 @@ class EmbyClient:
     async def sync_region_paths(self) -> dict[str, Any]:
         """Use region folders as paths while keeping one virtual library per type."""
         if not self.enabled:
-            return {"ok": False, "ready": False, "message": "Jellyfin not configured"}
+            return {"ok": False, "ready": False, "message": "Emby not configured"}
         local_roots = {
             "电影": "电影",
-            "剧集": "电视剧",
+            "电视剧": "电视剧",
             "动漫": "动漫",
             "纪录片": "纪录片",
         }
@@ -164,18 +175,32 @@ class EmbyClient:
                     "removed": removed,
                 }
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Jellyfin region path synchronization failed")
+            logger.exception("Emby region path synchronization failed")
             return {"ok": False, "ready": False, "message": str(exc)}
 
     async def order_featured_libraries(self) -> dict[str, Any]:
-        """Put the two Douban views first once Jellyfin has assigned their IDs."""
+        """Keep Emby libraries in the product-defined order for every user."""
         if not self.enabled:
-            return {"ok": False, "ready": False, "message": "Jellyfin not configured"}
+            return {"ok": False, "ready": False, "message": "Emby not configured"}
         url = self.settings.emby_url.rstrip("/")
         try:
             async with httpx.AsyncClient(
                 timeout=20.0, transport=self.transport
             ) as client:
+                tasks_response = await client.get(
+                    f"{url}/ScheduledTasks", headers=self._headers()
+                )
+                tasks_response.raise_for_status()
+                if any(
+                    str(task.get("State") or "").lower() == "running"
+                    and task.get("Key") == "RefreshLibrary"
+                    for task in tasks_response.json()
+                ):
+                    return {
+                        "ok": True,
+                        "ready": False,
+                        "message": "library scan is running",
+                    }
                 libraries_response = await client.get(
                     f"{url}/Library/VirtualFolders", headers=self._headers()
                 )
@@ -183,8 +208,9 @@ class EmbyClient:
                 libraries = libraries_response.json()
                 by_name = {str(row.get("Name")): row for row in libraries}
                 featured = [
-                    by_name.get("豆瓣热门剧集", {}).get("ItemId"),
                     by_name.get("豆瓣热门电影", {}).get("ItemId"),
+                    by_name.get("豆瓣热门剧集", {}).get("ItemId"),
+                    by_name.get("豆瓣电影Top250", {}).get("ItemId"),
                 ]
                 if not all(featured):
                     return {
@@ -211,12 +237,17 @@ class EmbyClient:
                     detail_response.raise_for_status()
                     views_response.raise_for_status()
                     configuration = detail_response.json().get("Configuration") or {}
+                    preferred = [
+                        str(by_name[name]["ItemId"])
+                        for name in LIBRARY_ORDER
+                        if by_name.get(name, {}).get("ItemId")
+                    ]
                     existing = [
                         str(row.get("Id"))
                         for row in (views_response.json().get("Items") or [])
-                        if row.get("Id") and row.get("Id") not in featured
+                        if row.get("Id") and str(row.get("Id")) not in preferred
                     ]
-                    desired = [str(item_id) for item_id in featured] + existing
+                    desired = preferred + existing
                     if configuration.get("OrderedViews") == desired:
                         continue
                     configuration["OrderedViews"] = desired
@@ -229,13 +260,52 @@ class EmbyClient:
                     updated += 1
                 return {"ok": True, "ready": True, "updated_users": updated}
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Jellyfin featured library ordering failed")
+            logger.exception("Emby featured library ordering failed")
             return {"ok": False, "ready": False, "message": str(exc)}
 
-    async def refresh_library(self, library_id: str | None = None) -> dict[str, Any]:
-        """Refresh the library unless Jellyfin is already scanning it."""
+    async def exclude_featured_libraries_from_search(self) -> dict[str, Any]:
+        """Keep featured views visible without duplicating items in global search."""
         if not self.enabled:
-            return {"ok": False, "message": "Jellyfin not configured"}
+            return {"ok": False, "updated": 0, "message": "Emby not configured"}
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0, transport=self.transport
+            ) as client:
+                libraries = await self.get_libraries()
+                updated = 0
+                for library in libraries:
+                    if library.get("Name") not in {
+                        "豆瓣热门电影",
+                        "豆瓣热门剧集",
+                        "豆瓣电影Top250",
+                    }:
+                        continue
+                    options = dict(library.get("LibraryOptions") or {})
+                    guid = str(library.get("Guid") or "")
+                    if options.get("ExcludeFromSearch") or not guid:
+                        continue
+                    options["ExcludeFromSearch"] = True
+                    response = await client.post(
+                        f"{url}/Library/VirtualFolders/LibraryOptions",
+                        headers=self._headers(),
+                        json={"Id": guid, "LibraryOptions": options},
+                    )
+                    response.raise_for_status()
+                    updated += 1
+                return {
+                    "ok": True,
+                    "updated": updated,
+                    "message": "featured search visibility synchronized",
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby featured search visibility update failed")
+            return {"ok": False, "updated": 0, "message": str(exc)}
+
+    async def refresh_library(self, library_id: str | None = None) -> dict[str, Any]:
+        """Refresh the library unless Emby is already scanning it."""
+        if not self.enabled:
+            return {"ok": False, "message": "Emby not configured"}
 
         now = time.time()
         debounce = self.settings.emby_refresh_debounce_seconds
@@ -262,7 +332,7 @@ class EmbyClient:
                     for task in tasks.json()
                 )
                 if scan_running:
-                    logger.info("Jellyfin refresh skipped: library scan already running")
+                    logger.info("Emby refresh skipped: library scan already running")
                     return {
                         "ok": True,
                         "message": "library scan already running",
@@ -290,10 +360,10 @@ class EmbyClient:
                         headers=self._headers(),
                     )
                 ok = r.status_code < 400
-                logger.info("Jellyfin refresh status=%s library_id=%s", r.status_code, library_id or "all")
+                logger.info("Emby refresh status=%s library_id=%s", r.status_code, library_id or "all")
                 return {"ok": ok, "status_code": r.status_code, "message": "refresh triggered"}
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Jellyfin refresh failed")
+            logger.exception("Emby refresh failed")
             return {"ok": False, "message": str(exc)}
 
     async def refresh_all_configured(self) -> dict[str, Any]:
@@ -310,12 +380,241 @@ class EmbyClient:
         results.append(await self.refresh_library(None))
         return {"ok": all(r.get("ok") for r in results), "results": results}
 
+    async def notify_media_updated(self, paths: list[str]) -> dict[str, Any]:
+        """Notify Emby about changed media folders without a full scan."""
+        if not self.enabled:
+            return {"ok": False, "message": "Emby not configured"}
+
+        relative_paths = {
+            Path(path)
+            for path in paths
+            if path and not Path(path).is_absolute() and ".." not in Path(path).parts
+        }
+        if not relative_paths:
+            return {"ok": True, "updated": 0, "message": "no changed paths"}
+
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0, transport=self.transport
+            ) as client:
+                roots_response = await client.get(
+                    f"{url}/Library/PhysicalPaths",
+                    headers=self._headers(),
+                )
+                roots_response.raise_for_status()
+                physical_roots = [Path(str(path)) for path in roots_response.json()]
+
+                mapped: set[str] = set()
+                for relative in relative_paths:
+                    matches: list[tuple[int, Path]] = []
+                    for root in physical_roots:
+                        try:
+                            marker_index = root.parts.index("STRM")
+                        except ValueError:
+                            continue
+                        suffix = root.parts[marker_index:]
+                        if relative.parts[: len(suffix)] != suffix:
+                            continue
+                        matches.append(
+                            (len(suffix), root.joinpath(*relative.parts[len(suffix) :]))
+                        )
+                    if matches:
+                        mapped.add(str(max(matches, key=lambda value: value[0])[1]))
+
+                if not mapped:
+                    return {
+                        "ok": False,
+                        "updated": 0,
+                        "message": "changed paths do not match Emby libraries",
+                    }
+
+                response = await client.post(
+                    f"{url}/Library/Media/Updated",
+                    headers=self._headers(),
+                    json={
+                        "Updates": [
+                            {"Path": path, "UpdateType": "Modified"}
+                            for path in sorted(mapped)
+                        ]
+                    },
+                )
+                response.raise_for_status()
+                series_refresh = await self._refresh_changed_series(client, mapped)
+                logger.info("Emby incremental update paths=%s", len(mapped))
+                result = {
+                    "ok": True,
+                    "updated": len(mapped),
+                    "message": "incremental update notified",
+                }
+                if series_refresh is not None:
+                    result["series_refreshed"] = series_refresh
+                return result
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby incremental update failed")
+            return {"ok": False, "updated": 0, "message": str(exc)}
+
+    async def _refresh_changed_series(
+        self,
+        client: httpx.AsyncClient,
+        mapped_paths: set[str],
+    ) -> int | None:
+        """Reload local episode NFO and stills only for changed series folders."""
+        series_paths = {
+            path.rstrip("/")
+            for path in mapped_paths
+            if re.search(r"/STRM/(?:电视剧|动漫|纪录片)/", path)
+        }
+        if not series_paths:
+            return None
+        response = await client.get(
+            f"{self.settings.emby_url.rstrip('/')}/Items",
+            headers=self._headers(),
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": "Series",
+                "Fields": "Path",
+                "Limit": 50000,
+            },
+        )
+        response.raise_for_status()
+        series_ids = {
+            str(item.get("Id") or "")
+            for item in (response.json().get("Items") or [])
+            if str(item.get("Path") or "").rstrip("/") in series_paths
+            and item.get("Id")
+        }
+        for item_id in series_ids:
+            refresh = await client.post(
+                f"{self.settings.emby_url.rstrip('/')}/Items/{item_id}/Refresh",
+                headers=self._headers(),
+                params={
+                    "Recursive": "true",
+                    "MetadataRefreshMode": "Default",
+                    "ImageRefreshMode": "FullRefresh",
+                    "ReplaceAllMetadata": "false",
+                    "ReplaceAllImages": "false",
+                },
+            )
+            refresh.raise_for_status()
+        return len(series_ids)
+
+    async def refresh_missing_local_metadata(
+        self, *, concurrency: int = 6
+    ) -> dict[str, Any]:
+        """Refresh only Emby items whose already-local NFO/artwork is not loaded."""
+        if not self.enabled:
+            return {"ok": False, "updated": 0, "message": "Emby not configured"}
+
+        url = self.settings.emby_url.rstrip("/")
+        local_root = Path(self.settings.media_library_path).expanduser().resolve()
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0,
+                transport=self.transport,
+                limits=httpx.Limits(
+                    max_connections=max(2, concurrency * 2),
+                    max_keepalive_connections=max(1, concurrency),
+                ),
+            ) as client:
+                response = await client.get(
+                    f"{url}/Items",
+                    headers=self._headers(),
+                    params={
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Movie,Series",
+                        "Fields": "Overview,Path,ImageTags",
+                        "Limit": 50000,
+                    },
+                )
+                response.raise_for_status()
+                candidates: list[str] = []
+                for item in response.json().get("Items") or []:
+                    path = Path(str(item.get("Path") or ""))
+                    try:
+                        marker_index = path.parts.index("STRM")
+                    except ValueError:
+                        continue
+                    local_media = local_root.joinpath(*path.parts[marker_index:])
+                    folder = local_media.parent
+                    has_local_poster = any(
+                        (folder / f"poster{extension}").is_file()
+                        for extension in (".jpg", ".jpeg", ".png", ".webp")
+                    )
+                    nfo_name = (
+                        "movie.nfo"
+                        if str(item.get("Type") or "") == "Movie"
+                        else "tvshow.nfo"
+                    )
+                    nfo_path = folder / nfo_name
+                    has_local_plot = False
+                    if nfo_path.is_file():
+                        try:
+                            has_local_plot = "<plot>" in nfo_path.read_text(
+                                encoding="utf-8"
+                            )
+                        except (OSError, UnicodeError):
+                            pass
+                    missing_primary = not (
+                        (item.get("ImageTags") or {}).get("Primary")
+                    )
+                    missing_overview = not str(item.get("Overview") or "").strip()
+                    if (
+                        (missing_primary and has_local_poster)
+                        or (missing_overview and has_local_plot)
+                    ):
+                        item_id = str(item.get("Id") or "")
+                        if item_id:
+                            candidates.append(item_id)
+
+                semaphore = asyncio.Semaphore(max(1, concurrency))
+                updated = 0
+                failed = 0
+
+                async def refresh(item_id: str) -> None:
+                    nonlocal updated, failed
+                    try:
+                        async with semaphore:
+                            result = await client.post(
+                                f"{url}/Items/{item_id}/Refresh",
+                                headers=self._headers(),
+                                params={
+                                    "Recursive": "false",
+                                    "MetadataRefreshMode": "Default",
+                                    "ImageRefreshMode": "Default",
+                                    "ReplaceAllMetadata": "false",
+                                    "ReplaceAllImages": "false",
+                                },
+                            )
+                        result.raise_for_status()
+                        updated += 1
+                    except Exception:  # noqa: BLE001
+                        failed += 1
+
+                await asyncio.gather(*(refresh(item_id) for item_id in candidates))
+                logger.info(
+                    "Emby local metadata refresh candidates=%s updated=%s failed=%s",
+                    len(candidates),
+                    updated,
+                    failed,
+                )
+                return {
+                    "ok": failed == 0,
+                    "candidates": len(candidates),
+                    "updated": updated,
+                    "failed": failed,
+                    "message": "local metadata refresh completed",
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby local metadata refresh failed")
+            return {"ok": False, "updated": 0, "message": str(exc)}
+
     async def audit_metadata(
         self, failures: FailureRegistry | None = None
     ) -> dict[str, Any]:
-        """Track TMDB-backed items that Jellyfin still exposes as raw ID folders."""
+        """Track TMDB-backed items that Emby still exposes as raw ID folders."""
         if not self.enabled:
-            return {"ok": False, "checked": 0, "failed": 0, "message": "Jellyfin not configured"}
+            return {"ok": False, "checked": 0, "failed": 0, "message": "Emby not configured"}
         failures = failures or FailureRegistry(self.settings)
         checked = 0
         failed = 0
@@ -367,14 +666,14 @@ class EmbyClient:
                         title = parts[-2] if len(parts) >= 2 else name or f"TMDB {tmdb_id}"
                         reasons = []
                         if provider_tmdb != tmdb_id:
-                            reasons.append("Jellyfin 未识别 TMDB ID")
+                            reasons.append("Emby 未识别 TMDB ID")
                         if raw_folder_name:
-                            reasons.append("Jellyfin 仍显示 TMDB 标识目录名")
+                            reasons.append("Emby 仍显示 TMDB 标识目录名")
                         failures.record(
                             "emby_metadata",
                             stable_key,
                             title,
-                            "；".join(reasons) or "Jellyfin 元数据不完整",
+                            "；".join(reasons) or "Emby 元数据不完整",
                             detail={
                                 "emby_item_id": row.get("Id"),
                                 "tmdb_id": tmdb_id,
@@ -387,5 +686,5 @@ class EmbyClient:
                         break
             return {"ok": True, "checked": checked, "failed": failed}
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Jellyfin metadata audit failed")
+            logger.exception("Emby metadata audit failed")
             return {"ok": False, "checked": checked, "failed": failed, "message": str(exc)}

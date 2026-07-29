@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -15,6 +16,7 @@ from internal.config.settings import Settings
 from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
+    ItemStatus,
     MediaFile,
     MediaItem,
     MediaSource,
@@ -27,6 +29,19 @@ from internal.discovery.tmdb import TMDBClient
 
 def _key(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())
+
+
+def _title_keys(value: str) -> set[str]:
+    keys = {_key(value)}
+    without_season = re.sub(
+        r"(?:\s*第[0-9一二三四五六七八九十]+季|\s+season\s*\d+)\s*$",
+        "",
+        value,
+        flags=re.I,
+    )
+    if without_season != value:
+        keys.add(_key(without_season))
+    return {key for key in keys if key}
 
 
 def _target_id(media_type: MediaType, tmdb_id: str) -> str:
@@ -43,27 +58,72 @@ class HotTargetSyncResult:
     already_matched: int = 0
 
 
+DOUBAN_TOP250_COLLECTION = "douban_top250"
+
+
+def _collection_ranks(target: CatalogTarget) -> dict[str, int]:
+    try:
+        values = json.loads(target.collection_ranks or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return {
+        str(key): int(value)
+        for key, value in values.items()
+        if str(value).isdigit()
+    }
+
+
+def _set_collection_rank(
+    target: CatalogTarget,
+    collection: str,
+    rank: int | None,
+) -> None:
+    values = _collection_ranks(target)
+    if rank is None:
+        values.pop(collection, None)
+    else:
+        values[collection] = rank
+    target.collection_ranks = (
+        json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+        if values
+        else None
+    )
+
+
 async def _resolve_douban_row(tmdb: TMDBClient, row: dict) -> dict | None:
     media_type = str(row["media_type"])
     candidates = await tmdb.search(media_type, row["title"], row.get("year"))
-    title_key = _key(row["title"])
-    exact = [
-        candidate
-        for candidate in candidates
-        if title_key
-        in {
-            _key(str(candidate.get("title") or candidate.get("name") or "")),
-            _key(str(candidate.get("original_title") or candidate.get("original_name") or "")),
-        }
-    ]
-    if row.get("year"):
-        exact = [
-            candidate
-            for candidate in exact
-            if str(candidate.get("release_date") or candidate.get("first_air_date") or "").startswith(
-                str(row["year"])
+    source_keys = _title_keys(str(row["title"]))
+
+    def matching(rows: list[dict]) -> list[dict]:
+        matched = []
+        for candidate in rows:
+            candidate_keys = _title_keys(
+                str(candidate.get("title") or candidate.get("name") or "")
+            ) | _title_keys(
+                str(candidate.get("original_title") or candidate.get("original_name") or "")
             )
-        ]
+            if not source_keys.intersection(candidate_keys):
+                continue
+            release_date = str(
+                candidate.get("release_date") or candidate.get("first_air_date") or ""
+            )
+            candidate_year = (
+                int(release_date[:4])
+                if len(release_date) >= 4 and release_date[:4].isdigit()
+                else None
+            )
+            source_year = row.get("year")
+            if source_year and candidate_year:
+                tolerance = 1
+                if abs(candidate_year - int(source_year)) > tolerance:
+                    continue
+            matched.append(candidate)
+        return matched
+
+    exact = matching(candidates)
+    if not exact and row.get("year"):
+        exact = matching(await tmdb.search(media_type, row["title"], None))
     if not exact:
         return None
     candidate = max(exact, key=lambda item: float(item.get("popularity") or 0))
@@ -146,6 +206,7 @@ async def sync_hot_targets(
                 .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
                 .where(
                     MediaItem.tmdb_id.is_not(None),
+                    MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
                     MediaSource.status == SourceStatus.available,
                     MediaSource.share_file_id.is_not(None),
                 )
@@ -186,23 +247,131 @@ async def sync_hot_targets(
             if media_item_id:
                 result.already_matched += 1
             continue
-        if target.status == CatalogTargetStatus.matched or media_item_id:
-            target.source = source
-            target.source_rank = row.get("rank")
-            target.title = str(row["title"])
-            target.year = row.get("year") or target.year
-            if media_item_id and not target.matched_media_item_id:
-                target.matched_media_item_id = media_item_id
-                target.status = CatalogTargetStatus.matched
-            result.already_matched += 1
-            continue
         target.source = source
         target.source_rank = row.get("rank")
         target.title = str(row["title"])
         target.year = row.get("year") or target.year
+        if media_item_id:
+            target.matched_media_item_id = media_item_id
+            target.status = CatalogTargetStatus.matched
+            target.next_search_at = None
+            result.already_matched += 1
+            continue
         target.status = CatalogTargetStatus.pending
         target.next_search_at = None
         result.reprioritized += 1
+
+    await session.flush()
+    return result
+
+
+async def sync_top250_targets(
+    session: AsyncSession,
+    settings: Settings,
+    tmdb: TMDBClient,
+    douban: DoubanClient | None = None,
+) -> HotTargetSyncResult:
+    """Synchronize Douban Top 250 membership without duplicating search targets."""
+    douban = douban or DoubanClient(settings)
+    source_rows = await douban.top250()
+    semaphore = asyncio.Semaphore(8)
+
+    async def resolve(row: dict) -> dict | None:
+        async with semaphore:
+            matched = await _resolve_douban_row(tmdb, row)
+            if matched:
+                return matched
+            try:
+                aliases = await douban.aliases(str(row["douban_id"]))
+            except (httpx.HTTPError, KeyError):
+                return None
+            for alias in aliases:
+                alternative = await _resolve_douban_row(
+                    tmdb, {**row, "title": alias}
+                )
+                if alternative:
+                    alternative["title"] = row["title"]
+                    alternative["year"] = row.get("year")
+                    alternative["rank"] = row.get("rank")
+                    return alternative
+            return None
+
+    resolved = await asyncio.gather(*(resolve(row) for row in source_rows))
+    rows = [row for row in resolved if row is not None]
+    result = HotTargetSyncResult(fetched=len(source_rows), resolved=len(rows))
+    targets = list((await session.execute(select(CatalogTarget))).scalars())
+    for target in targets:
+        if DOUBAN_TOP250_COLLECTION not in _collection_ranks(target):
+            continue
+        _set_collection_rank(target, DOUBAN_TOP250_COLLECTION, None)
+        if target.source == DOUBAN_TOP250_COLLECTION:
+            target.source = "top250_archive"
+            target.source_rank = None
+
+    existing_targets = {
+        (target.media_type, target.tmdb_id): target for target in targets
+    }
+    existing_items = {
+        (media_type, tmdb_id): item_id
+        for media_type, tmdb_id, item_id in (
+            await session.execute(
+                select(MediaItem.media_type, MediaItem.tmdb_id, MediaItem.id)
+                .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
+                .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
+                .where(
+                    MediaItem.tmdb_id.is_not(None),
+                    MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
+                    MediaSource.status == SourceStatus.available,
+                    MediaSource.share_file_id.is_not(None),
+                )
+                .distinct()
+            )
+        ).all()
+    }
+
+    for row in rows:
+        media_type = MediaType.movie
+        tmdb_id = str(row["tmdb_id"])
+        key = (media_type, tmdb_id)
+        media_item_id = existing_items.get(key)
+        target = existing_targets.get(key)
+        if target is None:
+            target = CatalogTarget(
+                id=_target_id(media_type, tmdb_id),
+                source=DOUBAN_TOP250_COLLECTION,
+                source_rank=row.get("rank"),
+                media_type=media_type,
+                title=str(row["title"]),
+                year=row.get("year"),
+                tmdb_id=tmdb_id,
+                status=(
+                    CatalogTargetStatus.matched
+                    if media_item_id
+                    else CatalogTargetStatus.pending
+                ),
+                matched_media_item_id=media_item_id,
+            )
+            session.add(target)
+            existing_targets[key] = target
+            result.created += 1
+        elif target.source == "top250_archive":
+            target.source = DOUBAN_TOP250_COLLECTION
+            target.source_rank = row.get("rank")
+            result.reprioritized += 1
+
+        _set_collection_rank(
+            target, DOUBAN_TOP250_COLLECTION, int(row.get("rank") or 0)
+        )
+        target.title = str(row["title"])
+        target.year = row.get("year") or target.year
+        if media_item_id:
+            target.matched_media_item_id = media_item_id
+            target.status = CatalogTargetStatus.matched
+            target.next_search_at = None
+            result.already_matched += 1
+        elif target.status != CatalogTargetStatus.matched:
+            target.status = CatalogTargetStatus.pending
+            target.next_search_at = None
 
     await session.flush()
     return result

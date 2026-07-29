@@ -17,11 +17,13 @@ TASK_LABELS = {
     "catalog_cleanup": "全库孤儿清理",
     "search_index_prefetch": "搜索索引预抓取",
     "tmdb_sync": "热门影视同步",
-    "catalog_target_sync": "目标库同步",
-    "emby_refresh": "Jellyfin 媒体库刷新",
 }
 
-DEPRECATED_TASK_KEYS = {"quark_share_expand"}
+DEPRECATED_TASK_KEYS = {
+    "quark_share_expand",
+    "emby_refresh",
+    "catalog_target_sync",
+}
 
 
 async def ensure_task_states(session: AsyncSession) -> None:
@@ -38,6 +40,23 @@ async def ensure_task_states(session: AsyncSession) -> None:
         elif states[key].label != label:
             states[key].label = label
     await session.flush()
+
+
+async def recover_interrupted_tasks(session: AsyncSession) -> int:
+    """Mark work left running by a previous worker process as interrupted."""
+    states = (
+        await session.execute(select(TaskState).where(TaskState.status == "running"))
+    ).scalars().all()
+    finished_at = datetime.now(timezone.utc)
+    for state in states:
+        state.status = "failed"
+        state.phase = "服务重启导致任务中断，等待下次运行"
+        state.last_error = "worker restarted before the task completed"
+        state.last_finished_at = finished_at
+        state.run_requested = False
+        state.retry_requested = False
+    await session.flush()
+    return len(states)
 
 
 async def get_task_state(session: AsyncSession, key: str) -> TaskState:

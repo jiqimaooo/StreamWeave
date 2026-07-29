@@ -52,7 +52,7 @@ services:
       PUBLIC_API_BASE: ${PUBLIC_API_BASE:-http://localhost:8080}
       OPENLIST_URL: http://openlist:5244
       WEBDAV_URL: http://openlist:5244/dav
-      # Jellyfin keeps Emby's compatible API contract for refresh integration.
+      # Emby refresh integration uses the EMBY_* settings from .env.
       EMBY_URL: ${EMBY_URL:-}
     volumes:
       - ./data/media-library:/data/media-library
@@ -80,12 +80,10 @@ services:
       MEDIA_LIBRARY_PATH: /data/media-library
       MOCK_QUARK_CACHE_PATH: /data/mock-quark-cache
       LOGS_PATH: /data/logs
-      XIAOYA_CATALOG_PATH: /xiaoya/strm.txt
     volumes:
       - ./data/media-library:/data/media-library
       - ./data/mock-quark-cache:/data/mock-quark-cache
       - ./data/logs:/data/logs
-      - ${XIAOYA_DATA_PATH:-./data/xiaoya}:/xiaoya:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -126,26 +124,22 @@ services:
       start_period: 30s
     restart: unless-stopped
 
-  # Jellyfin is optional. Configure EMBY_URL + EMBY_API_KEY for its
-  # Emby-compatible refresh API; the variable names remain backward compatible.
-  # Library path: /media/STRM
+  # Official Emby Server. It reuses the existing STRM/NFO/image tree read-only
+  # while keeping its program data separate from the media tree.
   #
-  # Start with: docker compose --profile bundled-jellyfin up -d
+  # Start with: docker compose --profile bundled-emby up -d emby
   emby:
-    profiles: ["bundled-jellyfin"]
-    image: jellyfin/jellyfin:latest
-    container_name: sw-jellyfin
-    user: "${JELLYFIN_UID:-1000}:${JELLYFIN_GID:-1000}"
-    group_add:
-      - "${JELLYFIN_VIDEO_GID:-44}"
-      - "${JELLYFIN_RENDER_GID:-993}"
+    profiles: ["bundled-emby"]
+    image: emby/embyserver:latest
+    container_name: sw-emby
+    environment:
+      UID: "${EMBY_UID:-1000}"
+      GID: "${EMBY_GID:-1000}"
+      GIDLIST: "${EMBY_GIDLIST:-44,993}"
     devices:
       - /dev/dri:/dev/dri
-    environment:
-      JELLYFIN_PublishedServerUrl: ${JELLYFIN_PUBLISHED_SERVER_URL:-http://192.168.100.112:8096}
     volumes:
-      - ./data/jellyfin/config:/config
-      - ./data/jellyfin/cache:/cache
+      - ./data/emby/config:/config
       - ./data/media-library:/media:ro
     ports:
       - "8096:8096/tcp"

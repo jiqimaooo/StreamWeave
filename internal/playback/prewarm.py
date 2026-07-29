@@ -122,7 +122,7 @@ async def _published_media_file_id(
     return belongs_to_episode or episode.media_file_id
 
 
-async def _warm_jellyfin(
+async def _warm_emby(
     settings: Settings,
     episode: NextEpisode,
     *,
@@ -168,7 +168,7 @@ async def _warm_jellyfin(
         )
         if item is None:
             logger.warning(
-                "Next episode is not available in Jellyfin media_file_id=%s path=%s",
+                "Next episode is not available in Emby media_file_id=%s path=%s",
                 episode.media_file_id,
                 expected_path,
             )
@@ -192,7 +192,7 @@ async def prewarm_next_episode(
     session: AsyncSession | None = None,
     redis=None,
     settings: Settings | None = None,
-    jellyfin_transport=None,
+    emby_transport=None,
 ) -> bool:
     owns_session = session is None
     if session is None:
@@ -245,14 +245,14 @@ async def prewarm_next_episode(
 
         _suppress_scheduling.add(episode.media_file_id)
         try:
-            jellyfin_ready = await _warm_jellyfin(
+            emby_ready = await _warm_emby(
                 settings,
                 episode,
-                transport=jellyfin_transport,
+                transport=emby_transport,
             )
         finally:
             _suppress_scheduling.discard(episode.media_file_id)
-        if not jellyfin_ready:
+        if not emby_ready:
             return False
 
         logger.info(

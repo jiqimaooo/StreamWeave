@@ -1,6 +1,6 @@
 # StreamWeave
 
-面向云盘的自建 STRM 媒体库：独立发现影视资源、验证分享内容、按需保存到个人云盘，并通过 OpenList 与 Jellyfin 浏览和播放。当前首个完整适配器是夸克网盘，架构允许后续增加其他云盘 provider。
+面向云盘的自建 STRM 媒体库：独立发现影视资源、验证分享内容、按需保存到个人云盘，并通过 OpenList 与 Emby 浏览和播放。当前首个完整适配器是夸克网盘，架构允许后续增加其他云盘 provider。
 
 ## 项目状态
 
@@ -11,10 +11,10 @@
 - 本地倒排索引优先、实时搜索兜底的混合搜索；
 - 夸克分享目录递归检查及真实视频过滤；
 - 优先选择 4K、1080P、HDR、Dolby Vision、Remux 候选；
-- 按 Jellyfin 友好的规则生成纯 STRM 目录；
+- 按 Emby 友好的规则生成纯 STRM 目录；
 - 播放时按需转存到个人夸克网盘；
-- Jellyfin Range 代理播放、失败换源与索引修复；
-- 后台持续补库、搜索源预抓取和 Jellyfin 刷新。
+- Emby Range 代理播放、失败换源与索引修复；
+- 后台持续补库、搜索源预抓取和 Emby 刷新。
 
 当前实现依赖夸克网页端非公开接口与公开页面结构，接口变化时可能需要维护适配器。请先阅读[已知限制](#已知限制)。
 
@@ -37,7 +37,7 @@
         Catalog + 规范化增量 STRM 目录
                     │
                     v
-           OpenList / Jellyfin 扫描
+             OpenList / Emby 扫描
                     │ 用户播放
                     v
      Playback Resolver 检查个人夸克副本
@@ -54,7 +54,7 @@
 
 - PostgreSQL 中的目标、媒体、来源、搜索索引、任务状态、系统事件和播放记录；
 - 很小的 `.strm` 文本文件及其软链接；
-- OpenList、Jellyfin、Redis 等服务配置和运行数据；
+- OpenList、Emby、Redis 等服务配置和运行数据；
 - 测试模式使用的合成媒体文件。
 
 真实影视文件在当前 `direct` provider 下保存在用户个人夸克网盘的缓存目录。项目不会把完整影片下载到本地硬盘，也不会将个人云盘缓存目录暴露给 OpenList。
@@ -67,7 +67,8 @@
 - 管理后台可把热门信息源切换为 TMDB 本周热门；无论选择哪个榜单，TMDB 都用于统一影视 ID、年份和上映状态，不直接提供资源；
 - 豆瓣原始名次会被持久化，决定补库优先级；热门发布目录以 `001.`、`002.` 等前缀保留原榜单顺序；
 - 默认对电影应用上映延迟，避免持续搜索院线中、通常尚无可用资源的条目；
-- 搜索源由 [`seed/search_channels.json`](seed/search_channels.json) 配置；
+- 搜索源在管理后台选择“盘搜”动态同步，或通过 JSON 文件导入自定义频道；项目不内置频道兜底数据；
+- 每个频道记录抓取成功率、夸克链接产出、响应时间和连续失败次数，并按健康度排序；
 - Worker 分页预抓取公开页面，将候选写入字符 bigram 倒排索引；
 - 补库先查询本地索引，未找到可用候选时才实时搜索，并把新结果回写本地索引。
 
@@ -92,8 +93,8 @@ data/media-library/
 ├── .strm-links/
 │   └── qmf_<id>.strm
 └── STRM/
-    ├── 豆瓣热门剧集/       # 例如 001. 剧名 (年份)/...
     ├── 豆瓣热门电影/       # 例如 001. 电影名 (年份)/...
+    ├── 豆瓣热门剧集/       # 例如 001. 剧名 (年份)/...
     ├── 电影/
     │   └── 电影名 (年份)/
     │       └── {tmdb-12345}/
@@ -108,15 +109,15 @@ data/media-library/
     └── 纪录片/
 ```
 
-`{tmdb-ID}` 子目录便于 Jellyfin 稳定识别和刮削。两个豆瓣热门目录是动态精选视图，只收录完整榜单中已经搜索成功并生成 STRM 的资源；一级目录的三位序号保留豆瓣原始名次。它们复用 `.strm-links` 正本，不复制视频或重复转存。榜单退出的项目会从热门目录移除，但仍保留在原分类库中。公开 STRM 内容只包含 Playback Resolver 地址，不包含 Cookie、分享密码或云盘临时直链。`.strm-links` 是内部链接池，必须保留；OpenList 的 Local 存储默认关闭“显示隐藏文件”，因此普通目录列表不会展示它。
+`{tmdb-ID}` 子目录便于 Emby 稳定识别和刮削。两个豆瓣热门目录是动态精选视图，只收录完整榜单中已经搜索成功并生成 STRM 的资源；一级目录的三位序号保留豆瓣原始名次。它们复用 `.strm-links` 正本，不复制视频或重复转存。榜单退出的项目会从热门目录移除，但仍保留在原分类库中。公开 STRM 内容只包含 Playback Resolver 地址，不包含 Cookie、分享密码或云盘临时直链。`.strm-links` 是内部链接池，必须保留；OpenList 的 Local 存储默认关闭“显示隐藏文件”，因此普通目录列表不会展示它。
 
-生成器采用增量更新：内容和路径未变化时不会重写文件或修改 mtime，从而避免 Jellyfin 反复全库扫描。失效资源换源时只更新底层来源，规范化 STRM 路径保持不变；公开目录中的图片、NFO、广告索引和其他非预期文件会被清理。
+生成器采用增量更新：内容和路径未变化时不会重写文件或修改 mtime，从而避免 Emby 反复全库扫描。失效资源换源时只更新底层来源，规范化 STRM 路径保持不变；公开目录中的图片、NFO、广告索引和其他非预期文件会被清理。
 
 ### 按需转存与播放
 
 播放流程如下：
 
-1. Jellyfin 读取 STRM 中的 `/api/v1/play/{media_file_id}`；
+1. Emby 读取 STRM 中的 `/api/v1/play/{media_file_id}`；
 2. Resolver 校验独立播放 Token；
 3. 检查个人夸克网盘是否已有可用副本；
 4. 没有副本时选择有效来源并保存到当前 provider 的个人缓存目录；
@@ -126,9 +127,9 @@ data/media-library/
 代理模式针对夸克 CDN 做了额外处理：
 
 - 无 Range 和开放式 Range 会转换为可配置的有界分段；
-- 默认分段大小为 64 MiB；
+- 默认分段大小为 8 MiB；
 - 不复用不稳定的 CDN Keep-Alive 连接；
-- 流式传输前提交数据库事务，允许 Jellyfin 并发读取文件头、尾部和播放区间；
+- 流式传输前提交数据库事务，允许 Emby 并发读取文件头、尾部和播放区间；
 - 透传 `Content-Range`、`Content-Length`、`ETag` 等播放所需响应头。
 
 ## 服务组成
@@ -141,7 +142,7 @@ data/media-library/
 | `postgres` | `sw-postgres` | `5432` | Catalog、索引和任务数据 |
 | `redis` | `sw-redis` | `6379` | 转存锁和短期缓存 |
 | `openlist` | `sw-openlist` | `5244` | 公开 STRM 目录及 WebDAV |
-| `emby` | `sw-jellyfin` | `8096` | 可选的内置 Jellyfin，需启用 profile；服务键保留 `emby` 以兼容现有配置 |
+| `emby` | `sw-emby` | `8096` | 可选的官方 Emby Server，需启用 `bundled-emby` profile |
 
 ## 环境要求
 
@@ -151,7 +152,7 @@ data/media-library/
 - 一个有效的 TMDB API Read Access Token；
 - 一个可用的个人夸克网盘账号；
 - `direct` 模式需要夸克网页端 Cookie；
-- 可选：现有 Jellyfin，或 Compose 中的 `bundled-jellyfin` profile。
+- 可选：现有 Emby，或 Compose 中的 `bundled-emby` profile。
 
 ## 快速开始
 
@@ -182,16 +183,16 @@ PLAYBACK_PROXY_CHUNK_SIZE_MB=8
 
 完整变量和默认值见 [`.env.example`](.env.example)。
 
-使用已有 Jellyfin：
+使用已有 Emby：
 
 ```bash
 docker compose up -d --build
 ```
 
-同时启动内置 Jellyfin：
+同时启动内置 Emby：
 
 ```bash
-docker compose --profile bundled-jellyfin up -d --build
+docker compose --profile bundled-emby up -d --build
 ```
 
 检查状态：
@@ -206,7 +207,7 @@ curl http://127.0.0.1:8080/health
 - 管理后台：<http://localhost:3001>
 - API 文档：<http://localhost:8080/docs>
 - OpenList：<http://localhost:5244>
-- Jellyfin：<http://localhost:8096>
+- Emby：<http://localhost:8096>
 
 README 不提供可用于生产的默认账号密码。首次部署前请在 `.env` 中完成修改。
 
@@ -222,41 +223,43 @@ Compose 已将 `./data/media-library` 只读映射到 OpenList 容器的 `/srv/m
 
 只公开 `/Media/STRM`。不要把夸克个人缓存或包含 Cookie 的配置目录挂载到 OpenList。
 
-### 4. 配置 Jellyfin
+### 4. 配置 Emby
 
-直接挂载 Compose 媒体目录时，内置 Jellyfin 可使用：
+直接挂载 Compose 媒体目录时，内置 Emby 可使用，建议按下列顺序创建媒体库：
 
 | 类型 | 路径 |
 | --- | --- |
+| 豆瓣热门电影 | `/media/STRM/豆瓣热门电影` |
+| 豆瓣热门剧集 | `/media/STRM/豆瓣热门剧集` |
 | 电影 | `/media/STRM/电影` |
 | 电视剧 | `/media/STRM/电视剧` |
-| 短剧 | `/media/STRM/短剧` |
 | 动漫 | `/media/STRM/动漫` |
 | 纪录片 | `/media/STRM/纪录片` |
+| 短剧 | `/media/STRM/短剧` |
 
-另建两个动态精选媒体库并放在现有媒体库之前：`豆瓣热门剧集` 挂载 `/media/STRM/豆瓣热门剧集`，`豆瓣热门电影` 挂载 `/media/STRM/豆瓣热门电影`。Jellyfin 为新库分配 ID 后，定时刷新任务会把这两个库依次放到每个用户媒体库顺序的第一、第二位，并保留其余库当前顺序。
+Worker 会在 Emby 为媒体库分配 ID 后，将全部媒体库按上表顺序写入每个用户的首页配置。
 
-创建 Jellyfin API Key 后配置下列兼容变量。变量名继续使用 `EMBY_*`，以免破坏已有部署：
+创建 Emby API Key 后配置：
 
 ```dotenv
 EMBY_URL=http://emby:8096
 EMBY_API_KEY=<api-key>
 ```
 
-建议在 Jellyfin 中将元数据语言设为简体中文，并启用 TMDB 刮削器。StreamWeave 负责生成稳定目录和触发刷新，具体元数据由 Jellyfin 获取。
+建议把 Emby 的全局和各媒体库元数据语言设为简体中文、国家/地区设为中国，并使用内置 TheMovieDB 提供器。StreamWeave 负责生成稳定目录和触发刷新，具体元数据由 Emby 获取。
 
 ### 5. 验证播放链路
 
-先确认 STRM 内容中的 `PUBLIC_API_BASE` 对 Jellyfin 可达：
+先确认 STRM 内容中的 `PUBLIC_API_BASE` 对 Emby 可达：
 
 ```bash
 find data/media-library/STRM -name '*.strm' -print0 -quit | xargs -0 head -1
 ```
 
-然后从 Jellyfin 容器探测某条 STRM：
+然后从 Emby 容器探测某条 STRM：
 
 ```bash
-docker exec sw-jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error \
+docker exec sw-emby /bin/ffprobe -v error \
   -show_entries format=format_name,duration \
   -of default=noprint_wrappers=1 \
   "$(head -1 /path/to/example.strm)"
@@ -292,17 +295,17 @@ Worker 持续补库，并按计划执行以下任务。管理后台可查看进�
 | 目标库同步 | 24 小时 | 刷新待搜索的电影和剧集目标 |
 | 搜索索引预抓取 | 30 分钟 | 刷新最新页面并向历史页面回填 |
 | 缺失资源补库 | 持续循环 | 先展开历史待处理分享，再搜索、验证并补充缺失资源；有任务时连续处理，无任务时等待 60 秒 |
-| Jellyfin 刷新 | 6 小时或资源变更时 | 审计刮削结果并通知 Jellyfin 扫描媒体库 |
+| Emby 刷新 | 资源批次入库后 | 审计刮削结果并通知 Emby 扫描媒体库 |
 
 并发、批量和周期可在管理后台调整。数据库连接、Redis、加密密钥、文件路径和初始管理员凭据仍只允许通过 `.env` 配置。
 
-资源变更触发刷新前会先检查 Jellyfin 的“扫描媒体库”任务；已有扫描运行时，本次刷新会被跳过，避免取消并重新开始尚未完成的全库扫描。
+资源变更触发刷新前会先检查 Emby 的“扫描媒体库”任务；已有扫描运行时，本次刷新会被跳过，避免取消并重新开始尚未完成的全库扫描。
 
 ## 失败隔离区
 
-运行时会在 `data/media-library/处理失败` 维护独立的失败清单，与正式的 `STRM` 发布目录同级，不会被当作媒体库播放内容。目录按资源获取、分享拆分、目录生成和 Jellyfin 刮削分类；每个 JSON 标记包含失败原因、首次/最近失败时间和累计尝试次数。
+运行时会在 `data/media-library/处理失败` 维护独立的失败清单，与正式的 `STRM` 发布目录同级，不会被当作媒体库播放内容。目录按资源获取、分享拆分、目录生成和 Emby 刮削分类；每个 JSON 标记包含失败原因、首次/最近失败时间和累计尝试次数。
 
-- 对应资源后续验证成功、分享拆分成功、目录生成成功或 Jellyfin 刮削恢复后，标记自动删除；
+- 对应资源后续验证成功、分享拆分成功、目录生成成功或 Emby 刮削恢复后，标记自动删除；
 - 持续失败的条目保留，方便通过 OpenList 或服务器文件系统集中检查；
 - 超过 3 分钟仍无法展开的超大聚合分享会作为拆分失败隔离，避免单个资源库根目录阻塞整批补库或误收无关视频。
 
@@ -310,7 +313,7 @@ Worker 持续补库，并按计划执行以下任务。管理后台可查看进�
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PUBLIC_API_BASE` | `http://localhost:8080` | 写入 STRM 的 API 地址，必须能被 Jellyfin 访问 |
+| `PUBLIC_API_BASE` | `http://localhost:8080` | 写入 STRM 的 API 地址，必须能被 Emby 访问 |
 | `PLAY_TOKEN` | 示例值 | STRM 独立播放令牌，生产环境必须更换 |
 | `PLAYBACK_MODE` | `redirect` | 推荐生产环境显式设为 `proxy` |
 | `PLAYBACK_PROXY_CHUNK_SIZE_MB` | `8` | 无界 Range 转换后的块大小 |
@@ -324,7 +327,7 @@ Worker 持续补库，并按计划执行以下任务。管理后台可查看进�
 | `TMDB_MOVIE_RELEASE_DELAY_DAYS` | `60` | 电影上映后等待天数 |
 | `SEARCH_INDEX_PREFETCH_ENABLED` | `true` | 是否预抓取本地搜索索引 |
 | `CATALOG_SUPPLEMENT_BATCH_SIZE` | `200` | 每轮补库目标数 |
-| `EMBY_URL` / `EMBY_API_KEY` | 空 | Jellyfin 的 Emby 兼容 API 连接与刷新凭据 |
+| `EMBY_URL` / `EMBY_API_KEY` | 空 | Emby API 连接与刷新凭据 |
 
 管理后台保存的 Cookie、Token 和密码使用项目加密密钥加密，接口只返回“已配置”状态。数据库、Redis、加密密钥等基础配置应放入未跟踪的 `.env` 或外部 Secret 管理器。
 
@@ -333,7 +336,7 @@ Worker 持续补库，并按计划执行以下任务。管理后台可查看进�
 后台默认通过 `http://服务器地址:3001` 访问，仅保留三个入口：
 
 - **仪表盘**：按实际 STRM 目录统计电影、剧集、短剧、动漫和纪录片的剧目数量，并显示服务健康状态与计划任务进度；
-- **系统设置**：配置夸克、TMDB、Jellyfin、OpenList、播放链路和后台任务参数；
+- **系统设置**：配置夸克、TMDB、Emby、OpenList、播放链路和后台任务参数；
 - **系统日志**：查询任务、配置变更、播放异常和服务事件。普通事件保留 30 天，警告与错误保留 90 天。
 
 ## 管理 API
@@ -346,7 +349,7 @@ Worker 持续补库，并按计划执行以下任务。管理后台可查看进�
 | `GET` | `/api/v1/dashboard` | STRM 分类、剧目数量和服务状态 |
 | `GET` | `/api/v1/catalog/items` | Catalog 条目 |
 | `POST` | `/api/v1/catalog/expand-quark-shares` | 展开并验证自有夸克目录分享 |
-| `POST` | `/api/v1/catalog/regenerate` | 增量生成 STRM 并刷新 Jellyfin |
+| `POST` | `/api/v1/catalog/regenerate` | 增量生成 STRM 并刷新 Emby |
 | `GET` | `/api/v1/catalog/discover/tmdb/trending` | 预览 TMDB 热门条目 |
 | `POST` | `/api/v1/catalog/discover/tmdb/match` | 匹配热门目标并生成目录 |
 | `GET` | `/api/v1/tasks` | 计划任务状态、进度、速度和 ETA |
@@ -354,8 +357,8 @@ Worker 持续补库，并按计划执行以下任务。管理后台可查看进�
 | `GET/PATCH` | `/api/v1/settings` | 读取或更新运行配置 |
 | `POST` | `/api/v1/settings/validate` | 测试外部服务配置 |
 | `GET` | `/api/v1/system/events` | 筛选和分页查询系统事件 |
-| `GET` | `/api/v1/system/status` | OpenList、Jellyfin、媒体库状态 |
-| `POST` | `/api/v1/system/emby/refresh` | 触发 Jellyfin 刷新（路径为兼容接口） |
+| `GET` | `/api/v1/system/status` | OpenList、Emby、媒体库状态 |
+| `POST` | `/api/v1/system/emby/refresh` | 触发 Emby 刷新 |
 | `GET/HEAD` | `/api/v1/play/{media_file_id}?token=...` | STRM 播放入口 |
 
 完整 OpenAPI 文档位于 `/docs`。
@@ -409,24 +412,24 @@ npm run dev
 
 - PostgreSQL 数据库；
 - `data/openlist/`；
-- `data/jellyfin/`（使用内置 Jellyfin 时）；
+- `data/emby/`（使用内置 Emby 时）；
 - `.env` 与外部 Secret；
-- 自定义 `seed/search_channels.json`。
+- 通过管理后台导出的自定义频道 JSON（如有）。
 
 STRM 可以由数据库重新生成，但数据库和个人副本映射不能只靠 STRM 恢复。
 
 ## 故障排查
 
-### Jellyfin 能看到影片但不能播放
+### Emby 能看到影片但不能播放
 
-1. 检查 STRM 中的 `PUBLIC_API_BASE` 是否能从 Jellyfin 容器访问；
+1. 检查 STRM 中的 `PUBLIC_API_BASE` 是否能从 Emby 容器访问；
 2. 使用 `ffprobe` 直接探测 STRM URL；
 3. 查看 `docker logs sw-api` 中是否返回 `206 Partial Content`；
 4. 查看系统日志中的播放失败、超时或切源事件；
 5. 确认 `PLAYBACK_MODE=proxy` 和代理块大小配置已生效；
 6. 检查个人夸克 Cookie 是否有效。
 
-### Jellyfin 持续重新刮削
+### Emby 持续重新刮削
 
 确认运行的是增量生成版本。未变化 STRM 的 mtime 应保持不变：
 
@@ -437,7 +440,8 @@ stat 'data/media-library/STRM/.../example.strm'
 ### 搜索很慢或没有结果
 
 - 查看 Worker 日志中的 `search index prefetch` 与 `catalog supplement`；
-- 确认 `seed/search_channels.json` 中至少部分源可访问；
+- 在“搜索来源”页面确认已选择来源，并至少启用了一个可访问频道；
+- 查看频道健康度、最近错误和连续失败次数；
 - 本地索引首次回填需要时间；
 - 已上映不代表公开源一定有资源，未找到的目标会按退避策略重试；
 - 降低并发可避免被公开源限流。

@@ -40,7 +40,7 @@ GROUPS = {
         "catalog_supplement_target_concurrency", "quark_share_candidate_concurrency",
         "catalog_supplement_batch_size", "search_index_prefetch_concurrency",
         "search_index_prefetch_interval_minutes",
-        "tmdb_sync_interval_hours", "catalog_target_sync_interval_hours",
+        "tmdb_sync_interval_hours",
     ],
 }
 

@@ -17,6 +17,7 @@ from sqlalchemy.orm import selectinload
 from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
 from internal.db.models import (
+    ItemStatus,
     MediaEpisode,
     MediaFile,
     MediaItem,
@@ -215,31 +216,39 @@ async def materialize_verified_share(
             media_file = placeholder
             media_source = source
         else:
-            media_file = MediaFile(
-                id=_stable_id("qmf", source.id, video["fid"]),
-                media_item_id=item.id,
-                filename=video["file_name"],
-                file_size=video.get("size"),
-                status=placeholder.status,
-                demo_data=placeholder.demo_data,
-            )
-            session.add(media_file)
-            await session.flush()
-            media_source = MediaSource(
-                id=_stable_id("qms", source.id, video["fid"]),
-                media_file_id=media_file.id,
-                provider="quark",
-                share_url=source.share_url,
-                share_id=source.share_id,
-                share_password=source.share_password,
-                priority=source.priority,
-                status=source.status,
-                demo_data=source.demo_data,
-            )
-            session.add(media_source)
+            media_file_id = _stable_id("qmf", source.id, video["fid"])
+            media_file = await session.get(MediaFile, media_file_id)
+            if media_file is None:
+                media_file = MediaFile(
+                    id=media_file_id,
+                    media_item_id=item.id,
+                    filename=video["file_name"],
+                    file_size=video.get("size"),
+                    status=placeholder.status,
+                    demo_data=placeholder.demo_data,
+                )
+                session.add(media_file)
+                await session.flush()
+            media_source_id = _stable_id("qms", source.id, video["fid"])
+            media_source = await session.get(MediaSource, media_source_id)
+            if media_source is None:
+                media_source = MediaSource(
+                    id=media_source_id,
+                    media_file_id=media_file.id,
+                    provider="quark",
+                    share_url=source.share_url,
+                    share_id=source.share_id,
+                    share_password=source.share_password,
+                    priority=source.priority,
+                    status=source.status,
+                    demo_data=source.demo_data,
+                )
+                session.add(media_source)
 
         media_file.filename = video["file_name"]
         media_file.file_size = video.get("size")
+        media_file.status = ItemStatus.active
+        media_source.status = SourceStatus.available
         media_source.share_file_id = video["fid"]
         media_source.share_parent_id = video["parent_id"]
         if item.media_type in {MediaType.tv, MediaType.anime}:

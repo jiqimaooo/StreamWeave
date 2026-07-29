@@ -1,37 +1,44 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { useEffect } from "react";
 import { getToken } from "./lib/api";
+import { navigate, usePathname } from "./lib/router";
 import Layout from "./components/Layout";
 import LoginPage from "./pages/LoginPage";
 import DashboardPage from "./pages/DashboardPage";
 import SettingsPage from "./pages/SettingsPage";
 import LogsPage from "./pages/LogsPage";
+import SearchSourcesPage from "./pages/SearchSourcesPage";
 
-function Private({ children }: { children: React.ReactNode }) {
-  if (!getToken()) return <Navigate to="/login" replace />;
-  return <>{children}</>;
+function Redirect({ to }: { to: string }) {
+  useEffect(() => navigate(to, true), [to]);
+  return null;
 }
 
 export default function App() {
-  return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route
-        path="/*"
-        element={
-          <Private>
-            <Layout>
-              <Routes>
-                <Route path="/" element={<DashboardPage />} />
-                <Route path="/media" element={<Navigate to="/" replace />} />
-                <Route path="/transfers" element={<Navigate to="/" replace />} />
-                <Route path="/settings" element={<SettingsPage />} />
-                <Route path="/logs" element={<LogsPage />} />
-                <Route path="*" element={<Navigate to="/" replace />} />
-              </Routes>
-            </Layout>
-          </Private>
-        }
-      />
-    </Routes>
-  );
+  const pathname = usePathname().replace(/\/+$/, "") || "/";
+
+  if (pathname === "/login") return <LoginPage />;
+  if (!getToken()) return <Redirect to="/login" />;
+
+  let page: React.ReactNode;
+  switch (pathname) {
+    case "/":
+      page = <DashboardPage />;
+      break;
+    case "/settings":
+      page = <SettingsPage />;
+      break;
+    case "/search-sources":
+      page = <SearchSourcesPage />;
+      break;
+    case "/logs":
+      page = <LogsPage />;
+      break;
+    case "/media":
+    case "/transfers":
+      return <Redirect to="/" />;
+    default:
+      return <Redirect to="/" />;
+  }
+
+  return <Layout>{page}</Layout>;
 }

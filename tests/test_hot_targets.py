@@ -1,11 +1,22 @@
+import json
+
 import httpx
 import pytest
 from sqlalchemy import select
 
 from internal.config.settings import get_settings
 from internal.db.models import CatalogTarget
+from internal.db.models import (
+    CatalogTargetStatus,
+    ItemStatus,
+    MediaFile,
+    MediaItem,
+    MediaSource,
+    MediaType,
+    SourceStatus,
+)
 from internal.discovery.douban import DoubanClient
-from internal.discovery.hot_targets import sync_hot_targets
+from internal.discovery.hot_targets import sync_hot_targets, sync_top250_targets
 from internal.discovery.tmdb import TMDBClient
 
 
@@ -74,6 +85,75 @@ async def test_douban_hot_reads_all_pages_and_keeps_original_rank():
 
 
 @pytest.mark.asyncio
+async def test_douban_top250_reads_collection_pages_and_keeps_rank():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(
+            "/subject_collection/movie_top250/items"
+        )
+        start = int(request.url.params["start"])
+        page = (
+            [
+                {
+                    "id": "1292052",
+                    "title": "肖申克的救赎",
+                    "rank": 1,
+                    "card_subtitle": "1994 / 美国 / 剧情",
+                    "rating": {"value": 9.7},
+                    "cover_url": "https://img.test/1.jpg",
+                },
+                {
+                    "id": "1291546",
+                    "title": "霸王别姬",
+                    "rank": 2,
+                    "card_subtitle": "1993 / 中国大陆 / 剧情",
+                    "rating": {"value": 9.6},
+                    "cover_url": "https://img.test/2.jpg",
+                },
+            ]
+            if start == 0
+            else []
+        )
+        return httpx.Response(
+            200,
+            json={"total": 2, "subject_collection_items": page},
+        )
+
+    rows = await DoubanClient(
+        _settings("douban"), httpx.MockTransport(handler)
+    ).top250()
+
+    assert [(row["title"], row["year"], row["rank"]) for row in rows] == [
+        ("肖申克的救赎", 1994, 1),
+        ("霸王别姬", 1993, 2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_douban_aliases_deduplicate_original_and_alternative_titles():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/rexxar/api/v2/movie/1292213")
+        return httpx.Response(
+            200,
+            json={
+                "original_title": "大话西游之大圣娶亲",
+                "aka": [
+                    "A Chinese Odyssey Part Two - Cinderella",
+                    "大话西游之大圣娶亲",
+                ],
+            },
+        )
+
+    aliases = await DoubanClient(
+        _settings("douban"), httpx.MockTransport(handler)
+    ).aliases("1292213")
+
+    assert aliases == [
+        "大话西游之大圣娶亲",
+        "A Chinese Odyssey Part Two - Cinderella",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_tmdb_trending_creates_search_targets(session):
     def handler(request: httpx.Request) -> httpx.Response:
         media_type = "movie" if request.url.path.endswith("/movie/week") else "tv"
@@ -138,3 +218,210 @@ async def test_douban_hot_is_resolved_to_tmdb_before_target_creation(session):
         ("douban_hot", "202"),
     }
     assert all(row.source_rank == 1 for row in targets)
+
+
+@pytest.mark.asyncio
+async def test_douban_tv_resolution_retries_without_year_and_ignores_season_suffix(session):
+    def douban_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/movie"):
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(
+            200,
+            json={"items": [{
+                "id": "db-tv",
+                "title": "校园之外 第一季",
+                "card_subtitle": "2026 / 美国",
+            }]},
+        )
+
+    def tmdb_handler(request: httpx.Request) -> httpx.Response:
+        if "first_air_date_year" in request.url.params:
+            return httpx.Response(200, json={"results": []})
+        return httpx.Response(
+            200,
+            json={"results": [{
+                "id": 303,
+                "name": "校园之外",
+                "first_air_date": "2025-12-31",
+                "popularity": 5,
+            }]},
+        )
+
+    settings = _settings("douban")
+    result = await sync_hot_targets(
+        session,
+        settings,
+        TMDBClient(settings, httpx.MockTransport(tmdb_handler)),
+        DoubanClient(settings, httpx.MockTransport(douban_handler)),
+    )
+
+    target = (await session.execute(select(CatalogTarget))).scalar_one()
+    assert result.resolved == 1
+    assert target.tmdb_id == "303"
+    assert target.source_rank == 1
+
+
+@pytest.mark.asyncio
+async def test_top250_membership_does_not_replace_existing_hot_target(session):
+    target = CatalogTarget(
+        id="shared-target",
+        source="douban_hot",
+        source_rank=7,
+        media_type=MediaType.movie,
+        title="肖申克的救赎",
+        year=1994,
+        tmdb_id="278",
+        status=CatalogTargetStatus.pending,
+    )
+    session.add(target)
+    await session.flush()
+
+    class StaticDouban:
+        async def top250(self):
+            return [{
+                "media_type": "movie",
+                "title": "肖申克的救赎",
+                "year": 1994,
+                "rank": 1,
+            }]
+
+    class StaticTMDB:
+        async def search(self, media_type: str, title: str, year=None):
+            return [{
+                "id": 278,
+                "title": "肖申克的救赎",
+                "release_date": "1994-09-23",
+                "popularity": 100,
+            }]
+
+        @staticmethod
+        def _movie_is_available(release_date):
+            return True
+
+    result = await sync_top250_targets(
+        session, _settings("douban"), StaticTMDB(), StaticDouban()
+    )
+
+    assert result.resolved == 1
+    assert target.source == "douban_hot"
+    assert target.source_rank == 7
+    assert json.loads(target.collection_ranks or "{}") == {
+        "douban_top250": 1
+    }
+
+
+@pytest.mark.asyncio
+async def test_top250_uses_douban_alias_and_accepts_one_year_difference(session):
+    class StaticDouban:
+        async def top250(self):
+            return [{
+                "douban_id": "1292213",
+                "media_type": "movie",
+                "title": "大话西游之大圣娶亲",
+                "year": 1995,
+                "rank": 21,
+            }]
+
+        async def aliases(self, douban_id: str):
+            assert douban_id == "1292213"
+            return ["A Chinese Odyssey Part Two - Cinderella"]
+
+    class StaticTMDB:
+        async def search(self, media_type: str, title: str, year=None):
+            if title == "大话西游之大圣娶亲":
+                return []
+            return [{
+                "id": 201,
+                "title": "A Chinese Odyssey Part Two: Cinderella",
+                "release_date": "1996-02-02",
+                "popularity": 50,
+            }]
+
+        @staticmethod
+        def _movie_is_available(release_date):
+            return True
+
+    result = await sync_top250_targets(
+        session, _settings("douban"), StaticTMDB(), StaticDouban()
+    )
+
+    target = (await session.execute(select(CatalogTarget))).scalar_one()
+    assert result.resolved == 1
+    assert target.tmdb_id == "201"
+    assert target.title == "大话西游之大圣娶亲"
+    assert target.year == 1995
+    assert json.loads(target.collection_ranks or "{}") == {
+        "douban_top250": 21
+    }
+
+
+@pytest.mark.asyncio
+async def test_hot_sync_only_marks_items_with_active_files_as_matched(session):
+    item = MediaItem(
+        id="hot-item",
+        media_type=MediaType.tv,
+        title="热播剧",
+        year=2025,
+        tmdb_id="202",
+        status=ItemStatus.active,
+    )
+    media_file = MediaFile(
+        id="hot-file",
+        media_item_id=item.id,
+        filename="S01E01.mkv",
+        status=ItemStatus.invalid,
+    )
+    source = MediaSource(
+        id="hot-source",
+        media_file_id=media_file.id,
+        provider="quark",
+        share_url="https://pan.quark.cn/s/old",
+        share_file_id="fid-old",
+        status=SourceStatus.available,
+    )
+    target = CatalogTarget(
+        id="hot-target",
+        source="douban_hot",
+        source_rank=1,
+        media_type=MediaType.tv,
+        title=item.title,
+        year=item.year,
+        tmdb_id="202",
+        status=CatalogTargetStatus.pending,
+        matched_media_item_id=item.id,
+    )
+    session.add_all([item, media_file, source, target])
+    await session.flush()
+
+    class StaticDouban:
+        async def hot(self, media_type: str):
+            if media_type == "movie":
+                return []
+            return [{
+                "media_type": "tv",
+                "title": "热播剧",
+                "year": 2025,
+                "rank": 1,
+            }]
+
+    class StaticTMDB:
+        async def search(self, media_type: str, title: str, year=None):
+            return [{
+                "id": 202,
+                "name": "热播剧",
+                "first_air_date": "2025-01-01",
+                "popularity": 1,
+            }]
+
+        @staticmethod
+        def _tv_is_available(first_air_date, *, today=None):
+            return True
+
+    settings = _settings("douban")
+    await sync_hot_targets(session, settings, StaticTMDB(), StaticDouban())
+    assert target.status == CatalogTargetStatus.pending
+
+    media_file.status = ItemStatus.active
+    await session.flush()
+    await sync_hot_targets(session, settings, StaticTMDB(), StaticDouban())
+    assert target.status == CatalogTargetStatus.matched
