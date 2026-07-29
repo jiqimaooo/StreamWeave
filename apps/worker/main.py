@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
@@ -45,11 +46,15 @@ from internal.emby.client import EmbyClient
 from internal.failures.registry import FailureRegistry
 from internal.generator.catalog_generator import CatalogGenerator
 from internal.monitoring import (
+    TASK_DEFINITIONS,
+    TASK_TIMEZONE,
     add_event,
     ensure_task_states,
     prune_events,
     recover_interrupted_tasks,
+    task_next_run_at,
     update_task_progress,
+    wake_task_soon,
 )
 
 setup_logging()
@@ -57,6 +62,7 @@ logger = get_logger("worker")
 base_settings = get_settings()
 expand_lock = asyncio.Lock()
 search_index_lock = asyncio.Lock()
+supplement_drain_lock = asyncio.Lock()
 running_tasks: set[str] = set()
 
 Operation = Callable[[], Awaitable[dict]]
@@ -77,8 +83,13 @@ async def _task_paused(key: str) -> bool:
         return bool(state and state.paused)
 
 
-async def run_monitored(key: str, operation: Operation) -> dict:
-    if key in running_tasks or await _task_paused(key):
+async def run_monitored(
+    key: str,
+    operation: Operation,
+    *,
+    allow_disabled: bool = False,
+) -> dict:
+    if key in running_tasks or (not allow_disabled and await _task_paused(key)):
         return {"skipped": True}
     running_tasks.add(key)
     started = time.monotonic()
@@ -90,6 +101,8 @@ async def run_monitored(key: str, operation: Operation) -> dict:
                 await ensure_task_states(session)
                 state = await session.get(TaskState, key)
             assert state is not None
+            if state.paused and not allow_disabled:
+                return {"skipped": True}
             state.status = "running"
             state.phase = "正在启动"
             state.completed = 0
@@ -229,6 +242,15 @@ async def op_tmdb_sync() -> dict:
             "STRM/豆瓣电影Top250",
         ]
     )
+    if (
+        result.created
+        or result.reprioritized
+        or top250.created
+        or top250.reprioritized
+    ):
+        async with factory() as wake_session:
+            await wake_task_soon(wake_session, "catalog_supplement")
+            await wake_session.commit()
     return {
         "completed": result.fetched + top250.fetched,
         "total": result.fetched + top250.fetched,
@@ -263,7 +285,7 @@ async def op_search_index() -> dict:
             logger.exception("PanSou channel synchronization failed; using stored channels")
         channels = await enabled_search_channels(channel_session)
     client = IndependentSearchClient(settings, channels=channels)
-    if not settings.search_index_prefetch_enabled or not client.configured:
+    if not client.configured:
         return {"completed": 0, "total": 0}
     if search_index_lock.locked() or expand_lock.locked():
         return {"completed": 0, "total": 0}
@@ -405,6 +427,7 @@ async def op_supplement() -> dict:
                 result.matched + result.not_found + result.skipped if result else 0
             )
             processed = expansion_attempted + target_processed
+            work_progressed = expanded.items_expanded + target_processed
             search_errors = result.errors if result else []
             ready_remaining = max(0, ready_total - target_processed)
             waiting_retry = max(0, queue_total - ready_total - matched)
@@ -415,6 +438,7 @@ async def op_supplement() -> dict:
                 "waiting_retry": waiting_retry,
                 "ready_at_start": ready_total,
                 "success": expanded.items_expanded + matched,
+                "work_progressed": work_progressed,
                 "failed": len(expanded.errors) + len(search_errors),
                 "not_found": result.not_found if result else 0,
                 "shares_scanned": expanded.items_scanned,
@@ -669,75 +693,278 @@ OPERATIONS: dict[str, Operation] = {
 }
 
 
+async def _catalog_work_remaining_in_session(
+    session,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    current = now or datetime.now(timezone.utc)
+    target_count = int(
+        (
+            await session.execute(
+                select(func.count()).select_from(CatalogTarget).where(
+                    CatalogTarget.status.in_(
+                        [
+                            CatalogTargetStatus.pending,
+                            CatalogTargetStatus.not_found,
+                        ]
+                    ),
+                    or_(
+                        CatalogTarget.next_search_at.is_(None),
+                        CatalogTarget.next_search_at <= current,
+                    ),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    unresolved_share_count = int(
+        (
+            await session.execute(
+                select(func.count()).select_from(MediaSource).where(
+                    MediaSource.provider == "quark",
+                    MediaSource.status != SourceStatus.invalid,
+                    MediaSource.share_url.is_not(None),
+                    or_(
+                        MediaSource.share_file_id.is_(None),
+                        MediaSource.share_file_id == "",
+                    ),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    return target_count > 0 or unresolved_share_count > 0
+
+
+async def _catalog_work_remaining() -> bool:
+    factory = get_session_factory()
+    async with factory() as session:
+        return await _catalog_work_remaining_in_session(session)
+
+
+async def reset_catalog_supplement_idle_schedule(
+    *,
+    now: datetime | None = None,
+    recheck_work: bool = False,
+) -> datetime | None:
+    """Anchor the next idle check to the time the drain actually finished."""
+    factory = get_session_factory()
+    async with factory() as session:
+        await ensure_task_states(session)
+        state = (
+            await session.execute(
+                select(TaskState)
+                .where(TaskState.key == "catalog_supplement")
+                .with_for_update()
+            )
+        ).scalar_one()
+        assert state is not None
+        if state.paused:
+            state.next_run_at = None
+        else:
+            finished_at = now or datetime.now(timezone.utc)
+            if finished_at.tzinfo is None:
+                finished_at = finished_at.replace(tzinfo=timezone.utc)
+            if recheck_work and await _catalog_work_remaining_in_session(
+                session,
+                now=finished_at,
+            ):
+                state.next_run_at = finished_at
+            else:
+                state.next_run_at = task_next_run_at(
+                    state,
+                    now=finished_at,
+                )
+        next_run_at = state.next_run_at
+        await session.commit()
+    return next_run_at
+
+
+async def run_catalog_supplement(*, allow_disabled: bool = False) -> dict:
+    """Drain productive supplement batches, then return to the idle schedule."""
+    if supplement_drain_lock.locked():
+        return {"skipped": True}
+    async with supplement_drain_lock:
+        return await _drain_catalog_supplement(
+            allow_disabled=allow_disabled,
+        )
+
+
+async def _drain_catalog_supplement(*, allow_disabled: bool = False) -> dict:
+    first_batch = True
+    result: dict = {"completed": 0, "total": 0}
+    while True:
+        if not first_batch and await _task_paused("catalog_supplement"):
+            return result
+        result = await run_monitored(
+            "catalog_supplement",
+            op_supplement,
+            allow_disabled=allow_disabled if first_batch else False,
+        )
+        if result.get("skipped"):
+            return result
+        if int(result.get("work_progressed", 0)) <= 0:
+            await reset_catalog_supplement_idle_schedule()
+            return result
+        if not await _catalog_work_remaining():
+            await reset_catalog_supplement_idle_schedule(
+                recheck_work=True,
+            )
+            return result
+        first_batch = False
+        await asyncio.sleep(0)
+
+
+async def execute_task(key: str, *, allow_disabled: bool = False) -> dict:
+    if key == "catalog_supplement":
+        return await run_catalog_supplement(allow_disabled=allow_disabled)
+    return await run_monitored(
+        key,
+        OPERATIONS[key],
+        allow_disabled=allow_disabled,
+    )
+
+
 async def control_loop() -> None:
     while True:
         factory = get_session_factory()
         async with factory() as session:
             await ensure_task_states(session)
-            rows = (await session.execute(select(TaskState).where(TaskState.run_requested.is_(True), TaskState.paused.is_(False)))).scalars().all()
+            rows = (
+                await session.execute(
+                    select(TaskState).where(TaskState.run_requested.is_(True))
+                )
+            ).scalars().all()
             keys = [row.key for row in rows if row.key not in running_tasks]
             await session.commit()
         for key in keys:
-            operation = OPERATIONS.get(key)
-            if operation:
-                asyncio.create_task(run_monitored(key, operation))
+            if key in OPERATIONS:
+                asyncio.create_task(execute_task(key, allow_disabled=True))
         await asyncio.sleep(5)
+
+
+def task_schedule_fingerprint(state: TaskState) -> tuple:
+    return (
+        not state.paused,
+        state.schedule_type,
+        state.schedule_time,
+        state.interval_minutes,
+    )
+
+
+def task_trigger(state: TaskState):
+    if state.schedule_type == "daily":
+        assert state.schedule_time is not None
+        hour, minute = (int(part) for part in state.schedule_time.split(":"))
+        return CronTrigger(
+            hour=hour,
+            minute=minute,
+            timezone=TASK_TIMEZONE,
+        )
+    assert state.interval_minutes is not None
+    return IntervalTrigger(
+        minutes=state.interval_minutes,
+        timezone=TASK_TIMEZONE,
+    )
+
+
+def _utc_timestamp(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+async def reconcile_task_schedules(
+    scheduler: AsyncIOScheduler,
+    fingerprints: dict[str, tuple],
+    published_next_runs: dict[str, datetime | None],
+) -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        await ensure_task_states(session)
+        states = {
+            state.key: state
+            for state in (
+                await session.execute(
+                    select(TaskState).where(TaskState.key.in_(TASK_DEFINITIONS))
+                )
+            ).scalars()
+        }
+        for key in TASK_DEFINITIONS:
+            state = states[key]
+            fingerprint = task_schedule_fingerprint(state)
+            stored_next = _utc_timestamp(state.next_run_at)
+            job = scheduler.get_job(key)
+            if state.paused:
+                if job is not None:
+                    scheduler.remove_job(key)
+                state.next_run_at = None
+                fingerprints[key] = fingerprint
+                published_next_runs[key] = None
+                continue
+
+            schedule_changed = fingerprints.get(key) != fingerprint
+            if job is None or schedule_changed:
+                scheduler.add_job(
+                    run_scheduled,
+                    trigger=task_trigger(state),
+                    args=[key],
+                    id=key,
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                )
+                job = scheduler.get_job(key)
+            if job is not None:
+                published_next = _utc_timestamp(published_next_runs.get(key))
+                job_next = _utc_timestamp(job.next_run_time)
+                first_reconcile_wake = (
+                    key not in published_next_runs
+                    and stored_next is not None
+                    and job_next is not None
+                    and stored_next < job_next
+                )
+                external_override = (
+                    key in published_next_runs
+                    and stored_next is not None
+                    and stored_next != published_next
+                )
+                if (
+                    (first_reconcile_wake or external_override)
+                    and job_next is not None
+                    and stored_next != job_next
+                ):
+                    immediate_or_stored = max(
+                        stored_next,
+                        datetime.now(timezone.utc),
+                    )
+                    scheduler.modify_job(
+                        key,
+                        next_run_time=immediate_or_stored,
+                    )
+                    job = scheduler.get_job(key)
+
+            fingerprints[key] = fingerprint
+            next_run = _utc_timestamp(job.next_run_time)
+            state.next_run_at = next_run
+            published_next_runs[key] = next_run
+        await session.commit()
 
 
 async def schedule_monitor(scheduler: AsyncIOScheduler) -> None:
-    """Apply interval changes and publish the next scheduled run within five seconds."""
+    """Reconcile persisted schedules and publish accurate next-run times."""
+    fingerprints: dict[str, tuple] = {}
+    published_next_runs: dict[str, datetime | None] = {}
     while True:
-        settings = await _settings()
-        desired = {
-            "tmdb_sync": max(3600, settings.tmdb_sync_interval_hours * 3600),
-            "search_index_prefetch": max(60, settings.search_index_prefetch_interval_minutes * 60),
-            "catalog_cleanup": 24 * 3600,
-            "catalog_metadata": 24 * 3600,
-        }
-        for key, seconds in desired.items():
-            job = scheduler.get_job(key)
-            current = getattr(getattr(job, "trigger", None), "interval", None)
-            if job and current and int(current.total_seconds()) != seconds:
-                scheduler.reschedule_job(key, trigger="interval", seconds=seconds)
-        factory = get_session_factory()
-        async with factory() as session:
-            for key in desired:
-                state = await session.get(TaskState, key)
-                job = scheduler.get_job(key)
-                if state and job:
-                    state.next_run_at = job.next_run_time
-            await session.commit()
+        await reconcile_task_schedules(
+            scheduler,
+            fingerprints,
+            published_next_runs,
+        )
         await asyncio.sleep(5)
-
-
-async def supplement_forever() -> None:
-    while True:
-        result = await run_monitored("catalog_supplement", op_supplement)
-        delay = 1 if result.get("completed") else 60
-        factory = get_session_factory()
-        async with factory() as session:
-            state = await session.get(TaskState, "catalog_supplement")
-            if state:
-                state.next_run_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-
-            # Exit when all targets have been processed (matched + not_found = total)
-            status_rows = (await session.execute(
-                select(CatalogTarget.status, func.count()).group_by(CatalogTarget.status)
-            )).all()
-            counts = {s.value: int(c) for s, c in status_rows}
-            total = sum(counts.values())
-            processed = counts.get("matched", 0) + counts.get("not_found", 0)
-            await session.commit()
-
-        if processed >= total and total > 0:
-            async with factory() as session:
-                state2 = await session.get(TaskState, "catalog_supplement")
-                if state2:
-                    state2.phase = "全量处理完成，等待新目标"
-                    state2.status = "success"
-                await session.commit()
-            delay = 3600  # 全量完成后每小时检查一次是否有新目标
-        await asyncio.sleep(delay)
 
 
 async def heartbeat() -> None:
@@ -752,7 +979,7 @@ async def cleanup() -> None:
 
 
 async def run_scheduled(key: str) -> None:
-    await run_monitored(key, OPERATIONS[key])
+    await execute_task(key)
 
 
 async def main() -> None:
@@ -765,7 +992,7 @@ async def main() -> None:
         await session.commit()
     if interrupted:
         logger.warning("Recovered interrupted task states count=%s", interrupted)
-    scheduler = AsyncIOScheduler()
+    scheduler = AsyncIOScheduler(timezone=TASK_TIMEZONE)
     scheduler.add_job(heartbeat, "interval", minutes=5, id="heartbeat")
     scheduler.add_job(
         sync_featured_library_order,
@@ -776,13 +1003,9 @@ async def main() -> None:
         coalesce=True,
     )
     scheduler.add_job(cleanup, "interval", hours=6, id="cleanup")
-    scheduler.add_job(run_scheduled, CronTrigger(hour=6, minute=0), args=["tmdb_sync"], id="tmdb_sync")
-    scheduler.add_job(run_scheduled, "interval", args=["search_index_prefetch"], minutes=max(1, base_settings.search_index_prefetch_interval_minutes), id="search_index_prefetch")
-    scheduler.add_job(run_scheduled, "interval", args=["catalog_cleanup"], hours=24, id="catalog_cleanup")
-    scheduler.add_job(run_scheduled, CronTrigger(hour=4, minute=0), args=["catalog_metadata"], id="catalog_metadata")
     scheduler.start()
     logger.info("StreamWeave worker started")
-    await asyncio.gather(control_loop(), schedule_monitor(scheduler), supplement_forever())
+    await asyncio.gather(control_loop(), schedule_monitor(scheduler))
 
 
 if __name__ == "__main__":

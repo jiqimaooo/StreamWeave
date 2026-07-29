@@ -38,13 +38,11 @@ const sections: Array<{ key: string; title: string; desc: string; fields: Field[
     { key: "transfer_wait_timeout", label: "播放准备超时（秒）", type: "number" },
     { key: "transfer_poll_interval", label: "状态轮询间隔（秒）", type: "number" },
   ]},
-  { key: "tasks", title: "后台任务", desc: "补库与索引任务的并发和调度参数", fields: [
+  { key: "tasks", title: "后台任务", desc: "补库与索引任务的并发和批量参数；自动调度请在仪表盘中单独设置", fields: [
     { key: "catalog_supplement_target_concurrency", label: "补库目标并发", type: "number" },
     { key: "quark_share_candidate_concurrency", label: "夸克候选验证并发", type: "number" },
     { key: "catalog_supplement_batch_size", label: "补库批量大小", type: "number" },
     { key: "search_index_prefetch_concurrency", label: "索引预抓取并发", type: "number" },
-    { key: "search_index_prefetch_interval_minutes", label: "索引预抓取间隔（分钟）", type: "number" },
-    { key: "tmdb_sync_interval_hours", label: "热门影视同步间隔（小时）", type: "number" },
   ]},
 ];
 

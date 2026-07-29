@@ -103,7 +103,16 @@ async def test_task_commands_are_persistent(client, auth_headers, session):
     assert all(row["key"] != "emby_refresh" for row in listed.json())
     cleanup = next(row for row in listed.json() if row["key"] == "catalog_cleanup")
     assert cleanup["label"] == "全库孤儿清理"
+    assert cleanup["description"]
+    assert cleanup["enabled"] is True
+    assert cleanup["status"] == "idle"
+    assert cleanup["schedule_type"] == "daily"
+    assert cleanup["schedule_time"] == "03:30"
+    assert cleanup["interval_minutes"] is None
+    assert cleanup["timezone"] == "Asia/Shanghai"
     supplement = next(row for row in listed.json() if row["key"] == "catalog_supplement")
+    assert supplement["schedule_type"] == "interval"
+    assert supplement["interval_minutes"] == 60
     assert supplement["catalog"] == {
         "total": 0,
         "matched": 0,
@@ -118,7 +127,9 @@ async def test_task_commands_are_persistent(client, auth_headers, session):
         "/api/v1/tasks/catalog_supplement/pause", headers=auth_headers
     )
     assert paused.status_code == 200
-    assert paused.json()["status"] == "paused"
+    assert paused.json()["status"] == "idle"
+    assert paused.json()["enabled"] is False
+    assert paused.json()["next_run_at"] is None
     state = await session.get(TaskState, "catalog_supplement")
     assert state is not None and state.paused
 

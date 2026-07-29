@@ -16,16 +16,27 @@ from internal.db.models import (
     MediaType,
     SearchIndexEntry,
     SourceStatus,
+    TaskState,
 )
 from internal.discovery.supplement import IndependentSearchClient, supplement_catalog
 from internal.discovery.tmdb import TMDBClient
+
+
 @pytest.mark.asyncio
-async def test_only_verified_quark_result_creates_media(session):
+async def test_target_miss_searches_remote_and_caches_with_prefetch_disabled(session):
     settings = get_settings().model_copy(
         update={
             "quark_cookie": "cookie",
             "tmdb_api_key": "tmdb",
+            "search_index_prefetch_enabled": False,
         }
+    )
+    session.add(
+        TaskState(
+            key="search_index_prefetch",
+            label="搜索索引预抓取",
+            paused=True,
+        )
     )
     session.add(
         CatalogTarget(
@@ -39,8 +50,10 @@ async def test_only_verified_quark_result_creates_media(session):
         )
     )
     await session.flush()
+    remote_queries: list[str | None] = []
 
     def search_handler(request: httpx.Request) -> httpx.Response:
+        remote_queries.append(request.url.params.get("q"))
         return httpx.Response(
             200,
             text='''<div class="tgme_widget_message_wrap"><div class="tgme_widget_message_text">测试剧 2020 4K 失效候选 https://pan.quark.cn/s/bad</div></div>
@@ -86,6 +99,8 @@ async def test_only_verified_quark_result_creates_media(session):
         limit=1,
     )
     assert result.matched == 1
+    assert remote_queries == ["测试剧"]
+    assert (await session.get(TaskState, "search_index_prefetch")).paused
     item = (await session.execute(select(MediaItem))).scalar_one()
     assert item.tmdb_id == "88"
     assert item.title == "测试剧"

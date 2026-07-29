@@ -13,13 +13,205 @@ from internal.discovery.search_sources import (
     parse_pansou_channels,
     sync_pansou_channels,
 )
-from internal.discovery.supplement import IndependentSearchClient
+from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index
+
+
+def _telegram_page(channel_id: str, *messages: tuple[int, str]) -> str:
+    return "".join(
+        (
+            '<div class="tgme_widget_message_wrap">'
+            f'<div data-post="{channel_id}/{message_id}">'
+            f'<div class="tgme_widget_message_text">{text}</div>'
+            "</div></div>"
+        )
+        for message_id, text in messages
+    )
 
 
 def test_search_client_has_no_builtin_channels():
     client = IndependentSearchClient(get_settings())
     assert client.channels == []
     assert not client.configured
+
+
+@pytest.mark.asyncio
+async def test_prefetch_first_run_reads_latest_page_only():
+    settings = get_settings()
+    requests: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.params.get("before"))
+        return httpx.Response(
+            200,
+            text=_telegram_page(
+                "fresh",
+                (301, "新资源 https://pan.quark.cn/s/fresh301"),
+            ),
+        )
+
+    batch = await IndependentSearchClient(
+        settings,
+        httpx.MockTransport(handler),
+        channels=[{"name": "新频道", "channel_id": "fresh"}],
+    ).prefetch({"fresh": None}, pages_per_channel=3, concurrency=1)
+
+    assert requests == [None]
+    assert [row.message_id for row in batch.candidates] == [301]
+    assert batch.probes[0].ok
+    assert batch.probes[0].last_message_id == 301
+
+
+@pytest.mark.asyncio
+async def test_prefetch_filters_old_messages_and_stops_at_cursor():
+    settings = get_settings()
+    requests: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.params.get("before"))
+        return httpx.Response(
+            200,
+            text=_telegram_page(
+                "incremental",
+                (99, "旧资源 https://pan.quark.cn/s/old99"),
+                (101, "新资源 https://pan.quark.cn/s/new101"),
+            ),
+        )
+
+    batch = await IndependentSearchClient(
+        settings,
+        httpx.MockTransport(handler),
+        channels=[{"name": "增量频道", "channel_id": "incremental"}],
+    ).prefetch({"incremental": 100}, pages_per_channel=3, concurrency=1)
+
+    assert requests == [None]
+    assert [row.message_id for row in batch.candidates] == [101]
+    assert batch.probes[0].last_message_id == 101
+
+
+@pytest.mark.asyncio
+async def test_prefetch_burst_is_limited_to_three_pages():
+    settings = get_settings()
+    requests: list[str | None] = []
+    pages = {
+        None: _telegram_page(
+            "burst",
+            (140, "资源 140 https://pan.quark.cn/s/burst140"),
+            (141, "资源 141 https://pan.quark.cn/s/burst141"),
+        ),
+        "140": _telegram_page(
+            "burst",
+            (120, "资源 120 https://pan.quark.cn/s/burst120"),
+            (121, "资源 121 https://pan.quark.cn/s/burst121"),
+        ),
+        "120": _telegram_page(
+            "burst",
+            (101, "资源 101 https://pan.quark.cn/s/burst101"),
+            (102, "资源 102 https://pan.quark.cn/s/burst102"),
+        ),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        before = request.url.params.get("before")
+        requests.append(before)
+        return httpx.Response(200, text=pages[before])
+
+    batch = await IndependentSearchClient(
+        settings,
+        httpx.MockTransport(handler),
+        channels=[{"name": "突增频道", "channel_id": "burst"}],
+    ).prefetch({"burst": 100}, pages_per_channel=10, concurrency=1)
+
+    assert requests == [None, "140", "120"]
+    assert {row.message_id for row in batch.candidates} == {
+        101,
+        102,
+        120,
+        121,
+        140,
+        141,
+    }
+    assert batch.probes[0].last_message_id == 141
+
+
+@pytest.mark.asyncio
+async def test_failed_incremental_page_discards_batch_and_preserves_cursor(
+    session,
+):
+    settings = get_settings().model_copy(
+        update={"search_index_prefetch_concurrency": 1}
+    )
+    session.add(SearchSourceConfig(id="default", provider="pansou"))
+    source = SearchSourceChannel(
+        provider="pansou",
+        channel_id="failure",
+        name="失败频道",
+        last_message_id=100,
+    )
+    session.add(source)
+    await session.flush()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("before"):
+            return httpx.Response(500)
+        return httpx.Response(
+            200,
+            text=_telegram_page(
+                "failure",
+                (140, "新资源 https://pan.quark.cn/s/failure140"),
+            ),
+        )
+
+    seen, inserted = await prefetch_search_index(
+        session,
+        settings,
+        IndependentSearchClient(
+            settings,
+            httpx.MockTransport(handler),
+            channels=[{"name": "失败频道", "channel_id": "failure"}],
+        ),
+    )
+
+    assert (seen, inserted) == (0, 0)
+    await session.refresh(source)
+    assert source.last_message_id == 100
+    assert source.success_count == 0
+    assert source.consecutive_failures == 1
+
+
+@pytest.mark.asyncio
+async def test_prefetch_advances_cursor_when_latest_page_has_no_share_links(
+    session,
+):
+    settings = get_settings().model_copy(
+        update={"search_index_prefetch_concurrency": 1}
+    )
+    session.add(SearchSourceConfig(id="default", provider="pansou"))
+    source = SearchSourceChannel(
+        provider="pansou", channel_id="quiet", name="无链接频道"
+    )
+    session.add(source)
+    await session.flush()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params.get("before") is None
+        return httpx.Response(
+            200,
+            text=_telegram_page("quiet", (225, "这是一条没有网盘链接的更新")),
+        )
+
+    seen, inserted = await prefetch_search_index(
+        session,
+        settings,
+        IndependentSearchClient(
+            settings,
+            httpx.MockTransport(handler),
+            channels=[{"name": "无链接频道", "channel_id": "quiet"}],
+        ),
+    )
+
+    assert (seen, inserted) == (0, 0)
+    await session.refresh(source)
+    assert source.last_message_id == 225
 
 
 def test_custom_channel_json_accepts_common_shapes_and_deduplicates():

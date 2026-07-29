@@ -267,6 +267,12 @@ async def record_channel_probes(
                 row.last_post_at is None or probe.last_post_at > row.last_post_at
             ):
                 row.last_post_at = probe.last_post_at
+            probe_message_id = getattr(probe, "last_message_id", None)
+            if probe_message_id is not None and (
+                row.last_message_id is None
+                or probe_message_id > row.last_message_id
+            ):
+                row.last_message_id = probe_message_id
         else:
             row.consecutive_failures += 1
             row.last_error = (str(probe.error) or "频道抓取失败")[:1000]

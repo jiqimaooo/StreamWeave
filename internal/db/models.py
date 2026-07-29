@@ -232,6 +232,7 @@ class SearchSourceChannel(Base):
     last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     last_post_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
     last_error: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -409,6 +410,9 @@ class TaskState(Base):
 
     key: Mapped[str] = mapped_column(String(128), primary_key=True)
     label: Mapped[str] = mapped_column(String(128), nullable=False)
+    schedule_type: Mapped[Optional[str]] = mapped_column(String(16))
+    schedule_time: Mapped[Optional[str]] = mapped_column(String(5))
+    interval_minutes: Mapped[Optional[int]] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(32), default="idle", index=True)
     phase: Mapped[Optional[str]] = mapped_column(String(256))
     completed: Mapped[int] = mapped_column(Integer, default=0)

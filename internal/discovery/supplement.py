@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from adapters.quark.base import Source
@@ -29,7 +29,7 @@ from internal.db.models import (
     MediaItem,
     MediaSource,
     MediaType,
-    SearchIndexEntry,
+    SearchSourceChannel,
     SourceStatus,
 )
 from internal.discovery.tmdb import (
@@ -82,6 +82,7 @@ class ChannelProbe:
     name: str | None = None
     link_count: int = 0
     last_post_at: datetime | None = None
+    last_message_id: int | None = None
     error: str | None = None
 
 
@@ -148,7 +149,7 @@ class IndependentSearchClient:
 
     def _page_candidates(
         self, response_text: str, channel_id: str
-    ) -> tuple[list[SearchCandidate], int | None, datetime | None]:
+    ) -> tuple[list[SearchCandidate], int | None, int | None, datetime | None]:
         found: list[SearchCandidate] = []
         message_ids: list[int] = []
         post_times: list[datetime] = []
@@ -184,6 +185,7 @@ class IndependentSearchClient:
         return (
             found,
             min(message_ids) if message_ids else None,
+            max(message_ids) if message_ids else None,
             max(post_times) if post_times else None,
         )
 
@@ -204,7 +206,9 @@ class IndependentSearchClient:
                 return False, []
         target_key = _key(title)
         found: list[SearchCandidate] = []
-        page_candidates, _, _ = self._page_candidates(response.text, channel["channel_id"])
+        page_candidates, _, _, _ = self._page_candidates(
+            response.text, channel["channel_id"]
+        )
         for candidate in page_candidates:
             text = candidate.title
             if target_key not in _key(text):
@@ -257,18 +261,19 @@ class IndependentSearchClient:
 
     async def prefetch(
         self,
-        oldest_by_channel: dict[str, int | None],
+        last_message_by_channel: dict[str, int | None],
         *,
         pages_per_channel: int,
         concurrency: int,
     ) -> PrefetchBatch:
-        """Fetch recent pages plus older backfill pages without title queries."""
+        """Fetch only messages newer than each channel's persisted cursor."""
         semaphore = asyncio.Semaphore(max(1, concurrency))
+        page_limit = min(3, max(1, pages_per_channel))
 
         async def crawl(channel: dict[str, str]) -> tuple[list[SearchCandidate], ChannelProbe]:
             channel_id = channel["channel_id"]
             candidates: list[SearchCandidate] = []
-            before = oldest_by_channel.get(channel_id)
+            last_message_id = last_message_by_channel.get(channel_id)
             started = time.monotonic()
             last_post_at = None
             try:
@@ -280,7 +285,8 @@ class IndependentSearchClient:
                         follow_redirects=True,
                         transport=self.transport,
                     ) as client:
-                        # Always refresh the latest page, then continue historical backfill.
+                        # A new channel starts at the latest page. Existing channels only
+                        # fill the bounded gap back to their last successful cursor.
                         response = await client.get(f"/s/{channel_id}")
                         response.raise_for_status()
                         title_match = re.search(
@@ -293,26 +299,58 @@ class IndependentSearchClient:
                             if title_match
                             else None
                         )
-                        latest, latest_oldest, last_post_at = self._page_candidates(
-                            response.text, channel_id
+                        (
+                            latest,
+                            oldest_message_id,
+                            latest_message_id,
+                            last_post_at,
+                        ) = self._page_candidates(response.text, channel_id)
+                        candidates.extend(
+                            row
+                            for row in latest
+                            if last_message_id is None
+                            or (
+                                row.message_id is not None
+                                and row.message_id > last_message_id
+                            )
                         )
-                        candidates.extend(latest)
-                        cursor = before or latest_oldest
-                        for _ in range(max(0, pages_per_channel - 1)):
-                            if not cursor:
+                        reached_cursor = (
+                            last_message_id is not None
+                            and oldest_message_id is not None
+                            and oldest_message_id <= last_message_id
+                        )
+                        cursor = oldest_message_id
+                        for _ in range(page_limit - 1):
+                            if (
+                                last_message_id is None
+                                or reached_cursor
+                                or not cursor
+                            ):
                                 break
                             response = await client.get(
                                 f"/s/{channel_id}", params={"before": cursor}
                             )
                             response.raise_for_status()
-                            rows, next_cursor, page_post_at = self._page_candidates(
-                                response.text, channel_id
+                            (
+                                rows,
+                                next_cursor,
+                                _,
+                                page_post_at,
+                            ) = self._page_candidates(response.text, channel_id)
+                            candidates.extend(
+                                row
+                                for row in rows
+                                if row.message_id is not None
+                                and row.message_id > last_message_id
                             )
-                            candidates.extend(rows)
                             if page_post_at and (
                                 last_post_at is None or page_post_at > last_post_at
                             ):
                                 last_post_at = page_post_at
+                            reached_cursor = (
+                                next_cursor is not None
+                                and next_cursor <= last_message_id
+                            )
                             if not next_cursor or next_cursor >= cursor:
                                 break
                             cursor = next_cursor
@@ -324,6 +362,7 @@ class IndependentSearchClient:
                     name=channel_name,
                     link_count=len({row.share_url for row in candidates}),
                     last_post_at=last_post_at,
+                    last_message_id=latest_message_id,
                 )
             except Exception as exc:
                 return [], ChannelProbe(
@@ -507,27 +546,26 @@ async def prefetch_search_index(
     settings: Settings,
     search_client: IndependentSearchClient,
 ) -> tuple[int, int]:
-    """Refresh recent public pages and advance historical backfill."""
+    """Store newly published links and atomically advance channel cursors."""
+    config = await get_search_source_config(session)
     rows = (
         await session.execute(
             select(
-                SearchIndexEntry.source_channel,
-                func.min(SearchIndexEntry.message_id),
+                SearchSourceChannel.channel_id,
+                SearchSourceChannel.last_message_id,
             )
             .where(
-                SearchIndexEntry.source_channel.is_not(None),
-                SearchIndexEntry.message_id.is_not(None),
+                SearchSourceChannel.provider == config.provider,
+                SearchSourceChannel.enabled.is_(True),
             )
-            .group_by(SearchIndexEntry.source_channel)
         )
     ).all()
-    oldest = {str(channel): message_id for channel, message_id in rows}
+    cursors = {str(channel): message_id for channel, message_id in rows}
     batch = await search_client.prefetch(
-        oldest,
-        pages_per_channel=max(1, settings.search_index_prefetch_pages_per_channel),
+        cursors,
+        pages_per_channel=3,
         concurrency=max(1, settings.search_index_prefetch_concurrency),
     )
-    config = await get_search_source_config(session)
     await record_channel_probes(session, config.provider, batch.probes)
     inserted = await store_candidates(session, batch.candidates)
     return len({candidate.share_url for candidate in batch.candidates}), inserted

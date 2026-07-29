@@ -28,6 +28,7 @@ from internal.db.models import (
 from internal.discovery.search_index import mark_index_invalid
 from internal.discovery.source_health import is_permanent_source_error
 from internal.failures.registry import FailureRegistry
+from internal.monitoring import wake_task_soon
 from internal.transfer.locks import TransferLock
 
 logger = get_logger(__name__)
@@ -332,6 +333,7 @@ class TransferService:
         target.status = CatalogTargetStatus.pending
         target.next_search_at = datetime.now(timezone.utc)
         target.matched_media_item_id = item.id
+        await wake_task_soon(self.session, "catalog_supplement")
         await self.session.flush()
         logger.warning(
             "Queued source repair media_file_id=%s tmdb_id=%s",

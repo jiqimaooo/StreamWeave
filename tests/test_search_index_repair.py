@@ -88,6 +88,7 @@ async def test_public_page_prefetch_populates_local_index(session):
     assert source.fetch_count == 1
     assert source.success_count == 1
     assert source.quark_links_found == 1
+    assert source.last_message_id == 321
 
 
 def test_roundup_post_assigns_each_share_its_nearest_resource_title():
@@ -105,7 +106,7 @@ def test_roundup_post_assigns_each_share_its_nearest_resource_title():
     </div>
     """
 
-    rows, _, _ = client._page_candidates(html, "test_channel")
+    rows, _, _, _ = client._page_candidates(html, "test_channel")
 
     assert [(row.share_url, row.title.splitlines()[0]) for row in rows] == [
         ("https://pan.quark.cn/s/agentkim", "金特务：本色回归 更新10集"),

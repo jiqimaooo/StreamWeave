@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import DeclarativeBase
 
 from internal.config.settings import get_settings
@@ -55,12 +55,57 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             raise
 
 
+async def _ensure_columns(
+    conn,
+    table_name: str,
+    columns: dict[str, str],
+) -> None:
+    if conn.dialect.name == "postgresql":
+        for column_name, column_type in columns.items():
+            await conn.execute(
+                text(
+                    f"ALTER TABLE {table_name} "
+                    f"ADD COLUMN IF NOT EXISTS {column_name} {column_type}"
+                )
+            )
+        return
+
+    existing = await conn.run_sync(
+        lambda sync_conn: {
+            column["name"] for column in inspect(sync_conn).get_columns(table_name)
+        }
+    )
+    for column_name, column_type in columns.items():
+        if column_name not in existing:
+            await conn.execute(
+                text(
+                    f"ALTER TABLE {table_name} "
+                    f"ADD COLUMN {column_name} {column_type}"
+                )
+            )
+
+
 async def init_db() -> None:
     from internal.db import models  # noqa: F401
 
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name in {"postgresql", "sqlite"}:
+            await _ensure_columns(
+                conn,
+                "task_states",
+                {
+                    "schedule_type": "VARCHAR(16)",
+                    "schedule_time": "VARCHAR(5)",
+                    "interval_minutes": "INTEGER",
+                },
+            )
+            await _ensure_columns(
+                conn,
+                "search_source_channels",
+                {"last_message_id": "BIGINT"},
+            )
         if conn.dialect.name == "postgresql":
             source_rank_exists = await conn.scalar(
                 text(
