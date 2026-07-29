@@ -47,7 +47,7 @@ export default function DashboardPage() {
         <div className="mb-3 flex items-end justify-between gap-4">
           <div>
             <h2 id="scheduled-tasks-title" className="text-sm font-semibold text-slate-900">计划任务</h2>
-            <p className="mt-0.5 text-xs text-slate-500">每项任务独立控制自动调度与执行时间</p>
+            <p className="mt-0.5 text-xs text-slate-500">每项任务独立设置任务开关与执行时间</p>
           </div>
           <span className="shrink-0 text-2xs text-slate-400">每 5 秒更新</span>
         </div>
@@ -119,23 +119,44 @@ function TaskCard({ task }: { task: Task }) {
             type="button"
             role="switch"
             aria-checked={enabled}
-            aria-label={`${task.label}自动调度`}
+            aria-label={`${task.label}任务开关`}
             disabled={toggle.isPending}
             onClick={changeEnabled}
             className={`source-toggle ${enabled ? "is-on" : ""}`}
           >
             <span aria-hidden="true" />
           </button>
-          <span className={`text-2xs ${enabled ? "text-slate-500" : "text-amber-700"}`}>
-            {enabled ? "自动调度" : "已关闭"}
-          </span>
+          <div className="flex items-center gap-1">
+            {task.key === "catalog_supplement" && (
+              <span className="group relative inline-flex">
+                <button
+                  type="button"
+                  aria-label="查看资源补库任务开关说明"
+                  aria-describedby="catalog-supplement-switch-hint"
+                  className="inline-flex size-5 cursor-help items-center justify-center rounded-full text-amber-600 outline-none transition hover:bg-amber-50 hover:text-amber-700 focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-1"
+                >
+                  <InfoIcon />
+                </button>
+                <span
+                  id="catalog-supplement-switch-hint"
+                  role="tooltip"
+                  className="pointer-events-none absolute right-0 top-full z-30 mt-1.5 w-52 rounded-lg bg-slate-950 px-3 py-2 text-left text-2xs leading-4 text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+                >
+                  关闭后仍可被热门影视同步任务触发。
+                </span>
+              </span>
+            )}
+            <span className={`text-2xs ${enabled ? "text-slate-500" : "text-amber-700"}`}>
+              任务开关
+            </span>
+          </div>
         </div>
       </div>
 
       <div className="mt-3">
         <div className="mb-2 flex items-center justify-between gap-3">
           <span className="truncate text-xs text-slate-500">
-            {task.phase || (enabled ? "等待下一次调度" : "自动调度已关闭，可手动运行")}
+            {task.phase || (enabled ? "等待下一次调度" : "任务开关已关闭，可手动运行")}
           </span>
           <span className="shrink-0 text-2xs tabular-nums text-slate-400">
             {task.rate_per_hour ? `${task.rate_per_hour.toLocaleString()}/小时` : "—"}
@@ -168,7 +189,7 @@ function TaskCard({ task }: { task: Task }) {
           </div>
           <div>
             <dt className="text-slate-400">下次运行</dt>
-            <dd className="mt-0.5 text-slate-600">{enabled ? formatTime(task.next_run_at) : "自动调度已关闭"}</dd>
+            <dd className="mt-0.5 text-slate-600">{enabled ? formatTime(task.next_run_at) : "任务开关已关闭"}</dd>
           </div>
         </dl>
       </div>
@@ -351,6 +372,16 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
 
 function EditIcon() {
   return <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="mr-1.5 h-4 w-4"><path d="M13.7 3.3a1.4 1.4 0 0 1 2 2L7.2 13.8l-3 .8.8-3 8.7-8.3Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" /><path d="m12.5 4.7 2.8 2.8" stroke="currentColor" strokeWidth="1.5" /></svg>;
+}
+
+function InfoIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 20 20" className="size-3.5" fill="none">
+      <circle cx="10" cy="10" r="7.5" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M10 6.2v4.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <circle cx="10" cy="13.8" r=".9" fill="currentColor" />
+    </svg>
+  );
 }
 
 function CloseIcon() {

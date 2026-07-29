@@ -21,6 +21,7 @@ from internal.monitoring import (
     TASK_TIMEZONE_NAME,
     add_event,
     ensure_task_states,
+    request_task_run,
     task_next_run_at,
 )
 
@@ -261,11 +262,9 @@ async def _command(key: str, command: str, db: DbSession) -> dict:
         state.paused = False
         state.next_run_at = task_next_run_at(state)
     elif command == "run":
-        state.run_requested = True
+        state = await request_task_run(db, key)
     elif command == "retry":
-        state.retry_requested = True
-        state.run_requested = True
-        state.last_error = None
+        state = await request_task_run(db, key, retry=True)
     await add_event(
         db, level="info", module="tasks", event_type=f"task.{command}",
         task_key=key, message=f"{state.label}：{command}",

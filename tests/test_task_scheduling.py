@@ -10,6 +10,7 @@ from internal.db.models import CatalogTarget, MediaType, TaskState
 from internal.monitoring import (
     TASK_DEFINITIONS,
     ensure_task_states,
+    request_task_run,
     task_next_run_at,
     wake_task_soon,
 )
@@ -17,6 +18,13 @@ from internal.monitoring import (
 
 @pytest.mark.asyncio
 async def test_task_defaults_are_initialized_and_saved_values_are_preserved(session):
+    assert list(TASK_DEFINITIONS) == [
+        "tmdb_sync",
+        "catalog_supplement",
+        "catalog_metadata",
+        "search_index_prefetch",
+        "catalog_cleanup",
+    ]
     legacy_next_run = datetime(2026, 7, 29, 6, 30, tzinfo=timezone.utc)
     session.add(
         TaskState(
@@ -291,6 +299,23 @@ async def test_wake_only_moves_enabled_task_forward(session):
 
 
 @pytest.mark.asyncio
+async def test_linked_run_ignores_schedule_switch(session):
+    await ensure_task_states(session)
+    state = await session.get(TaskState, "catalog_supplement")
+    assert state is not None
+    state.paused = True
+    state.next_run_at = None
+    await session.commit()
+
+    await request_task_run(session, "catalog_supplement")
+    await session.commit()
+
+    assert state.paused is True
+    assert state.next_run_at is None
+    assert state.run_requested is True
+
+
+@pytest.mark.asyncio
 async def test_first_reconcile_preserves_persisted_wake_and_clamps_past_time(
     session,
 ):
@@ -399,7 +424,7 @@ async def test_runtime_migration_adds_schedule_and_channel_cursor_columns(
 
 
 @pytest.mark.asyncio
-async def test_disabled_manual_supplement_runs_one_batch(monkeypatch):
+async def test_disabled_linked_supplement_drains_productive_batches(monkeypatch):
     from apps.worker import main as worker
 
     calls = 0
@@ -408,20 +433,31 @@ async def test_disabled_manual_supplement_runs_one_batch(monkeypatch):
         nonlocal calls
         calls += 1
         assert kwargs["allow_disabled"] is True
-        return {"completed": 1, "work_progressed": 1}
+        return {
+            "completed": 1,
+            "work_progressed": 1 if calls == 1 else 0,
+        }
 
     async def paused(_key):
-        return True
+        raise AssertionError("linked drain must not stop at the schedule switch")
 
     async def remaining():
         return True
 
+    async def reset_schedule(**_kwargs):
+        return None
+
     monkeypatch.setattr(worker, "run_monitored", fake_run_monitored)
     monkeypatch.setattr(worker, "_task_paused", paused)
     monkeypatch.setattr(worker, "_catalog_work_remaining", remaining)
+    monkeypatch.setattr(
+        worker,
+        "reset_catalog_supplement_idle_schedule",
+        reset_schedule,
+    )
 
     await worker.run_catalog_supplement(allow_disabled=True)
-    assert calls == 1
+    assert calls == 2
 
 
 @pytest.mark.asyncio

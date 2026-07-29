@@ -50,10 +50,10 @@ from internal.monitoring import (
     ensure_task_states,
     prune_events,
     recover_interrupted_tasks,
+    request_task_run,
     task_next_run_at,
     task_trigger,
     update_task_progress,
-    wake_task_soon,
 )
 
 setup_logging()
@@ -248,7 +248,15 @@ async def op_tmdb_sync() -> dict:
         or top250.reprioritized
     ):
         async with factory() as wake_session:
-            await wake_task_soon(wake_session, "catalog_supplement")
+            await request_task_run(wake_session, "catalog_supplement")
+            await add_event(
+                wake_session,
+                level="info",
+                module="worker",
+                event_type="task.triggered",
+                task_key="catalog_supplement",
+                message="热门影视同步已触发资源补库",
+            )
             await wake_session.commit()
     return {
         "completed": result.fetched + top250.fetched,
@@ -794,12 +802,16 @@ async def _drain_catalog_supplement(*, allow_disabled: bool = False) -> dict:
     first_batch = True
     result: dict = {"completed": 0, "total": 0}
     while True:
-        if not first_batch and await _task_paused("catalog_supplement"):
+        if (
+            not first_batch
+            and not allow_disabled
+            and await _task_paused("catalog_supplement")
+        ):
             return result
         result = await run_monitored(
             "catalog_supplement",
             op_supplement,
-            allow_disabled=allow_disabled if first_batch else False,
+            allow_disabled=allow_disabled,
         )
         if result.get("skipped"):
             return result

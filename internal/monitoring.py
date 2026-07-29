@@ -33,6 +33,13 @@ TASK_DEFINITIONS = {
     definition.key: definition
     for definition in (
         TaskDefinition(
+            key="tmdb_sync",
+            label="热门影视同步",
+            description="同步热门电影、剧集与豆瓣 Top250 目标，并更新精选目录。",
+            schedule_type="daily",
+            default_schedule_time="14:00",
+        ),
+        TaskDefinition(
             key="catalog_supplement",
             label="资源补库",
             description="为待处理影视定向搜索可用资源，入库后刷新媒体库。",
@@ -47,13 +54,6 @@ TASK_DEFINITIONS = {
             default_schedule_time="12:00",
         ),
         TaskDefinition(
-            key="catalog_cleanup",
-            label="全库孤儿清理",
-            description="清理已失去有效媒体来源的孤儿文件和目录。",
-            schedule_type="daily",
-            default_schedule_time="03:30",
-        ),
-        TaskDefinition(
             key="search_index_prefetch",
             label="搜索索引预抓取",
             description="增量抓取启用频道的最近更新，加快目标搜索命中。",
@@ -61,11 +61,11 @@ TASK_DEFINITIONS = {
             default_cron_expression="0 */6 * * *",
         ),
         TaskDefinition(
-            key="tmdb_sync",
-            label="热门影视同步",
-            description="同步热门电影、剧集与豆瓣 Top250 目标，并更新精选目录。",
+            key="catalog_cleanup",
+            label="全库孤儿清理",
+            description="清理已失去有效媒体来源的孤儿文件和目录。",
             schedule_type="daily",
-            default_schedule_time="14:00",
+            default_schedule_time="03:30",
         ),
     )
 }
@@ -266,6 +266,22 @@ async def get_task_state(session: AsyncSession, key: str) -> TaskState:
         session.add(state)
         apply_task_defaults(state, definition)
         await session.flush()
+    return state
+
+
+async def request_task_run(
+    session: AsyncSession,
+    key: str,
+    *,
+    retry: bool = False,
+) -> TaskState:
+    """Queue one run without changing the task's saved schedule switch."""
+    state = await get_task_state(session, key)
+    state.run_requested = True
+    if retry:
+        state.retry_requested = True
+        state.last_error = None
+    await session.flush()
     return state
 
 
