@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY internal ./internal
 COPY adapters ./adapters
 COPY apps ./apps
+COPY scripts ./scripts
 COPY seed ./seed
 COPY pyproject.toml .
 

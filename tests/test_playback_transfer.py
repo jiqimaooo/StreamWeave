@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -83,6 +84,33 @@ async def test_delete_copy_and_retransfer(session):
 
 
 @pytest.mark.asyncio
+async def test_missing_copy_retransfers_then_reuses_new_ready_copy(session):
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+    service = TransferService(session, redis=None, settings=settings)
+    old_copy, _, _ = await service.ensure_transferred("mf_test_001", wait=True)
+    assert old_copy is not None
+    old_copy.status = CopyStatus.missing
+    await session.commit()
+
+    new_copy, new_job, error = await service.ensure_transferred(
+        "mf_test_001", wait=True
+    )
+    await session.commit()
+    assert error is None
+    assert new_copy is not None and new_job is not None
+    assert new_copy.id != old_copy.id
+
+    reused, reused_job, error = await service.ensure_transferred(
+        "mf_test_001", wait=True
+    )
+    assert error is None
+    assert reused is not None and reused.id == new_copy.id
+    assert reused_job is None
+
+
+@pytest.mark.asyncio
 async def test_failover_to_backup_source(session):
     """mf_test_002 has invalid primary + available backup."""
     settings = get_settings()
@@ -138,12 +166,23 @@ async def test_proxy_resolver_reuses_and_invalidates_playback_session(session):
 
     first = await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
     await session.commit()
+    ready_copy = (
+        await session.execute(
+            select(PersonalCopy).where(
+                PersonalCopy.media_file_id == "mf_test_001",
+                PersonalCopy.status == CopyStatus.ready,
+            )
+        )
+    ).scalar_one()
+    ready_copy.last_played_at = datetime.now(timezone.utc) - timedelta(hours=3)
+    await session.commit()
     second = await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
     await session.commit()
 
     assert first.location == second.location
     assert second.mode == "proxy"
     assert playback_url_calls == 1
+    assert ready_copy.last_played_at > datetime.now(timezone.utc) - timedelta(minutes=1)
 
     resolver.invalidate_playback_cache("mf_test_001")
     await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")

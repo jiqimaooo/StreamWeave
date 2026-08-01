@@ -193,13 +193,14 @@ def test_editable_secret_defaults_are_empty():
 async def test_task_commands_are_persistent(client, auth_headers, session):
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     assert listed.status_code == 200
-    assert len(listed.json()) == 5
+    assert len(listed.json()) == 6
     assert [row["key"] for row in listed.json()] == [
         "tmdb_sync",
         "catalog_supplement",
         "catalog_metadata",
         "search_index_prefetch",
         "catalog_cleanup",
+        "quark_cache_cleanup",
     ]
     assert all(row["key"] != "quark_share_expand" for row in listed.json())
     assert all(row["key"] != "emby_refresh" for row in listed.json())
@@ -225,6 +226,16 @@ async def test_task_commands_are_persistent(client, auth_headers, session):
         "unresolved_shares": 0,
         "waiting_retry": 0,
     }
+    cache_cleanup = next(
+        row for row in listed.json() if row["key"] == "quark_cache_cleanup"
+    )
+    assert cache_cleanup["enabled"] is False
+    assert cache_cleanup["cron_expression"] == "0 * * * *"
+    assert cache_cleanup["cache_cleanup"]["config"] == {
+        "mode": "time",
+        "retention_hours": 72,
+        "playback_grace_hours": 2,
+    }
     paused = await client.post(
         "/api/v1/tasks/catalog_supplement/pause", headers=auth_headers
     )
@@ -234,6 +245,54 @@ async def test_task_commands_are_persistent(client, auth_headers, session):
     assert paused.json()["next_run_at"] is None
     state = await session.get(TaskState, "catalog_supplement")
     assert state is not None and state.paused
+
+
+@pytest.mark.asyncio
+async def test_cache_cleanup_requires_confirmation_and_manual_run_is_dry_run(
+    client, auth_headers, session
+):
+    rejected = await client.patch(
+        "/api/v1/tasks/quark_cache_cleanup/schedule",
+        headers=auth_headers,
+        json={"enabled": True},
+    )
+    assert rejected.status_code == 422
+    enabled = await client.patch(
+        "/api/v1/tasks/quark_cache_cleanup/schedule",
+        headers=auth_headers,
+        json={"enabled": True, "confirm_destructive": True},
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["enabled"] is True
+
+    configured = await client.patch(
+        "/api/v1/tasks/quark_cache_cleanup/cache-cleanup/config",
+        headers=auth_headers,
+        json={
+            "mode": "after_playback",
+            "retention_hours": 72,
+            "playback_grace_hours": 3,
+        },
+    )
+    assert configured.status_code == 200
+    assert configured.json()["cache_cleanup"]["config"]["playback_grace_hours"] == 3
+
+    queued = await client.post(
+        "/api/v1/tasks/quark_cache_cleanup/run", headers=auth_headers
+    )
+    assert queued.status_code == 200
+    assert queued.json()["status"] == "queued"
+    session.expire_all()
+    state = await session.get(TaskState, "quark_cache_cleanup")
+    assert state is not None
+    assert '"dry_run":true' in (state.run_payload or "")
+
+    missing_preview = await client.post(
+        "/api/v1/tasks/quark_cache_cleanup/cache-cleanup/confirm",
+        headers=auth_headers,
+        json={"preview_token": "missing"},
+    )
+    assert missing_preview.status_code == 409
 
 
 @pytest.mark.asyncio

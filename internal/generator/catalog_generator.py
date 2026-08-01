@@ -36,6 +36,7 @@ from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
     ItemStatus,
+    MediaCredit,
     MediaEpisode,
     MediaFile,
     MediaItem,
@@ -43,7 +44,19 @@ from internal.db.models import (
     SourceStatus,
 )
 from internal.failures.registry import FailureRegistry
-from internal.discovery.tmdb import TMDBClient, tmdb_image_url
+from internal.discovery.tmdb import (
+    TMDBClient,
+    persist_existing_episode_metadata,
+    tmdb_image_url,
+)
+from internal.metadata.nfo import (
+    CreditView,
+    EpisodeView,
+    plan_nfo_update,
+    render_episode_nfo,
+    render_item_nfo,
+    write_nfo_update,
+)
 
 logger = get_logger(__name__)
 DOUBAN_HOT_MOVIE_ROOT = "豆瓣热门电影"
@@ -193,66 +206,40 @@ class CatalogGenerator:
         # OpenList or Emby under a different container path.
         path.symlink_to(relative_target)
 
-    def _write_movie_nfo(self, path: Path, item: MediaItem) -> None:
-        root = ET.Element("movie")
-        ET.SubElement(root, "title").text = item.title
-        if item.original_title:
-            ET.SubElement(root, "originaltitle").text = item.original_title
-        if item.year:
-            ET.SubElement(root, "year").text = str(item.year)
-        if item.overview:
-            ET.SubElement(root, "plot").text = item.overview
-        if item.tmdb_id:
-            ET.SubElement(root, "tmdbid").text = item.tmdb_id
-            ET.SubElement(root, "uniqueid", type="tmdb", default="true").text = item.tmdb_id
-        poster = self._local_artwork_name(path.parent, "poster")
-        if poster:
-            ET.SubElement(root, "thumb").text = poster
-        fanart_name = self._local_artwork_name(path.parent, "fanart")
-        if fanart_name:
-            fanart = ET.SubElement(root, "fanart")
-            ET.SubElement(fanart, "thumb").text = fanart_name
-        ET.SubElement(
-            root,
-            "uniqueid",
-            type="streamweave",
-            default="false" if item.tmdb_id else "true",
-        ).text = item.id
-        # Mark demo clearly
-        if item.demo_data:
-            ET.SubElement(root, "tag").text = "demo_data"
-            ET.SubElement(root, "tagline").text = "DEMO DATA — not a real resource"
-        self._write_xml(path, root)
+    @staticmethod
+    def _credit_views(credits: list[MediaCredit]) -> list[CreditView]:
+        return [
+            CreditView(
+                person_id=credit.person_id,
+                name=credit.person.name,
+                original_name=credit.person.original_name,
+                profile_path=credit.person.profile_path,
+                credit_type=credit.credit_type,
+                role_name=credit.role_name,
+                display_order=credit.display_order,
+            )
+            for credit in credits
+            if credit.person is not None
+        ]
 
-    def _write_tvshow_nfo(self, path: Path, item: MediaItem) -> None:
-        root = ET.Element("tvshow")
-        ET.SubElement(root, "title").text = item.title
-        if item.original_title:
-            ET.SubElement(root, "originaltitle").text = item.original_title
-        if item.year:
-            ET.SubElement(root, "year").text = str(item.year)
-        if item.overview:
-            ET.SubElement(root, "plot").text = item.overview
-        if item.tmdb_id:
-            ET.SubElement(root, "tmdbid").text = item.tmdb_id
-            ET.SubElement(root, "uniqueid", type="tmdb", default="true").text = item.tmdb_id
-        poster = self._local_artwork_name(path.parent, "poster")
-        if poster:
-            ET.SubElement(root, "thumb").text = poster
-        fanart_name = self._local_artwork_name(path.parent, "fanart")
-        if fanart_name:
-            fanart = ET.SubElement(root, "fanart")
-            ET.SubElement(fanart, "thumb").text = fanart_name
-        ET.SubElement(
-            root,
-            "uniqueid",
-            type="streamweave",
-            default="false" if item.tmdb_id else "true",
-        ).text = item.id
-        if item.demo_data:
-            ET.SubElement(root, "tag").text = "demo_data"
-            ET.SubElement(root, "tagline").text = "DEMO DATA — not a real resource"
-        self._write_xml(path, root)
+    def _write_item_nfo(self, path: Path, item: MediaItem) -> bool:
+        content = render_item_nfo(
+            item,
+            self._credit_views(list(item.credits)),
+            path.parent,
+        )
+        update = plan_nfo_update(
+            path,
+            content,
+            str(path.parent.relative_to(self.root)),
+        )
+        return write_nfo_update(update)
+
+    def _write_movie_nfo(self, path: Path, item: MediaItem) -> bool:
+        return self._write_item_nfo(path, item)
+
+    def _write_tvshow_nfo(self, path: Path, item: MediaItem) -> bool:
+        return self._write_item_nfo(path, item)
 
     def _write_episode_nfo(
         self,
@@ -262,32 +249,35 @@ class CatalogGenerator:
         season: int,
         ep_num: int,
         metadata: dict | None = None,
-    ) -> None:
-        root = ET.Element("episodedetails")
-        metadata = metadata or {}
-        title = (
-            metadata.get("name")
-            or (episode.title if episode and episode.title else None)
-            or f"Episode {ep_num}"
+    ) -> bool:
+        del metadata
+        resolved = episode or MediaEpisode(
+            id=f"{item.id}:{season}:{ep_num}",
+            media_item_id=item.id,
+            season_number=season,
+            episode_number=ep_num,
         )
-        ET.SubElement(root, "title").text = title
-        ET.SubElement(root, "showtitle").text = item.title
-        ET.SubElement(root, "season").text = str(season)
-        ET.SubElement(root, "episode").text = str(ep_num)
-        overview = metadata.get("overview") or (
-            episode.overview if episode else None
+        view = EpisodeView(
+            id=resolved.id,
+            season_number=season,
+            episode_number=ep_num,
+            title=resolved.title,
+            overview=resolved.overview,
+            air_date=resolved.air_date,
+            runtime_minutes=resolved.runtime_minutes,
+            rating=resolved.rating,
+            vote_count=resolved.vote_count,
+            still_path=resolved.still_path,
+            tmdb_id=resolved.tmdb_id,
         )
-        if overview:
-            ET.SubElement(root, "plot").text = overview
-        if metadata.get("air_date"):
-            ET.SubElement(root, "aired").text = str(metadata["air_date"])
-        if metadata.get("id"):
-            ET.SubElement(root, "uniqueid", type="tmdb", default="true").text = str(
-                metadata["id"]
-            )
-        if item.demo_data:
-            ET.SubElement(root, "tag").text = "demo_data"
-        self._write_xml(path, root)
+        credits = self._credit_views(list(resolved.credits)) if episode else []
+        content = render_episode_nfo(item, view, credits, path)
+        update = plan_nfo_update(
+            path,
+            content,
+            str(path.parent.parent.relative_to(self.root)),
+        )
+        return write_nfo_update(update)
 
     @staticmethod
     def _write_xml(path: Path, root: ET.Element) -> None:
@@ -402,9 +392,15 @@ class CatalogGenerator:
 
         result = GenerateResult()
         q = select(MediaItem).options(
-            selectinload(MediaItem.files).selectinload(MediaFile.episode),
+            selectinload(MediaItem.files)
+            .selectinload(MediaFile.episode)
+            .selectinload(MediaEpisode.credits)
+            .selectinload(MediaCredit.person),
             selectinload(MediaItem.files).selectinload(MediaFile.sources),
-            selectinload(MediaItem.episodes),
+            selectinload(MediaItem.credits).selectinload(MediaCredit.person),
+            selectinload(MediaItem.episodes)
+            .selectinload(MediaEpisode.credits)
+            .selectinload(MediaCredit.person),
         ).execution_options(populate_existing=True)
         if not include_inactive and item_ids is None:
             q = q.where(MediaItem.status.in_([ItemStatus.active, ItemStatus.unmatched]))
@@ -493,6 +489,44 @@ class CatalogGenerator:
                     expected_files_by_item[item.id] = set()
                     continue
                 try:
+                    if (
+                        fetch_episode_metadata
+                        and item.media_type
+                        in {MediaType.tv, MediaType.anime, MediaType.documentary}
+                        and item.tmdb_id
+                        and '"episode_metadata_schema_version":2'
+                        not in (item.extra_meta or "")
+                    ):
+                        tmdb = TMDBClient(self.settings, self.transport)
+                        if tmdb.configured:
+                            episode_errors = await persist_existing_episode_metadata(
+                                self.session, tmdb, item
+                            )
+                            result.errors.extend(
+                                f"{item.title}: {error}" for error in episode_errors
+                            )
+                            item = (
+                                await self.session.execute(
+                                    select(MediaItem)
+                                    .where(MediaItem.id == item.id)
+                                    .options(
+                                        selectinload(MediaItem.files)
+                                        .selectinload(MediaFile.episode)
+                                        .selectinload(MediaEpisode.credits)
+                                        .selectinload(MediaCredit.person),
+                                        selectinload(MediaItem.files).selectinload(
+                                            MediaFile.sources
+                                        ),
+                                        selectinload(MediaItem.credits).selectinload(
+                                            MediaCredit.person
+                                        ),
+                                        selectinload(MediaItem.episodes)
+                                        .selectinload(MediaEpisode.credits)
+                                        .selectinload(MediaCredit.person),
+                                    )
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).scalar_one()
                     cache_artwork = any(
                         is_remote_artwork_url(value)
                         for value in (item.poster_path, item.backdrop_path)
@@ -1055,85 +1089,22 @@ class CatalogGenerator:
         fetch_remote: bool,
         image_size: str,
     ) -> None:
-        """Cache per-episode metadata and stills without repeating completed work."""
+        """Write NFO from persisted episode metadata and cache its still image."""
+        del fetch_remote
         try:
             item_metadata = json.loads(item.extra_meta or "{}")
         except (TypeError, ValueError):
             item_metadata = {}
-        checked = set(item_metadata.get("episode_metadata_cached") or [])
-        image_size_changed = (
-            fetch_remote
-            and item_metadata.get("episode_image_size") != image_size
-        )
-        if image_size_changed:
-            checked.clear()
-        pending_seasons = {
-            season
-            for _, _, season, ep_num, _, _ in rows
-            if f"{season}:{ep_num}" not in checked
-        }
-        details_by_episode: dict[tuple[int, int], dict] = {}
-        if (
-            fetch_remote
-            and pending_seasons
-            and item.tmdb_id
-            and str(item.tmdb_id).isdigit()
-        ):
-            tmdb = TMDBClient(self.settings, self.transport)
-            if tmdb.configured:
-                for season in sorted(pending_seasons):
-                    try:
-                        details = await tmdb.season_details(str(item.tmdb_id), season)
-                    except Exception as exc:  # noqa: BLE001
-                        error = (
-                            f"HTTP {exc.response.status_code}"
-                            if isinstance(exc, httpx.HTTPStatusError)
-                            else type(exc).__name__
-                        )
-                        logger.warning(
-                            "Episode metadata fetch failed item=%s season=%s: %s",
-                            item.id,
-                            season,
-                            error,
-                        )
-                        continue
-                    for metadata in details.get("episodes") or []:
-                        ep_num = int(metadata.get("episode_number") or 0)
-                        if ep_num > 0:
-                            details_by_episode[(season, ep_num)] = metadata
-
+        checked: set[str] = set()
+        image_size_changed = item_metadata.get("episode_image_size") != image_size
         for _, episode, season, ep_num, season_dir, base in rows:
             key = f"{season}:{ep_num}"
-            metadata = details_by_episode.get((season, ep_num))
             nfo_path = season_dir / f"{base}.nfo"
             thumb_path = season_dir / f"{base}-thumb.jpg"
-            if key in checked:
-                if not nfo_path.is_file():
-                    self._write_episode_nfo(
-                        nfo_path, item, episode, season, ep_num
-                    )
-                    result.nfo_files += 1
-                generated.append(nfo_path)
-                if thumb_path.is_file() and thumb_path.stat().st_size > 0:
-                    generated.append(thumb_path)
-                continue
-            self._write_episode_nfo(
-                nfo_path, item, episode, season, ep_num, metadata
+            still_url = tmdb_image_url(
+                episode.still_path if episode else None,
+                image_size,
             )
-            generated.append(nfo_path)
-            result.nfo_files += 1
-            if not metadata:
-                continue
-
-            if episode:
-                title = str(metadata.get("name") or "").strip()
-                overview = str(metadata.get("overview") or "").strip()
-                if title and episode.title != title:
-                    episode.title = title
-                if overview and episode.overview != overview:
-                    episode.overview = overview
-
-            still_url = tmdb_image_url(metadata.get("still_path"), image_size)
             image_ready = not still_url
             if still_url:
                 if (
@@ -1162,6 +1133,9 @@ class CatalogGenerator:
                 generated.append(thumb_path)
             if image_ready:
                 checked.add(key)
+            self._write_episode_nfo(nfo_path, item, episode, season, ep_num)
+            generated.append(nfo_path)
+            result.nfo_files += 1
 
         cached = sorted(
             checked,
@@ -1171,10 +1145,7 @@ class CatalogGenerator:
         if item_metadata.get("episode_metadata_cached") != cached:
             item_metadata["episode_metadata_cached"] = cached
             metadata_changed = True
-        if (
-            fetch_remote
-            and item_metadata.get("episode_image_size") != image_size
-        ):
+        if item_metadata.get("episode_image_size") != image_size:
             item_metadata["episode_image_size"] = image_size
             metadata_changed = True
         if metadata_changed:
@@ -1195,7 +1166,13 @@ class CatalogGenerator:
         rows = list(
             (
                 await self.session.execute(
-                    select(MediaItem).where(MediaItem.id.in_(item_ids))
+                    select(MediaItem)
+                    .where(MediaItem.id.in_(item_ids))
+                    .options(
+                        selectinload(MediaItem.credits).selectinload(
+                            MediaCredit.person
+                        )
+                    )
                 )
             ).scalars()
         )

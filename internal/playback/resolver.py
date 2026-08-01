@@ -17,6 +17,7 @@ from internal.db.models import (
     CopyStatus,
     ItemStatus,
     MediaFile,
+    PersonalCopy,
     PlaybackLog,
     PlaybackStatus,
 )
@@ -65,6 +66,30 @@ class PlaybackResolver:
         if self.playback_cache is not None:
             self.playback_cache.pop(media_file_id, None)
 
+    async def _touch_ready_copy(self, media_file_id: str) -> bool:
+        copy = (
+            await self.session.execute(
+                select(PersonalCopy)
+                .where(
+                    PersonalCopy.media_file_id == media_file_id,
+                    PersonalCopy.status == CopyStatus.ready,
+                )
+                .order_by(PersonalCopy.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if copy is None:
+            self.invalidate_playback_cache(media_file_id)
+            if self.redis is not None:
+                try:
+                    await self.redis.delete(f"playurl:{media_file_id}")
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        copy.last_played_at = datetime.now(timezone.utc)
+        await self.session.flush()
+        return True
+
     async def resolve(
         self,
         media_file_id: str,
@@ -85,7 +110,7 @@ class PlaybackResolver:
             for key in expired_keys:
                 self.playback_cache.pop(key, None)
             cached = self.playback_cache.get(media_file_id)
-            if cached:
+            if cached and await self._touch_ready_copy(media_file_id):
                 return ResolveResult(
                     status_code=302,
                     location=cached.location,
@@ -112,7 +137,7 @@ class PlaybackResolver:
         if self.redis is not None and self.settings.playback_mode == "redirect":
             try:
                 cached = await self.redis.get(cache_key)
-                if cached:
+                if cached and await self._touch_ready_copy(media_file_id):
                     url = cached.decode() if isinstance(cached, bytes) else cached
                     await self._log(
                         media_file_id, None, PlaybackStatus.redirect, client_ip, "cache hit"

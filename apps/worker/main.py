@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -40,7 +42,7 @@ from internal.discovery.anilist import sync_anime_targets
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
 from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index, supplement_catalog
 from internal.discovery.search_sources import enabled_search_channels, sync_pansou_if_due
-from internal.discovery.tmdb import TMDBClient
+from internal.discovery.tmdb import FULL_METADATA_VERSION, TMDBClient
 from internal.emby.client import EmbyClient
 from internal.failures.registry import FailureRegistry
 from internal.generator.catalog_generator import CatalogGenerator
@@ -55,6 +57,10 @@ from internal.monitoring import (
     task_next_run_at,
     task_trigger,
     update_task_progress,
+)
+from internal.transfer.cache_cleanup import (
+    CacheCleanupConfig,
+    cleanup_quark_cache,
 )
 
 setup_logging()
@@ -515,10 +521,14 @@ async def op_catalog_metadata() -> dict:
                         MediaItem.tmdb_id.is_not(None),
                         or_(
                             MediaItem.extra_meta.is_(None),
-                            ~MediaItem.extra_meta.contains('"metadata_hydrated":true'),
+                            ~MediaItem.extra_meta.contains(
+                                f'"metadata_schema_version":{FULL_METADATA_VERSION}'
+                            ),
                             func.coalesce(func.trim(MediaItem.overview), "") == "",
                             (
-                                (MediaItem.media_type == MediaType.tv)
+                                MediaItem.media_type.in_(
+                                    [MediaType.tv, MediaType.anime]
+                                )
                                 & ~MediaItem.extra_meta.contains('"series_status":"Ended"')
                                 & ~MediaItem.extra_meta.contains('"series_status":"Canceled"')
                             ),
@@ -870,12 +880,117 @@ async def sync_featured_library_order() -> None:
     )
 
 
+async def op_quark_cache_cleanup() -> dict:
+    settings = await _settings()
+    adapter = get_quark_adapter(settings)
+    factory = get_session_factory()
+    async with factory() as session:
+        await ensure_task_states(session)
+        state = await session.get(TaskState, "quark_cache_cleanup")
+        assert state is not None
+        try:
+            config_payload = json.loads(state.task_config or "{}")
+        except (TypeError, ValueError):
+            config_payload = {}
+        config = CacheCleanupConfig(
+            mode=config_payload.get("mode", "time"),
+            retention_hours=int(config_payload.get("retention_hours", 72)),
+            playback_grace_hours=int(
+                config_payload.get("playback_grace_hours", 2)
+            ),
+        )
+        config.validate()
+        try:
+            run_payload = json.loads(state.run_payload or "null")
+        except (TypeError, ValueError):
+            run_payload = None
+        try:
+            previous = json.loads(state.result_detail or "{}")
+        except (TypeError, ValueError):
+            previous = {}
+        state.run_payload = None
+        await session.commit()
+
+        dry_run = bool(run_payload and run_payload.get("dry_run", True))
+        candidate_ids: set[str] | None = None
+        if run_payload and not dry_run:
+            preview_token = str(run_payload.get("preview_token") or "")
+            expires_value = previous.get("preview_expires_at")
+            try:
+                expires_at = datetime.fromisoformat(str(expires_value))
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                expires_at = datetime.min.replace(tzinfo=timezone.utc)
+            if (
+                not preview_token
+                or preview_token != previous.get("preview_token")
+                or expires_at <= datetime.now(timezone.utc)
+                or previous.get("_config") != config_payload
+            ):
+                raise RuntimeError("清理预览已失效，请重新 dry-run")
+            candidate_ids = set(previous.get("_candidate_copy_ids") or [])
+
+        redis_client = None
+        try:
+            import redis.asyncio as redis_async
+
+            redis_client = redis_async.from_url(
+                settings.redis_url, decode_responses=True
+            )
+            await redis_client.ping()
+        except Exception:  # noqa: BLE001
+            redis_client = None
+        try:
+            result = await cleanup_quark_cache(
+                session,
+                adapter,
+                cache_root=settings.quark_cache_root,
+                config=config,
+                dry_run=dry_run,
+                candidate_copy_ids=candidate_ids,
+                redis=redis_client,
+            )
+        finally:
+            if redis_client is not None:
+                await redis_client.aclose()
+
+        stored = result.public_dict()
+        if dry_run:
+            stored.update(
+                {
+                    "preview_token": secrets.token_urlsafe(24),
+                    "preview_expires_at": (
+                        datetime.now(timezone.utc) + timedelta(minutes=30)
+                    ).isoformat(),
+                    "_candidate_copy_ids": [
+                        row.copy_id for row in result.candidate_rows
+                    ],
+                    "_config": config_payload,
+                }
+            )
+        state.result_detail = json.dumps(
+            stored, ensure_ascii=False, separators=(",", ":")
+        )
+        await session.commit()
+
+    return {
+        **result.public_dict(),
+        "completed": result.scanned,
+        "total": result.scanned,
+        "success": result.candidates if dry_run else result.deleted,
+        "failed": result.failed,
+        "phase": "dry-run 预览完成" if dry_run else "缓存清理完成",
+    }
+
+
 OPERATIONS: dict[str, Operation] = {
     "catalog_supplement": op_supplement,
     "catalog_metadata": op_catalog_metadata,
     "catalog_cleanup": op_catalog_cleanup,
     "search_index_prefetch": op_search_index,
     "tmdb_sync": op_tmdb_sync,
+    "quark_cache_cleanup": op_quark_cache_cleanup,
 }
 
 

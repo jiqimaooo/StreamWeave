@@ -18,7 +18,12 @@ from internal.db.models import (
     MediaType,
     SourceStatus,
 )
-from internal.discovery.tmdb import TMDBClient, apply_tmdb_details
+from internal.discovery.tmdb import (
+    TMDBClient,
+    clear_tmdb_metadata,
+    hydrate_tmdb_metadata,
+    tmdb_media_type,
+)
 
 
 @dataclass
@@ -45,8 +50,8 @@ async def _repair_tmdb_id(
     tmdb: TMDBClient,
     item: MediaItem,
 ) -> dict | None:
-    tmdb_media_type = "tv" if item.media_type == MediaType.anime else item.media_type.value
-    candidates = await tmdb.search(tmdb_media_type, item.title, item.year)
+    request_type = tmdb_media_type(item.media_type)
+    candidates = await tmdb.search(request_type, item.title, item.year)
     wanted = _title_key(item.title)
     exact = [
         row
@@ -73,7 +78,7 @@ async def _repair_tmdb_id(
         return None
     match = max(exact, key=lambda row: float(row.get("popularity") or 0))
     new_tmdb_id = str(match["id"])
-    details = await tmdb.details(tmdb_media_type, new_tmdb_id)
+    details = await tmdb.details(request_type, new_tmdb_id)
     targets = (
         await session.execute(
             select(CatalogTarget).where(
@@ -119,21 +124,28 @@ async def enrich_metadata_batch(
 ) -> MetadataEnrichmentResult:
     result = MetadataEnrichmentResult()
     details_by_key = await tmdb.details_many(
-        [(item.media_type.value, str(item.tmdb_id)) for item in items if item.tmdb_id],
+        [
+            (tmdb_media_type(item.media_type), str(item.tmdb_id))
+            for item in items
+            if item.tmdb_id
+        ],
         concurrency=8,
     )
     incomplete_ids: set[str] = set()
     for item in items:
-        key = (item.media_type.value, str(item.tmdb_id))
+        key = (tmdb_media_type(item.media_type), str(item.tmdb_id))
         details = details_by_key.get(key)
         if (
             isinstance(details, httpx.HTTPStatusError)
             and details.response.status_code == 404
         ):
+            old_tmdb_id = item.tmdb_id
             try:
                 details = await _repair_tmdb_id(session, tmdb, item)
             except Exception as exc:  # noqa: BLE001
                 details = exc
+            if details is not None and not isinstance(details, Exception) and item.tmdb_id != old_tmdb_id:
+                await clear_tmdb_metadata(session, item)
         if details is None:
             metadata = _metadata(item)
             metadata.update(
@@ -153,7 +165,10 @@ async def enrich_metadata_batch(
         if isinstance(details, Exception):
             result.errors.append(f"{item.title}: {details}")
             continue
-        apply_tmdb_details(item, details)
+        episode_errors = await hydrate_tmdb_metadata(
+            session, tmdb, item, details=details
+        )
+        result.errors.extend(f"{item.title}: {error}" for error in episode_errors)
         metadata = _metadata(item)
         if item.media_type in {MediaType.tv, MediaType.anime}:
             expected = int(metadata.get("expected_episode_count") or 0)

@@ -9,16 +9,35 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from internal.common.paths import clean_media_title
 from internal.config.settings import Settings
-from internal.db.models import MediaItem, MediaType
+from internal.db.models import (
+    MediaCredit,
+    MediaEpisode,
+    MediaItem,
+    MediaPerson,
+    MediaType,
+)
+
+
+FULL_METADATA_VERSION = 2
 
 
 def _key(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())
+
+
+def tmdb_media_type(value: MediaType | str) -> str:
+    """Map StreamWeave media categories to the two TMDB detail endpoints."""
+    raw = value.value if isinstance(value, MediaType) else str(value)
+    if raw in {MediaType.tv.value, MediaType.anime.value}:
+        return "tv"
+    if raw in {MediaType.movie.value, MediaType.documentary.value}:
+        return "movie"
+    raise ValueError(f"Unsupported media type: {raw}")
 
 
 REGION_BY_COUNTRY = {
@@ -134,6 +153,47 @@ def aired_episode_count(details: dict) -> int:
     return completed + current_episode
 
 
+def _parse_date(value: object) -> date | None:
+    try:
+        return date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _names(rows: list[dict], key: str = "name") -> list[str]:
+    return list(
+        dict.fromkeys(
+            str(row.get(key) or "").strip()
+            for row in rows
+            if str(row.get(key) or "").strip()
+        )
+    )
+
+
+def _certification(media_type: str, details: dict) -> str | None:
+    key = "release_dates" if media_type == "movie" else "content_ratings"
+    rows = (details.get(key) or {}).get("results") or []
+    for country in ("CN", "US", "HK", "TW"):
+        region = next((row for row in rows if row.get("iso_3166_1") == country), None)
+        if not region:
+            continue
+        if media_type == "movie":
+            values = region.get("release_dates") or []
+            value = next(
+                (
+                    str(row.get("certification") or "").strip()
+                    for row in values
+                    if str(row.get("certification") or "").strip()
+                ),
+                "",
+            )
+        else:
+            value = str(region.get("rating") or "").strip()
+        if value:
+            return value
+    return None
+
+
 def metadata_from_details(media_type: str, details: dict) -> dict:
     countries = [
         str(row.get("iso_3166_1") or "")
@@ -148,10 +208,31 @@ def metadata_from_details(media_type: str, details: dict) -> dict:
         (REGION_BY_COUNTRY[code] for code in countries if code in REGION_BY_COUNTRY),
         "其他",
     )
-    return {
+    metadata = {
         "country_codes": countries,
         "region": region,
         "metadata_hydrated": True,
+        "metadata_schema_version": FULL_METADATA_VERSION,
+        "keywords": [
+            str(row.get("name") or "").strip()
+            for row in (
+                (details.get("keywords") or {}).get(
+                    "keywords" if media_type == "movie" else "results"
+                )
+                or []
+            )
+            if str(row.get("name") or "").strip()
+        ],
+        "videos": [
+            {
+                "site": row.get("site"),
+                "key": row.get("key"),
+                "type": row.get("type"),
+                "name": row.get("name"),
+            }
+            for row in ((details.get("videos") or {}).get("results") or [])
+            if row.get("key")
+        ],
         **(
             {
                 "expected_episode_count": aired_episode_count(details),
@@ -165,10 +246,11 @@ def metadata_from_details(media_type: str, details: dict) -> dict:
             else {}
         ),
     }
+    return metadata
 
 
 def apply_tmdb_details(item: MediaItem, details: dict) -> None:
-    media_type = "tv" if item.media_type == MediaType.anime else item.media_type.value
+    media_type = tmdb_media_type(item.media_type)
     previous_artwork = (item.poster_path, item.backdrop_path)
     item.title = (
         details.get("title")
@@ -181,6 +263,58 @@ def apply_tmdb_details(item: MediaItem, details: dict) -> None:
         or item.original_title
     )
     item.overview = details.get("overview") or item.overview
+    item.tagline = str(details.get("tagline") or "").strip() or None
+    item.premiere_date = _parse_date(
+        details.get("release_date") or details.get("first_air_date")
+    )
+    if item.premiere_date:
+        item.year = item.premiere_date.year
+    item.genres = json.dumps(
+        _names(details.get("genres") or []),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    country_rows = details.get("production_countries") or []
+    country_names = _names(country_rows)
+    if media_type == "tv" and not country_names:
+        country_names = [
+            str(code) for code in (details.get("origin_country") or []) if code
+        ]
+    item.countries = json.dumps(
+        country_names, ensure_ascii=False, separators=(",", ":")
+    )
+    item.studios = json.dumps(
+        _names(details.get("production_companies") or []),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    item.rating = (
+        float(details["vote_average"])
+        if details.get("vote_average") is not None
+        else None
+    )
+    item.vote_count = (
+        int(details["vote_count"])
+        if details.get("vote_count") is not None
+        else None
+    )
+    runtimes = [
+        int(value)
+        for value in (details.get("episode_run_time") or [])
+        if int(value or 0) > 0
+    ]
+    runtime = int(details.get("runtime") or 0) or (runtimes[0] if runtimes else 0)
+    item.runtime_minutes = runtime or None
+    item.certification = _certification(media_type, details)
+    item.original_language = str(details.get("original_language") or "").strip() or None
+    external_ids = {
+        str(key): value
+        for key, value in (details.get("external_ids") or {}).items()
+        if value not in (None, "")
+    }
+    item.external_ids = json.dumps(
+        external_ids, ensure_ascii=False, separators=(",", ":")
+    )
     item.poster_path = tmdb_image_url(details.get("poster_path")) or item.poster_path
     item.backdrop_path = (
         tmdb_image_url(details.get("backdrop_path")) or item.backdrop_path
@@ -196,6 +330,262 @@ def apply_tmdb_details(item: MediaItem, details: dict) -> None:
     if previous_artwork != (item.poster_path, item.backdrop_path):
         raw_meta["artwork_cached"] = False
     item.extra_meta = json.dumps(raw_meta, ensure_ascii=False, separators=(",", ":"))
+
+
+def _person_payload(raw: dict) -> tuple[str, str, str | None, str | None] | None:
+    person_id = raw.get("id")
+    name = str(raw.get("name") or "").strip()
+    if person_id is None or not name:
+        return None
+    return (
+        str(person_id),
+        name,
+        str(raw.get("original_name") or "").strip() or None,
+        str(raw.get("profile_path") or "").strip() or None,
+    )
+
+
+async def _replace_credits(
+    session: AsyncSession,
+    *,
+    owner: MediaItem | MediaEpisode,
+    rows: list[tuple[dict, str, str | None, int]],
+) -> None:
+    if isinstance(owner, MediaItem):
+        owner_filter = MediaCredit.media_item_id == owner.id
+        owner_values = {"media_item_id": owner.id, "episode_id": None}
+    else:
+        owner_filter = MediaCredit.episode_id == owner.id
+        owner_values = {"media_item_id": None, "episode_id": owner.id}
+
+    seen: set[tuple[str, str, str | None]] = set()
+    normalized: list[tuple[str, str, str | None, int, str, str | None, str | None]] = []
+    for raw, credit_type, role_name, order in rows:
+        person_payload = _person_payload(raw)
+        if person_payload is None:
+            continue
+        person_id, name, original_name, profile_path = person_payload
+        dedupe_key = (person_id, credit_type, role_name)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        normalized.append(
+            (
+                person_id,
+                credit_type,
+                role_name,
+                order,
+                name,
+                original_name,
+                profile_path,
+            )
+        )
+
+    existing = (
+        await session.execute(
+            select(MediaCredit, MediaPerson)
+            .join(MediaPerson, MediaPerson.tmdb_id == MediaCredit.person_id)
+            .where(owner_filter)
+        )
+    ).all()
+    existing_signature = sorted(
+        (
+            credit.person_id,
+            credit.credit_type,
+            credit.role_name,
+            credit.display_order,
+            person.name,
+            person.original_name,
+            person.profile_path,
+        )
+        for credit, person in existing
+    )
+    if existing_signature == sorted(normalized):
+        return
+
+    await session.execute(delete(MediaCredit).where(owner_filter))
+    for (
+        person_id,
+        credit_type,
+        role_name,
+        order,
+        name,
+        original_name,
+        profile_path,
+    ) in normalized:
+        person = await session.get(MediaPerson, person_id)
+        if person is None:
+            person = MediaPerson(tmdb_id=person_id, name=name)
+            session.add(person)
+        person.name = name
+        person.original_name = original_name
+        person.profile_path = profile_path
+        session.add(
+            MediaCredit(
+                **owner_values,
+                person_id=person_id,
+                credit_type=credit_type,
+                role_name=role_name,
+                display_order=order,
+            )
+        )
+    await session.flush()
+
+
+def _item_credit_rows(details: dict) -> list[tuple[dict, str, str | None, int]]:
+    credits = details.get("credits") or {}
+    rows = [
+        (raw, "cast", str(raw.get("character") or "").strip() or None, index)
+        for index, raw in enumerate(credits.get("cast") or [])
+    ]
+    for index, raw in enumerate(credits.get("crew") or []):
+        job = str(raw.get("job") or "")
+        if job == "Director":
+            rows.append((raw, "director", None, index))
+        elif raw.get("department") == "Writing" or job in {
+            "Writer",
+            "Screenplay",
+            "Teleplay",
+            "Story",
+        }:
+            rows.append((raw, "writer", job, index))
+    rows.extend(
+        (raw, "writer", "Creator", index)
+        for index, raw in enumerate(details.get("created_by") or [])
+    )
+    return rows
+
+
+def _episode_credit_rows(details: dict) -> list[tuple[dict, str, str | None, int]]:
+    rows = [
+        (raw, "guest", str(raw.get("character") or "").strip() or None, index)
+        for index, raw in enumerate(details.get("guest_stars") or [])
+    ]
+    for index, raw in enumerate(details.get("crew") or []):
+        job = str(raw.get("job") or "")
+        if job == "Director":
+            rows.append((raw, "director", None, index))
+        elif raw.get("department") == "Writing" or job in {
+            "Writer",
+            "Screenplay",
+            "Teleplay",
+            "Story",
+        }:
+            rows.append((raw, "writer", job, index))
+    return rows
+
+
+async def persist_tmdb_metadata(
+    session: AsyncSession,
+    item: MediaItem,
+    details: dict,
+) -> None:
+    """Persist the complete reusable item metadata and structured credits."""
+    apply_tmdb_details(item, details)
+    await _replace_credits(session, owner=item, rows=_item_credit_rows(details))
+
+
+async def persist_episode_metadata(
+    session: AsyncSession,
+    episode: MediaEpisode,
+    details: dict,
+) -> None:
+    """Persist localized episode metadata and episode-scoped credits."""
+    episode.title = details.get("name") or episode.title
+    episode.overview = details.get("overview") or episode.overview
+    episode.air_date = _parse_date(details.get("air_date"))
+    episode.runtime_minutes = int(details.get("runtime") or 0) or None
+    episode.rating = (
+        float(details["vote_average"])
+        if details.get("vote_average") is not None
+        else None
+    )
+    episode.vote_count = (
+        int(details["vote_count"])
+        if details.get("vote_count") is not None
+        else None
+    )
+    episode.still_path = details.get("still_path") or None
+    episode.tmdb_id = str(details["id"]) if details.get("id") else None
+    await _replace_credits(
+        session, owner=episode, rows=_episode_credit_rows(details)
+    )
+
+
+async def clear_episode_metadata(
+    session: AsyncSession,
+    item: MediaItem,
+) -> None:
+    """Remove episode metadata tied to an obsolete series match."""
+    episodes = list(
+        (
+            await session.execute(
+                select(MediaEpisode).where(MediaEpisode.media_item_id == item.id)
+            )
+        ).scalars()
+    )
+    episode_ids = [episode.id for episode in episodes]
+    if episode_ids:
+        await session.execute(
+            delete(MediaCredit).where(MediaCredit.episode_id.in_(episode_ids))
+        )
+    for episode in episodes:
+        episode.title = None
+        episode.overview = None
+        episode.air_date = None
+        episode.runtime_minutes = None
+        episode.rating = None
+        episode.vote_count = None
+        episode.still_path = None
+        episode.tmdb_id = None
+    await session.flush()
+
+
+async def clear_tmdb_metadata(session: AsyncSession, item: MediaItem) -> None:
+    """Clear fields owned by an obsolete TMDB match while preserving local policy."""
+    await session.execute(
+        delete(MediaCredit).where(MediaCredit.media_item_id == item.id)
+    )
+    for field in (
+        "original_title",
+        "overview",
+        "tagline",
+        "premiere_date",
+        "genres",
+        "countries",
+        "studios",
+        "rating",
+        "vote_count",
+        "runtime_minutes",
+        "certification",
+        "original_language",
+        "external_ids",
+        "poster_path",
+        "backdrop_path",
+    ):
+        setattr(item, field, None)
+    try:
+        metadata = json.loads(item.extra_meta or "{}")
+    except (TypeError, ValueError):
+        metadata = {}
+    for key in (
+        "country_codes",
+        "region",
+        "metadata_hydrated",
+        "metadata_schema_version",
+        "metadata_unavailable",
+        "keywords",
+        "videos",
+        "expected_episode_count",
+        "season_episode_counts",
+        "series_status",
+        "episode_metadata_schema_version",
+    ):
+        metadata.pop(key, None)
+    item.extra_meta = json.dumps(
+        metadata, ensure_ascii=False, separators=(",", ":")
+    )
+    await clear_episode_metadata(session, item)
 
 
 @dataclass
@@ -214,6 +604,14 @@ class TMDBClient:
     @property
     def configured(self) -> bool:
         return bool(self.settings.tmdb_read_access_token or self.settings.tmdb_api_key)
+
+    @staticmethod
+    def _append_to_response(media_type: str) -> str:
+        if media_type == "movie":
+            return "credits,external_ids,release_dates,keywords,videos"
+        if media_type == "tv":
+            return "credits,external_ids,content_ratings,keywords,videos"
+        raise ValueError("media_type must be movie or tv")
 
     def _movie_is_available(self, release_date: str, *, today: date | None = None) -> bool:
         """Exclude unreleased and current theatrical-window movies."""
@@ -311,7 +709,10 @@ class TMDBClient:
         headers = {}
         if self.settings.tmdb_read_access_token:
             headers["Authorization"] = f"Bearer {self.settings.tmdb_read_access_token}"
-        params = {"language": self.settings.tmdb_language}
+        params = {
+            "language": self.settings.tmdb_language,
+            "append_to_response": self._append_to_response(media_type),
+        }
         if self.settings.tmdb_api_key:
             params["api_key"] = self.settings.tmdb_api_key
         async with httpx.AsyncClient(
@@ -400,9 +801,17 @@ class TMDBClient:
             async def fetch(media_type: str, tmdb_id: str) -> None:
                 key = (media_type, tmdb_id)
                 try:
+                    request_media_type = tmdb_media_type(media_type)
+                    request_params = {
+                        **params,
+                        "append_to_response": self._append_to_response(
+                            request_media_type
+                        ),
+                    }
                     async with semaphore:
                         response = await client.get(
-                            f"/{media_type}/{tmdb_id}", params=params
+                            f"/{request_media_type}/{tmdb_id}",
+                            params=request_params,
                         )
                     response.raise_for_status()
                     details = response.json()
@@ -410,11 +819,11 @@ class TMDBClient:
                         self.settings.tmdb_language.lower() != "en-us"
                         and needs_language_fallback(details)
                     ):
-                        fallback_params = {**params, "language": "en-US"}
+                        fallback_params = {**request_params, "language": "en-US"}
                         try:
                             async with semaphore:
                                 fallback = await client.get(
-                                    f"/{media_type}/{tmdb_id}",
+                                    f"/{request_media_type}/{tmdb_id}",
                                     params=fallback_params,
                                 )
                             fallback.raise_for_status()
@@ -429,6 +838,87 @@ class TMDBClient:
 
             await asyncio.gather(*(fetch(*row) for row in rows))
         return results
+
+
+async def persist_existing_episode_metadata(
+    session: AsyncSession,
+    client: TMDBClient,
+    item: MediaItem,
+) -> list[str]:
+    """Fetch and persist metadata for every episode already owned by an item."""
+    if tmdb_media_type(item.media_type) != "tv" or not item.tmdb_id:
+        return []
+
+    episodes = list(
+        (
+            await session.execute(
+                select(MediaEpisode)
+                .where(MediaEpisode.media_item_id == item.id)
+                .order_by(
+                    MediaEpisode.season_number,
+                    MediaEpisode.episode_number,
+                )
+            )
+        ).scalars()
+    )
+    by_season: dict[int, list[MediaEpisode]] = {}
+    for episode in episodes:
+        by_season.setdefault(episode.season_number, []).append(episode)
+
+    errors: list[str] = []
+    for season_number, season_episodes in by_season.items():
+        try:
+            season_details = await client.season_details(
+                str(item.tmdb_id), season_number
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"S{season_number:02d}: {exc}")
+            continue
+        details_by_number = {
+            int(raw.get("episode_number") or 0): raw
+            for raw in (season_details.get("episodes") or [])
+            if int(raw.get("episode_number") or 0) > 0
+        }
+        for episode in season_episodes:
+            details = details_by_number.get(episode.episode_number)
+            if details is None:
+                errors.append(
+                    f"S{season_number:02d}E{episode.episode_number:02d}: "
+                    "TMDB metadata unavailable"
+                )
+                continue
+            await persist_episode_metadata(session, episode, details)
+
+    try:
+        metadata = json.loads(item.extra_meta or "{}")
+    except (TypeError, ValueError):
+        metadata = {}
+    if errors:
+        metadata.pop("episode_metadata_schema_version", None)
+    else:
+        metadata["episode_metadata_schema_version"] = FULL_METADATA_VERSION
+    item.extra_meta = json.dumps(
+        metadata, ensure_ascii=False, separators=(",", ":")
+    )
+    await session.flush()
+    return errors
+
+
+async def hydrate_tmdb_metadata(
+    session: AsyncSession,
+    client: TMDBClient,
+    item: MediaItem,
+    *,
+    details: dict | None = None,
+) -> list[str]:
+    """Apply one reusable full-metadata workflow to item and episode records."""
+    if not item.tmdb_id:
+        raise ValueError("Media item has no TMDB ID")
+    resolved = details or await client.details(
+        tmdb_media_type(item.media_type), str(item.tmdb_id)
+    )
+    await persist_tmdb_metadata(session, item, resolved)
+    return await persist_existing_episode_metadata(session, client, item)
 
 
 async def match_trending_catalog(
@@ -460,6 +950,7 @@ async def match_trending_catalog(
         item.year = row.get("year") or item.year
         item.overview = row.get("overview") or item.overview
         item.media_type = MediaType(row["media_type"])
+        await hydrate_tmdb_metadata(session, client, item)
         result.matched += 1
     await session.flush()
     return result

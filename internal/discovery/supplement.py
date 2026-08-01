@@ -36,7 +36,8 @@ from internal.discovery.tmdb import (
     TMDBClient,
     aired_episode_count,
     aired_episode_limits,
-    apply_tmdb_details,
+    hydrate_tmdb_metadata,
+    tmdb_media_type,
 )
 from internal.failures.registry import FailureRegistry
 from internal.discovery.search_index import (
@@ -428,10 +429,8 @@ async def _search_and_verify_target(
         try:
             if not tmdb.configured:
                 return TargetSearchOutcome(target=target, deferred=True)
-            tmdb_media_type = (
-                "tv" if target.media_type == MediaType.anime else target.media_type.value
-            )
-            details = await tmdb.details(tmdb_media_type, target.tmdb_id)
+            request_type = tmdb_media_type(target.media_type)
+            details = await tmdb.details(request_type, target.tmdb_id)
             if target.media_type == MediaType.movie and not tmdb._movie_is_available(
                 str(details.get("release_date") or ""), today=date.today()
             ):
@@ -787,8 +786,6 @@ async def supplement_catalog(
                 )
                 session.add(item)
                 await session.flush()
-            if outcome.tmdb_details:
-                apply_tmdb_details(item, outcome.tmdb_details)
             existing_candidate_source = (
                 await session.execute(
                     select(MediaSource)
@@ -845,6 +842,11 @@ async def supplement_catalog(
                     media_source,
                     videos,
                 )
+            if outcome.tmdb_details:
+                episode_errors = await hydrate_tmdb_metadata(
+                    session, tmdb, item, details=outcome.tmdb_details
+                )
+                result.errors.extend(episode_errors)
             try:
                 item_metadata = json.loads(item.extra_meta or "{}")
             except (TypeError, ValueError):

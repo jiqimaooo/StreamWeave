@@ -6,13 +6,16 @@ from typing import Optional, List
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
+    Date,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -95,6 +98,17 @@ class MediaItem(Base):
     original_title: Mapped[Optional[str]] = mapped_column(String(512))
     year: Mapped[Optional[int]] = mapped_column(Integer)
     overview: Mapped[Optional[str]] = mapped_column(Text)
+    tagline: Mapped[Optional[str]] = mapped_column(Text)
+    premiere_date: Mapped[Optional[date]] = mapped_column(Date)
+    genres: Mapped[Optional[str]] = mapped_column(Text)  # JSON list
+    countries: Mapped[Optional[str]] = mapped_column(Text)  # JSON list
+    studios: Mapped[Optional[str]] = mapped_column(Text)  # JSON list
+    rating: Mapped[Optional[float]] = mapped_column(Float)
+    vote_count: Mapped[Optional[int]] = mapped_column(Integer)
+    runtime_minutes: Mapped[Optional[int]] = mapped_column(Integer)
+    certification: Mapped[Optional[str]] = mapped_column(String(64))
+    original_language: Mapped[Optional[str]] = mapped_column(String(16))
+    external_ids: Mapped[Optional[str]] = mapped_column(Text)  # JSON object
     poster_path: Mapped[Optional[str]] = mapped_column(String(1024))
     backdrop_path: Mapped[Optional[str]] = mapped_column(String(1024))
     tmdb_id: Mapped[Optional[str]] = mapped_column(String(64))
@@ -112,6 +126,9 @@ class MediaItem(Base):
 
     episodes: Mapped[List[MediaEpisode]] = relationship(back_populates="media_item")
     files: Mapped[List[MediaFile]] = relationship(back_populates="media_item")
+    credits: Mapped[List[MediaCredit]] = relationship(
+        back_populates="media_item", cascade="all, delete-orphan"
+    )
 
 
 class CatalogTarget(Base):
@@ -294,9 +311,70 @@ class MediaEpisode(Base):
     episode_number: Mapped[int] = mapped_column(Integer, nullable=False)
     title: Mapped[Optional[str]] = mapped_column(String(512))
     overview: Mapped[Optional[str]] = mapped_column(Text)
+    air_date: Mapped[Optional[date]] = mapped_column(Date)
+    runtime_minutes: Mapped[Optional[int]] = mapped_column(Integer)
+    rating: Mapped[Optional[float]] = mapped_column(Float)
+    vote_count: Mapped[Optional[int]] = mapped_column(Integer)
+    still_path: Mapped[Optional[str]] = mapped_column(String(1024))
+    tmdb_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
 
     media_item: Mapped[MediaItem] = relationship(back_populates="episodes")
     files: Mapped[List[MediaFile]] = relationship(back_populates="episode")
+    credits: Mapped[List[MediaCredit]] = relationship(
+        back_populates="episode", cascade="all, delete-orphan"
+    )
+
+
+class MediaPerson(Base):
+    """A TMDB person reused by item- and episode-level credits."""
+
+    __tablename__ = "media_people"
+
+    tmdb_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(512), nullable=False)
+    original_name: Mapped[Optional[str]] = mapped_column(String(512))
+    profile_path: Mapped[Optional[str]] = mapped_column(String(1024))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    credits: Mapped[List[MediaCredit]] = relationship(back_populates="person")
+
+
+class MediaCredit(Base):
+    """A cast/crew association owned by exactly one item or episode."""
+
+    __tablename__ = "media_credits"
+    __table_args__ = (
+        CheckConstraint(
+            "(media_item_id IS NOT NULL AND episode_id IS NULL) OR "
+            "(media_item_id IS NULL AND episode_id IS NOT NULL)",
+            name="ck_media_credit_single_owner",
+        ),
+        Index("ix_media_credit_item_type", "media_item_id", "credit_type"),
+        Index("ix_media_credit_episode_type", "episode_id", "credit_type"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    media_item_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("media_items.id", ondelete="CASCADE"), index=True
+    )
+    episode_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("media_episodes.id", ondelete="CASCADE"), index=True
+    )
+    person_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("media_people.tmdb_id", ondelete="CASCADE"), index=True
+    )
+    credit_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    role_name: Mapped[Optional[str]] = mapped_column(String(512))
+    display_order: Mapped[int] = mapped_column(Integer, default=0)
+
+    media_item: Mapped[Optional[MediaItem]] = relationship(back_populates="credits")
+    episode: Mapped[Optional[MediaEpisode]] = relationship(back_populates="credits")
+    person: Mapped[MediaPerson] = relationship(back_populates="credits")
 
 
 class MediaFile(Base):
@@ -462,6 +540,9 @@ class TaskState(Base):
     rate_per_hour: Mapped[Optional[int]] = mapped_column(Integer)
     eta_seconds: Mapped[Optional[int]] = mapped_column(Integer)
     rate_samples: Mapped[Optional[str]] = mapped_column(Text)
+    task_config: Mapped[Optional[str]] = mapped_column(Text)
+    result_detail: Mapped[Optional[str]] = mapped_column(Text)
+    run_payload: Mapped[Optional[str]] = mapped_column(Text)
     paused: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     run_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     retry_requested: Mapped[bool] = mapped_column(Boolean, default=False)

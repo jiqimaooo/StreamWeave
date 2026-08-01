@@ -104,12 +104,48 @@ async def init_db() -> None:
                     else "DATETIME",
                     "cron_expression": "VARCHAR(128)",
                     "cancel_requested": "BOOLEAN NOT NULL DEFAULT FALSE",
+                    "task_config": "TEXT",
+                    "result_detail": "TEXT",
+                    "run_payload": "TEXT",
                 },
             )
             await _ensure_columns(
                 conn,
                 "search_source_channels",
                 {"last_message_id": "BIGINT"},
+            )
+            await _ensure_columns(
+                conn,
+                "media_items",
+                {
+                    "tagline": "TEXT",
+                    "premiere_date": "DATE",
+                    "genres": "TEXT",
+                    "countries": "TEXT",
+                    "studios": "TEXT",
+                    "rating": "DOUBLE PRECISION"
+                    if conn.dialect.name == "postgresql"
+                    else "REAL",
+                    "vote_count": "INTEGER",
+                    "runtime_minutes": "INTEGER",
+                    "certification": "VARCHAR(64)",
+                    "original_language": "VARCHAR(16)",
+                    "external_ids": "TEXT",
+                },
+            )
+            await _ensure_columns(
+                conn,
+                "media_episodes",
+                {
+                    "air_date": "DATE",
+                    "runtime_minutes": "INTEGER",
+                    "rating": "DOUBLE PRECISION"
+                    if conn.dialect.name == "postgresql"
+                    else "REAL",
+                    "vote_count": "INTEGER",
+                    "still_path": "VARCHAR(1024)",
+                    "tmdb_id": "VARCHAR(64)",
+                },
             )
         if conn.dialect.name == "postgresql":
             source_rank_exists = await conn.scalar(
@@ -156,6 +192,12 @@ async def init_db() -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_search_index_entry_id "
                     "ON search_index_terms (entry_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_media_episodes_tmdb_id "
+                    "ON media_episodes (tmdb_id)"
                 )
             )
 

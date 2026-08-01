@@ -21,6 +21,15 @@ type Task = {
   description: string; enabled: boolean; schedule_type: ScheduleType;
   schedule_start_at?: string | null; cron_expression?: string | null; timezone: string;
   catalog?: { total: number; matched: number; pending: number; not_found: number; processed: number; ready: number; unresolved_shares: number; waiting_retry: number };
+  cache_cleanup?: {
+    config: { mode: "time" | "after_playback"; retention_hours: 24 | 72 | 168 | 720; playback_grace_hours: number };
+    result?: {
+      dry_run: boolean; scanned: number; candidates: number; deleted: number; skipped: number; failed: number;
+      skip_reasons: Record<string, number>; failure_reasons?: Record<string, number>;
+      estimated_release_bytes: number; actual_release_bytes: number; cache_root: string; generated_at: string;
+      preview_token?: string; preview_expires_at?: string;
+    } | null;
+  } | null;
 };
 
 type ScheduleType = "daily" | "weekly" | "monthly" | "cron";
@@ -86,19 +95,49 @@ function TaskCard({ task }: { task: Task }) {
   const toggle = useMutation({
     mutationFn: (nextEnabled: boolean) => api(`/api/v1/tasks/${task.key}/schedule`, {
       method: "PATCH",
-      body: JSON.stringify({ enabled: nextEnabled }),
+      body: JSON.stringify({
+        enabled: nextEnabled,
+        ...(task.key === "quark_cache_cleanup" && nextEnabled ? { confirm_destructive: true } : {}),
+      }),
     }),
     onError: () => setEnabled(task.enabled),
     onSettled: () => client.invalidateQueries({ queryKey: ["tasks"] }),
   });
+  const confirmCleanup = useMutation({
+    mutationFn: (previewToken: string) => api<Task>("/api/v1/tasks/quark_cache_cleanup/cache-cleanup/confirm", {
+      method: "POST",
+      body: JSON.stringify({ preview_token: previewToken }),
+    }),
+    onSuccess: (updated: Task) => {
+      client.setQueryData<Task[]>(["tasks"], (current) =>
+        current?.map((row) => row.key === updated.key ? updated : row),
+      );
+      client.invalidateQueries({ queryKey: ["tasks"] });
+    },
+  });
+  const [confirmingCleanup, setConfirmingCleanup] = useState(false);
 
   const active = task.status === "queued" || task.status === "running";
   const stopping = active && task.stop_requested;
   const cleanup = task.key === "catalog_cleanup";
-  const interactionError = toggle.error || command.error;
+  const quarkCleanup = task.key === "quark_cache_cleanup";
+  const cleanupResult = task.cache_cleanup?.result;
+  const previewReady = Boolean(
+    quarkCleanup
+    && cleanupResult?.dry_run
+    && cleanupResult.preview_token
+    && cleanupResult.candidates > 0
+    && (!cleanupResult.preview_expires_at || new Date(cleanupResult.preview_expires_at).getTime() > Date.now())
+  );
+  const interactionError = toggle.error || command.error || confirmCleanup.error;
 
   const changeEnabled = () => {
     const nextEnabled = !enabled;
+    if (
+      quarkCleanup
+      && nextEnabled
+      && !window.confirm("启用后，计划任务会按当前规则实际删除夸克缓存副本。确认启用吗？")
+    ) return;
     setEnabled(nextEnabled);
     toggle.mutate(nextEnabled);
   };
@@ -167,12 +206,24 @@ function TaskCard({ task }: { task: Task }) {
           <ProgressLine label="本次任务进度" completed={task.completed} total={task.total} color="bg-blue-600" />
         )}
         <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-2xs text-slate-500">
-          {!cleanup && <span className="text-emerald-700">成功 {task.success_count.toLocaleString()}</span>}
-          {!cleanup && <span className="text-red-600">失败 {task.failure_count.toLocaleString()}</span>}
-          {!cleanup && <span>剩余 {formatDuration(task.eta_seconds)}</span>}
+          {!cleanup && !quarkCleanup && <span className="text-emerald-700">成功 {task.success_count.toLocaleString()}</span>}
+          {!cleanup && !quarkCleanup && <span className="text-red-600">失败 {task.failure_count.toLocaleString()}</span>}
+          {!cleanup && !quarkCleanup && <span>剩余 {formatDuration(task.eta_seconds)}</span>}
           {cleanup && <span>已清理 {task.success_count.toLocaleString()}</span>}
           {cleanup && <span className="text-red-600">失败 {task.failure_count.toLocaleString()}</span>}
+          {quarkCleanup && <span>扫描 {(cleanupResult?.scanned || 0).toLocaleString()}</span>}
+          {quarkCleanup && <span className="text-amber-700">候选 {(cleanupResult?.candidates || 0).toLocaleString()}</span>}
+          {quarkCleanup && <span className="text-emerald-700">删除 {(cleanupResult?.deleted || 0).toLocaleString()}</span>}
+          {quarkCleanup && <span className="text-red-600">失败 {(cleanupResult?.failed || 0).toLocaleString()}</span>}
         </div>
+        {quarkCleanup && cleanupResult && (
+          <div className="mt-2 flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 text-2xs text-slate-600">
+            <span>{cleanupResult.dry_run ? "预计释放" : "实际释放"}</span>
+            <span className="font-medium tabular-nums text-slate-800">
+              {formatBytes(cleanupResult.dry_run ? cleanupResult.estimated_release_bytes : cleanupResult.actual_release_bytes)}
+            </span>
+          </div>
+        )}
         {task.catalog && (
           <div className="mt-2 grid grid-cols-4 gap-2 rounded-lg bg-slate-50 px-3 py-2 text-center text-2xs text-slate-600">
             <span>匹配 {task.catalog.matched.toLocaleString()}</span>
@@ -204,20 +255,39 @@ function TaskCard({ task }: { task: Task }) {
             <EditIcon />
             编辑
           </Button>
-          <Button
-            variant={active ? "danger" : "primary"}
-            disabled={command.isPending || stopping}
-            onClick={() => command.mutate(active ? "stop" : task.status === "failed" ? "retry" : "run")}
-          >
-            {command.isPending
-              ? active ? "正在停止…" : "提交中…"
-              : stopping ? "正在停止…"
-              : active ? "停止执行"
-              : task.status === "failed" ? "重试" : "立即运行"}
-          </Button>
+          <div className="flex items-center gap-2">
+            {previewReady && !active && (
+              <Button variant="danger" disabled={confirmCleanup.isPending} onClick={() => setConfirmingCleanup(true)}>
+                确认删除
+              </Button>
+            )}
+            <Button
+              variant={active ? "danger" : "primary"}
+              disabled={command.isPending || stopping || confirmCleanup.isPending}
+              onClick={() => command.mutate(active ? "stop" : task.status === "failed" ? "retry" : "run")}
+            >
+              {command.isPending
+                ? active ? "正在停止…" : "提交中…"
+                : stopping ? "正在停止…"
+                : active ? "停止执行"
+                : task.status === "failed" ? "重试" : quarkCleanup ? "立即预览" : "立即运行"}
+            </Button>
+          </div>
         </div>
       </div>
       {editing && <TaskScheduleDialog task={task} onClose={() => setEditing(false)} />}
+      {confirmingCleanup && cleanupResult?.preview_token && (
+        <CacheCleanupConfirmDialog
+          candidates={cleanupResult.candidates}
+          bytes={cleanupResult.estimated_release_bytes}
+          pending={confirmCleanup.isPending}
+          error={confirmCleanup.error as Error | null}
+          onClose={() => setConfirmingCleanup(false)}
+          onConfirm={() => confirmCleanup.mutate(cleanupResult.preview_token!, {
+            onSuccess: () => setConfirmingCleanup(false),
+          })}
+        />
+      )}
     </article>
   );
 }
@@ -231,6 +301,15 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
   });
   const startAt = startAtParts.date && startAtParts.time ? `${startAtParts.date}T${startAtParts.time}` : "";
   const [cronExpression, setCronExpression] = useState(task.cron_expression || "");
+  const [cleanupMode, setCleanupMode] = useState<"time" | "after_playback">(
+    task.cache_cleanup?.config.mode || "time",
+  );
+  const [retentionHours, setRetentionHours] = useState<24 | 72 | 168 | 720>(
+    task.cache_cleanup?.config.retention_hours || 72,
+  );
+  const [graceHours, setGraceHours] = useState(
+    task.cache_cleanup?.config.playback_grace_hours || 2,
+  );
   const cronValid = scheduleType !== "cron" || cronExpression.trim().split(/\s+/).length === 5;
   const formValid = Boolean(startAt) && cronValid;
 
@@ -248,14 +327,26 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
   }, [onClose]);
 
   const save = useMutation({
-    mutationFn: () => api(`/api/v1/tasks/${task.key}/schedule`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        schedule_type: scheduleType,
-        schedule_start_at: toShanghaiIso(startAt),
-        cron_expression: scheduleType === "cron" ? cronExpression.trim().replace(/\s+/g, " ") : null,
-      }),
-    }),
+    mutationFn: async () => {
+      if (task.key === "quark_cache_cleanup") {
+        await api("/api/v1/tasks/quark_cache_cleanup/cache-cleanup/config", {
+          method: "PATCH",
+          body: JSON.stringify({
+            mode: cleanupMode,
+            retention_hours: retentionHours,
+            playback_grace_hours: graceHours,
+          }),
+        });
+      }
+      return api(`/api/v1/tasks/${task.key}/schedule`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          schedule_type: scheduleType,
+          schedule_start_at: toShanghaiIso(startAt),
+          cron_expression: scheduleType === "cron" ? cronExpression.trim().replace(/\s+/g, " ") : null,
+        }),
+      });
+    },
     onSuccess: async () => {
       await client.invalidateQueries({ queryKey: ["tasks"] });
       onClose();
@@ -294,6 +385,62 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
         </div>
 
         <div className="space-y-5 px-5 py-5">
+          {task.key === "quark_cache_cleanup" && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="text-sm font-medium text-slate-800">清理规则</div>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                {([[
+                  "time", "按时间清理",
+                ], [
+                  "after_playback", "播放后清理",
+                ]] as Array<["time" | "after_playback", string]>).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={cleanupMode === value}
+                    onClick={() => setCleanupMode(value)}
+                    className={`min-h-11 cursor-pointer rounded-xl border px-3 text-sm font-medium transition ${
+                      cleanupMode === value
+                        ? "border-blue-500 bg-blue-50 text-blue-700"
+                        : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {cleanupMode === "time" ? (
+                <label className="mt-3 block text-xs text-slate-500">
+                  保留时间
+                  <select
+                    value={retentionHours}
+                    onChange={(event) => setRetentionHours(Number(event.target.value) as 24 | 72 | 168 | 720)}
+                    className="mt-1.5 min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                  >
+                    <option value={24}>24 小时</option>
+                    <option value={72}>72 小时</option>
+                    <option value={168}>7 天</option>
+                    <option value={720}>30 天</option>
+                  </select>
+                </label>
+              ) : (
+                <label className="mt-3 block text-xs text-slate-500">
+                  最后播放后的宽限时间（小时）
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={graceHours}
+                    onChange={(event) => setGraceHours(Math.max(1, Math.min(168, Number(event.target.value) || 1)))}
+                    className="mt-1.5 min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                  />
+                </label>
+              )}
+              <p className="mt-2 text-2xs leading-4 text-slate-500">
+                只处理当前缓存根目录内、且没有正在转存的个人缓存副本。
+              </p>
+            </div>
+          )}
           <div>
             <div className="text-sm font-medium text-slate-800">起始日期与时间</div>
             <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_10rem]">
@@ -384,6 +531,44 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
           <Button disabled={!formValid || save.isPending} onClick={() => save.mutate()}>
             {save.isPending ? "保存中…" : "保存计划"}
           </Button>
+        </div>
+      </section>
+    </div>,
+    document.body,
+  );
+}
+
+function CacheCleanupConfirmDialog({
+  candidates,
+  bytes,
+  pending,
+  error,
+  onClose,
+  onConfirm,
+}: {
+  candidates: number;
+  bytes: number;
+  pending: boolean;
+  error: Error | null;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-end justify-center bg-slate-950/40 p-0 backdrop-blur-[2px] sm:items-center sm:p-6" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section role="alertdialog" aria-modal="true" aria-labelledby="cache-cleanup-confirm-title" className="w-full rounded-t-2xl bg-white shadow-2xl sm:max-w-md sm:rounded-2xl">
+        <div className="px-5 py-5">
+          <div className="grid size-10 place-items-center rounded-full bg-red-50 text-red-600">
+            <span aria-hidden="true" className="text-xl font-semibold">!</span>
+          </div>
+          <h3 id="cache-cleanup-confirm-title" className="mt-4 text-lg font-semibold tracking-tight text-slate-950">确认删除本次缓存候选？</h3>
+          <p className="mt-2 text-sm leading-6 text-slate-600">
+            将重新校验并删除 dry-run 中的 {candidates.toLocaleString()} 个夸克个人缓存副本，预计释放 {formatBytes(bytes)}。STRM、NFO、图片和媒体条目不会被删除。
+          </p>
+          {error && <div className="mt-3"><Alert tone="danger">{error.message}</Alert></div>}
+        </div>
+        <div className="flex justify-end gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-4">
+          <Button variant="secondary" disabled={pending} onClick={onClose}>取消</Button>
+          <Button variant="danger" disabled={pending} onClick={onConfirm}>{pending ? "正在提交…" : "确认删除"}</Button>
         </div>
       </section>
     </div>,
@@ -509,3 +694,15 @@ function schedulePreview(type: ScheduleType, startAt: string, cronExpression: st
 }
 function formatTime(value?: string) { return value ? new Date(value).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }) : "—"; }
 function formatDuration(value?: number) { if (!value) return "—"; const h = Math.floor(value / 3600); const m = Math.ceil((value % 3600) / 60); return h ? `${h} 小时 ${m} 分` : `${m} 分钟`; }
+function formatBytes(value?: number) {
+  const bytes = Math.max(0, value || 0);
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let amount = bytes / 1024;
+  let unit = units[0];
+  for (let index = 1; index < units.length && amount >= 1024; index += 1) {
+    amount /= 1024;
+    unit = units[index];
+  }
+  return `${amount >= 10 ? amount.toFixed(1) : amount.toFixed(2)} ${unit}`;
+}

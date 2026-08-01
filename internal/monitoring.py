@@ -27,6 +27,7 @@ class TaskDefinition:
     schedule_type: Literal["daily", "cron"]
     default_schedule_time: str | None = None
     default_cron_expression: str | None = None
+    default_paused: bool = False
 
 
 TASK_DEFINITIONS = {
@@ -66,6 +67,14 @@ TASK_DEFINITIONS = {
             description="失效来源先定向补搜；明确未找到或无法搜索时清理孤儿文件和目录。",
             schedule_type="daily",
             default_schedule_time="03:30",
+        ),
+        TaskDefinition(
+            key="quark_cache_cleanup",
+            label="夸克缓存清理",
+            description="按保留时间或播放后宽限期清理 StreamWeave 转存的夸克缓存副本。",
+            schedule_type="cron",
+            default_cron_expression="0 * * * *",
+            default_paused=True,
         ),
     )
 }
@@ -235,8 +244,21 @@ async def ensure_task_states(session: AsyncSession) -> None:
     for key, definition in TASK_DEFINITIONS.items():
         state = states.get(key)
         if state is None:
-            state = TaskState(key=key, label=definition.label)
+            state = TaskState(
+                key=key,
+                label=definition.label,
+                paused=definition.default_paused,
+            )
             session.add(state)
+        if key == "quark_cache_cleanup" and not state.task_config:
+            state.task_config = json.dumps(
+                {
+                    "mode": "time",
+                    "retention_hours": 72,
+                    "playback_grace_hours": 2,
+                },
+                separators=(",", ":"),
+            )
         apply_task_defaults(state, definition)
     await session.flush()
 
@@ -263,7 +285,20 @@ async def get_task_state(session: AsyncSession, key: str) -> TaskState:
     state = await session.get(TaskState, key)
     if state is None:
         definition = TASK_DEFINITIONS[key]
-        state = TaskState(key=key, label=definition.label)
+        state = TaskState(
+            key=key,
+            label=definition.label,
+            paused=definition.default_paused,
+        )
+        if key == "quark_cache_cleanup":
+            state.task_config = json.dumps(
+                {
+                    "mode": "time",
+                    "retention_hours": 72,
+                    "playback_grace_hours": 2,
+                },
+                separators=(",", ":"),
+            )
         session.add(state)
         apply_task_defaults(state, definition)
         await session.flush()

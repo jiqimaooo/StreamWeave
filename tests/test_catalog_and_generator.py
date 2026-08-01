@@ -755,7 +755,9 @@ async def test_series_generation_writes_episode_nfo_and_unique_stills(session):
     await session.flush()
     featured = await generator.generate_all(item_ids={show.id})
 
-    assert season_requests == 2
+    # Persisted still references are sufficient to redownload a different image
+    # size; the season metadata endpoint is not fetched again.
+    assert season_requests == 1
     assert featured.images == 2
     assert all("/t/p/original/" in path for path in image_requests[-2:])
     assert json.loads(show.extra_meta or "{}")["episode_image_size"] == "original"

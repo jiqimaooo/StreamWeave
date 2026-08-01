@@ -34,6 +34,7 @@ async def test_task_defaults_are_initialized_and_saved_values_are_preserved(sess
         "catalog_metadata",
         "search_index_prefetch",
         "catalog_cleanup",
+        "quark_cache_cleanup",
     ]
     legacy_next_run = datetime(2026, 7, 29, 6, 30, tzinfo=timezone.utc)
     session.add(
@@ -77,6 +78,8 @@ async def test_task_defaults_are_initialized_and_saved_values_are_preserved(sess
     assert states["search_index_prefetch"].completed == 7
     assert states["catalog_supplement"].schedule_type == "cron"
     assert states["catalog_supplement"].cron_expression == "0 * * * *"
+    assert states["quark_cache_cleanup"].cron_expression == "0 * * * *"
+    assert states["quark_cache_cleanup"].paused is True
 
     weekly_start = datetime(2026, 8, 5, 4, 0, tzinfo=timezone.utc)
     states["search_index_prefetch"].schedule_type = "weekly"
