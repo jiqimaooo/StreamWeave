@@ -18,6 +18,7 @@ from internal.db.models import (
     SourceStatus,
     TaskState,
 )
+from internal.discovery.search_index import SearchCandidate, store_candidates
 from internal.discovery.supplement import IndependentSearchClient, supplement_catalog
 from internal.discovery.tmdb import TMDBClient
 
@@ -109,6 +110,90 @@ async def test_target_miss_searches_remote_and_caches_with_prefetch_disabled(ses
         "https://pan.quark.cn/s/bad",
         "https://pan.quark.cn/s/abc",
     }
+
+
+@pytest.mark.asyncio
+async def test_movie_candidate_description_mention_cannot_steal_resource(session):
+    settings = get_settings().model_copy(
+        update={"quark_cookie": "cookie", "tmdb_api_key": "tmdb"}
+    )
+    target = CatalogTarget(
+        id="group-movie-target",
+        source="douban_hot",
+        media_type=MediaType.movie,
+        title="群体",
+        year=2026,
+        tmdb_id="1375646",
+        status=CatalogTargetStatus.pending,
+    )
+    session.add(target)
+    await session.flush()
+    await store_candidates(
+        session,
+        [
+            SearchCandidate(
+                title=(
+                    "名称：夫妻的博弈 (2026) 更至25集完结 [4K][港剧]\n"
+                    "描述：在职场中与公司内男性群体展开博弈的故事。"
+                ),
+                share_url="https://pan.quark.cn/s/wrong-group",
+                source_channel="test",
+                message_id=1,
+            ),
+            SearchCandidate(
+                title="名称：群体 군체 (2026) 【1080p】【韩语中字】【韩影】",
+                share_url="https://pan.quark.cn/s/right-group",
+                source_channel="test",
+                message_id=2,
+            ),
+        ],
+    )
+
+    def quark_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"code": 0, "data": {"stoken": "st"}})
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "list": [
+                        {
+                            "fid": "group-movie-file",
+                            "file_name": "group.2026.1080p.mkv",
+                            "size": 100_000_000,
+                        }
+                    ]
+                },
+                "metadata": {"_total": 1},
+            },
+        )
+
+    def tmdb_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": 1375646,
+                "title": "群体",
+                "original_title": "군체",
+                "release_date": "2026-01-01",
+            },
+        )
+
+    result = await supplement_catalog(
+        session,
+        settings,
+        IndependentSearchClient(settings),
+        DirectQuarkAdapter(settings, transport=httpx.MockTransport(quark_handler)),
+        TMDBClient(settings, httpx.MockTransport(tmdb_handler)),
+        limit=1,
+    )
+
+    sources = list((await session.execute(select(MediaSource))).scalars())
+    assert result.matched == 1
+    assert [source.share_url for source in sources] == [
+        "https://pan.quark.cn/s/right-group"
+    ]
 
 
 @pytest.mark.asyncio

@@ -58,6 +58,66 @@ def _key(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())
 
 
+_CANDIDATE_TITLE_STOP_MARKERS = (
+    "描述",
+    "简介",
+    "链接",
+    "夸克",
+    "百度",
+    "迅雷",
+    "UC",
+    "网盘",
+    "类型",
+    "分享",
+    "更多资源",
+    "大小",
+    "标签",
+)
+
+
+def _candidate_title_area(value: str) -> str:
+    """Return the heading portion of a channel post, excluding its description."""
+    lines = [re.sub(r"\s+", " ", line).strip() for line in value.splitlines()]
+    area: list[str] = []
+    for line in lines:
+        if not line:
+            continue
+        normalized = re.sub(r"^[^0-9a-z\u4e00-\u9fff]+", "", line, flags=re.I)
+        if any(
+            normalized == marker
+            or normalized.startswith(f"{marker}:")
+            or normalized.startswith(f"{marker}：")
+            for marker in _CANDIDATE_TITLE_STOP_MARKERS
+        ):
+            break
+        area.append(line)
+        # Roundup posts usually put the title in the first few lines. Keeping
+        # this bounded prevents a title mention in a long description from
+        # being treated as the resource title.
+        if len(area) >= 6:
+            break
+    return "\n".join(area)
+
+
+def _candidate_matches_aliases(
+    candidate: SearchCandidate, aliases: set[str]
+) -> bool:
+    title_area = _key(_candidate_title_area(candidate.title))
+    return bool(title_area) and any(
+        alias_key and alias_key in title_area
+        for alias_key in (_key(alias) for alias in aliases)
+    )
+
+
+def _target_aliases(target: CatalogTarget, details: dict | None) -> set[str]:
+    aliases = {target.title}
+    for key in ("title", "name", "original_title", "original_name"):
+        value = details.get(key) if details else None
+        if value:
+            aliases.add(str(value))
+    return aliases
+
+
 def _stable_id(prefix: str, value: str) -> str:
     return f"{prefix}_{hashlib.sha1(value.encode()).hexdigest()[:24]}"
 
@@ -442,6 +502,7 @@ async def _search_and_verify_target(
                 if target.media_type in {MediaType.tv, MediaType.anime}
                 else 0
             )
+            aliases = _target_aliases(target, details)
             episode_limits = (
                 aired_episode_limits(details)
                 if target.media_type in {MediaType.tv, MediaType.anime}
@@ -516,6 +577,11 @@ async def _search_and_verify_target(
                 candidate, videos, _, _ = complete[0]
                 return candidate, videos
 
+            local_candidates = [
+                candidate
+                for candidate in local_candidates
+                if _candidate_matches_aliases(candidate, aliases)
+            ]
             local_verified = await verify(local_candidates) if local_candidates else None
             if local_verified:
                 return TargetSearchOutcome(
@@ -529,6 +595,11 @@ async def _search_and_verify_target(
 
             # Local miss or stale local candidates: query sources once, then cache them.
             remote_candidates = await search_client.search_remote(target.title, target.year)
+            remote_candidates = [
+                candidate
+                for candidate in remote_candidates
+                if _candidate_matches_aliases(candidate, aliases)
+            ]
             remote_verified = await verify(remote_candidates)
             return TargetSearchOutcome(
                 target=target,

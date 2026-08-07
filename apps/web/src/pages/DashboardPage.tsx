@@ -34,9 +34,54 @@ type Task = {
 
 type ScheduleType = "daily" | "weekly" | "monthly" | "cron";
 
+type ResourceMatchAudit = {
+  key: string;
+  label: string;
+  description: string;
+  status: string;
+  stop_requested: boolean;
+  phase?: string;
+  completed: number;
+  total: number;
+  success_count: number;
+  failure_count: number;
+  last_error?: string;
+  last_started_at?: string;
+  last_finished_at?: string;
+  report?: {
+    checked: number;
+    suspects: number;
+    unknown: number;
+    truncated: boolean;
+    findings: ResourceMatchFinding[];
+  } | null;
+  findings: ResourceMatchFinding[];
+  repair?: {
+    requested: number;
+    repaired: number;
+    skipped: number;
+    errors: string[];
+    queued_target_ids: string[];
+  } | null;
+};
+
+type ResourceMatchFinding = {
+  id: string;
+  title: string;
+  year?: number | null;
+  media_type: string;
+  indexed_title: string;
+  reason: string;
+};
+
 export default function DashboardPage() {
   const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api<Dash>("/api/v1/dashboard"), refetchInterval: 15000 });
   const tasks = useQuery({ queryKey: ["tasks"], queryFn: () => api<Task[]>("/api/v1/tasks"), refetchInterval: 5000 });
+  const audit = useQuery({
+    queryKey: ["resource-match-audit"],
+    queryFn: () => api<ResourceMatchAudit>("/api/v1/maintenance/resource-match-audit"),
+    refetchInterval: 5000,
+  });
 
   if (dashboard.isLoading) return <div className="text-sm text-slate-500">正在读取资源库…</div>;
   if (dashboard.error || !dashboard.data) return <Alert tone="danger">{(dashboard.error as Error)?.message || "加载失败"}</Alert>;
@@ -70,7 +115,147 @@ export default function DashboardPage() {
           </div>
         )}
       </section>
+      <ResourceMatchAudit audit={audit.data} error={audit.error as Error | null} />
     </div>
+  );
+}
+
+function ResourceMatchAudit({ audit, error }: { audit?: ResourceMatchAudit; error: Error | null }) {
+  const client = useQueryClient();
+  const [showReport, setShowReport] = useState(false);
+  const active = audit?.status === "queued" || audit?.status === "running";
+  const findings = audit?.findings || [];
+  const scan = useMutation({
+    mutationFn: () => api<ResourceMatchAudit>("/api/v1/maintenance/resource-match-audit/scan", { method: "POST" }),
+    onSuccess: (updated) => client.setQueryData(["resource-match-audit"], updated),
+    onSettled: () => client.invalidateQueries({ queryKey: ["resource-match-audit"] }),
+  });
+  const repair = useMutation({
+    mutationFn: () => api<ResourceMatchAudit>("/api/v1/maintenance/resource-match-audit/repair", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    }),
+    onSuccess: (updated) => client.setQueryData(["resource-match-audit"], updated),
+    onSettled: () => client.invalidateQueries({ queryKey: ["resource-match-audit"] }),
+  });
+  const stop = useMutation({
+    mutationFn: () => api<ResourceMatchAudit>("/api/v1/maintenance/resource-match-audit/stop", { method: "POST" }),
+    onSuccess: (updated) => client.setQueryData(["resource-match-audit"], updated),
+    onSettled: () => client.invalidateQueries({ queryKey: ["resource-match-audit"] }),
+  });
+  const interactionError = scan.error || repair.error || stop.error;
+  const report = audit?.report;
+  const canRepair = !active && findings.length > 0 && !audit?.repair;
+  const confirmRepair = () => {
+    if (!window.confirm(
+      `将 ${findings.length.toLocaleString()} 条疑似错误来源标记失效并重新放入资源补库队列。不会删除缓存文件，是否继续？`,
+    )) return;
+    repair.mutate();
+  };
+
+  return (
+    <section className="mt-7" aria-labelledby="maintenance-title">
+      <div className="mb-3 flex items-end justify-between gap-4">
+        <div>
+          <h2 id="maintenance-title" className="text-sm font-semibold text-slate-900">数据维护</h2>
+          <p className="mt-0.5 text-xs text-slate-500">需要人工确认的全库校验，不会进入日常调度</p>
+        </div>
+        <span className="shrink-0 text-2xs text-slate-400">手动任务</span>
+      </div>
+      {error ? <Alert tone="danger">{error.message}</Alert> : (
+        <article className="rounded-xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex min-w-0 gap-3">
+              <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-amber-50 text-amber-700">
+                <WrenchIcon />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-semibold tracking-tight text-slate-950">历史资源匹配审计</h3>
+                  <TaskBadge status={active ? "running" : audit?.status || "idle"} />
+                </div>
+                <p className="mt-1 max-w-3xl text-xs leading-5 text-slate-500">
+                  检查已匹配来源的标题区域是否与媒体标题、TMDB 原名一致。先扫描报告，再决定是否重新入队。
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 text-2xs text-slate-500">
+              <span>检查 {report?.checked?.toLocaleString() || 0}</span>
+              <span className="text-amber-700">疑似 {report?.suspects?.toLocaleString() || 0}</span>
+              <span>无法判断 {report?.unknown?.toLocaleString() || 0}</span>
+            </div>
+          </div>
+
+          <div className="mt-4 rounded-lg bg-slate-50 px-3 py-2.5 text-xs text-slate-600">
+            {audit?.phase || "扫描只读取数据库和本地搜索索引，不会下载、删除或修改资源。"}
+          </div>
+
+          {findings.length > 0 && (
+            <div className="mt-3 rounded-lg border border-amber-100 bg-amber-50/60 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-amber-900">发现 {findings.length.toLocaleString()} 条待确认记录</div>
+                <button
+                  type="button"
+                  className="text-2xs font-medium text-amber-800 underline underline-offset-2 hover:text-amber-950"
+                  onClick={() => setShowReport((value) => !value)}
+                >
+                  {showReport ? "收起报告" : "查看报告"}
+                </button>
+              </div>
+              {showReport && (
+                <ol className="mt-2 max-h-56 space-y-2 overflow-auto border-t border-amber-200/70 pt-2">
+                  {findings.slice(0, 50).map((finding) => (
+                    <li key={finding.id} className="rounded-md bg-white/70 px-2.5 py-2 text-2xs text-slate-600">
+                      <div className="font-medium text-slate-800">
+                        {finding.title}{finding.year ? ` (${finding.year})` : ""}
+                      </div>
+                      <div className="mt-0.5 break-words text-slate-500">来源标题：{finding.indexed_title}</div>
+                    </li>
+                  ))}
+                  {findings.length > 50 && <li className="text-2xs text-amber-800">仅展示前 50 条，修复会处理完整报告。</li>}
+                  {report?.truncated && <li className="text-2xs text-amber-800">报告超过单次展示上限，请分批审计后再修复。</li>}
+                </ol>
+              )}
+            </div>
+          )}
+
+          {audit?.repair && (
+            <div className="mt-3 rounded-lg border border-emerald-100 bg-emerald-50 px-3 py-2.5 text-xs text-emerald-800">
+              已将 {audit.repair.repaired.toLocaleString()} 条来源标记失效并重新放入资源补库队列；请让“资源补库”继续处理。
+              {audit.repair.skipped > 0 && ` 已跳过 ${audit.repair.skipped.toLocaleString()} 条已变化记录。`}
+            </div>
+          )}
+
+          {(audit?.last_error || interactionError) && (
+            <div className="mt-3 rounded-lg border border-red-100 bg-red-50 px-2.5 py-2 text-xs text-red-700">
+              {(interactionError as Error | null)?.message || audit?.last_error}
+            </div>
+          )}
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+            <span className="text-2xs text-slate-400">
+              {audit?.last_finished_at ? `上次完成：${formatTime(audit.last_finished_at)}` : "尚未运行"}
+            </span>
+            <div className="flex items-center gap-2">
+              {canRepair && (
+                <Button variant="danger" disabled={repair.isPending} onClick={confirmRepair}>
+                  {repair.isPending ? "提交中…" : "执行修复"}
+                </Button>
+              )}
+              {active ? (
+                <Button variant="danger" disabled={stop.isPending} onClick={() => stop.mutate()}>
+                  {stop.isPending ? "正在停止…" : "停止扫描"}
+                </Button>
+              ) : (
+                <Button variant="primary" disabled={scan.isPending || repair.isPending} onClick={() => scan.mutate()}>
+                  {scan.isPending ? "提交中…" : "开始扫描"}
+                </Button>
+              )}
+            </div>
+          </div>
+        </article>
+      )}
+    </section>
   );
 }
 
@@ -664,6 +849,11 @@ function HealthIndicator({ data }: { data: Dash }) {
       </span>
     </span>
   );
+}
+function WrenchIcon() {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4" aria-hidden="true">
+    <path d="M14.7 6.3a4.6 4.6 0 0 0-5.9 5.9L3.6 17.4a1.7 1.7 0 0 0 2.4 2.4l5.2-5.2a4.6 4.6 0 0 0 5.9-5.9l-2.8 2.8-2-2 2.4-3.2Z" />
+  </svg>;
 }
 function toShanghaiDateTimeInput(value?: string | null) {
   const date = value ? new Date(value) : new Date(Date.now() + 60 * 60 * 1000);

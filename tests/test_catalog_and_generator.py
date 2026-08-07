@@ -22,6 +22,7 @@ from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
     MediaFile,
+    MediaEpisode,
     MediaItem,
     MediaSource,
     MediaType,
@@ -761,6 +762,65 @@ async def test_series_generation_writes_episode_nfo_and_unique_stills(session):
     assert featured.images == 2
     assert all("/t/p/original/" in path for path in image_requests[-2:])
     assert json.loads(show.extra_meta or "{}")["episode_image_size"] == "original"
+
+
+@pytest.mark.asyncio
+async def test_series_generation_repairs_missing_cached_episode_still(
+    session, tmp_path
+):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    show = await session.get(MediaItem, "mi_demo_tv_001")
+    assert show is not None
+    episodes = list(
+        (
+            await session.execute(
+                select(MediaEpisode)
+                .where(MediaEpisode.media_item_id == show.id)
+                .order_by(MediaEpisode.episode_number)
+            )
+        ).scalars()
+    )
+    assert len(episodes) == 3
+    for index, episode in enumerate(episodes, start=1):
+        episode.still_path = f"/cached-still-{index}.jpg"
+        episode.tmdb_id = str(90000 + index)
+    show.extra_meta = json.dumps(
+        {
+            "metadata_hydrated": True,
+            "episode_metadata_schema_version": 2,
+            "episode_metadata_cached": ["1:1", "1:2", "1:3"],
+            "episode_image_size": "w780",
+        },
+        ensure_ascii=False,
+    )
+    await session.flush()
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "image.tmdb.org"
+        requests.append(request.url.path)
+        return httpx.Response(200, content=request.url.path.encode())
+
+    generator = CatalogGenerator(
+        session, settings, transport=httpx.MockTransport(handler)
+    )
+    first = await generator.generate_all(
+        item_ids={show.id}, fetch_episode_metadata=False
+    )
+    assert first.images == 3
+    assert len(list((tmp_path / "STRM" / "电视剧").rglob("*-thumb.jpg"))) == 3
+
+    missing = next((tmp_path / "STRM" / "电视剧").rglob("*S01E02-thumb.jpg"))
+    missing.unlink()
+    requests.clear()
+    second = await generator.generate_all(
+        item_ids={show.id}, fetch_episode_metadata=False
+    )
+
+    assert second.images == 1
+    assert requests == ["/t/p/w780/cached-still-2.jpg"]
+    assert len(list((tmp_path / "STRM" / "电视剧").rglob("*-thumb.jpg"))) == 3
 
 
 @pytest.mark.asyncio

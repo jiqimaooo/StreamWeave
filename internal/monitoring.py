@@ -83,6 +83,12 @@ TASK_LABELS = {
     key: definition.label for key, definition in TASK_DEFINITIONS.items()
 }
 
+MANUAL_TASK_KEY = "resource_match_audit"
+MANUAL_TASK_LABEL = "历史资源匹配审计"
+MANUAL_TASK_DESCRIPTION = (
+    "检查已匹配资源的来源标题是否与媒体标题、原名一致；扫描只读，修复需人工确认。"
+)
+
 DEPRECATED_TASK_KEYS = {
     "quark_share_expand",
     "emby_refresh",
@@ -260,7 +266,26 @@ async def ensure_task_states(session: AsyncSession) -> None:
                 separators=(",", ":"),
             )
         apply_task_defaults(state, definition)
+    await ensure_manual_task_state(session)
     await session.flush()
+
+
+async def ensure_manual_task_state(session: AsyncSession) -> TaskState:
+    """Create the persisted state for a manual-only maintenance operation."""
+    state = await session.get(TaskState, MANUAL_TASK_KEY)
+    if state is None:
+        state = TaskState(
+            key=MANUAL_TASK_KEY,
+            label=MANUAL_TASK_LABEL,
+            status="idle",
+            phase="尚未运行",
+            paused=True,
+        )
+        session.add(state)
+    else:
+        state.label = MANUAL_TASK_LABEL
+    await session.flush()
+    return state
 
 
 async def recover_interrupted_tasks(session: AsyncSession) -> int:
@@ -284,6 +309,8 @@ async def recover_interrupted_tasks(session: AsyncSession) -> int:
 async def get_task_state(session: AsyncSession, key: str) -> TaskState:
     state = await session.get(TaskState, key)
     if state is None:
+        if key == MANUAL_TASK_KEY:
+            return await ensure_manual_task_state(session)
         definition = TASK_DEFINITIONS[key]
         state = TaskState(
             key=key,

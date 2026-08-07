@@ -40,6 +40,11 @@ from internal.db.models import (
 from internal.discovery.hot_targets import sync_hot_targets, sync_top250_targets
 from internal.discovery.anilist import sync_anime_targets
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
+from internal.discovery.resource_audit import (
+    RESOURCE_MATCH_AUDIT_KEY,
+    repair_resource_match_audit,
+    scan_resource_match_audit,
+)
 from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index, supplement_catalog
 from internal.discovery.search_sources import enabled_search_channels, sync_pansou_if_due
 from internal.discovery.tmdb import FULL_METADATA_VERSION, TMDBClient
@@ -984,6 +989,98 @@ async def op_quark_cache_cleanup() -> dict:
     }
 
 
+async def op_resource_match_audit() -> dict:
+    """Run a manual source/title audit or queue its confirmed repairs."""
+    factory = get_session_factory()
+    async with factory() as session:
+        state = await session.get(TaskState, RESOURCE_MATCH_AUDIT_KEY)
+        if state is None:
+            await ensure_task_states(session)
+            state = await session.get(TaskState, RESOURCE_MATCH_AUDIT_KEY)
+        assert state is not None
+        try:
+            payload = json.loads(state.run_payload or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        state.run_payload = None
+        previous_report = None
+        try:
+            previous_report = json.loads(state.result_detail or "null")
+        except (TypeError, ValueError):
+            previous_report = None
+        await session.commit()
+
+    mode = payload.get("mode", "scan")
+    if mode == "scan":
+        async def progress(done: int, total: int) -> None:
+            async with factory() as progress_session:
+                await update_task_progress(
+                    progress_session,
+                    RESOURCE_MATCH_AUDIT_KEY,
+                    status="running",
+                    phase=f"正在审计已匹配资源 {done}/{total}",
+                    completed=done,
+                    total=total,
+                )
+                await progress_session.commit()
+
+        async with factory() as session:
+            report = await scan_resource_match_audit(session, progress_callback=progress)
+            async with factory() as report_session:
+                report_state = await report_session.get(TaskState, RESOURCE_MATCH_AUDIT_KEY)
+                assert report_state is not None
+                report_state.result_detail = json.dumps(
+                    report.as_dict(), ensure_ascii=False, separators=(",", ":")
+                )
+                await report_session.commit()
+        return {
+            "completed": report.checked,
+            "total": report.checked,
+            "success": report.suspects,
+            "failed": 0,
+            "phase": f"扫描完成，发现 {report.suspects} 条疑似错误资源",
+        }
+
+    if mode != "repair":
+        raise RuntimeError("未知的审计操作")
+    if not isinstance(previous_report, dict):
+        raise RuntimeError("没有可修复的审计报告，请先运行扫描")
+    finding_ids = payload.get("finding_ids")
+    if finding_ids is not None and not isinstance(finding_ids, list):
+        raise RuntimeError("审计修复条目格式无效")
+    async with factory() as session:
+        repaired = await repair_resource_match_audit(
+            session,
+            previous_report,
+            finding_ids=[str(value) for value in finding_ids] if finding_ids else None,
+        )
+        report = dict(previous_report)
+        report["repair"] = {
+            "requested": repaired.requested,
+            "repaired": repaired.repaired,
+            "skipped": repaired.skipped,
+            "errors": repaired.errors,
+            "queued_target_ids": repaired.queued_target_ids,
+        }
+        report_state = await session.get(TaskState, RESOURCE_MATCH_AUDIT_KEY)
+        assert report_state is not None
+        report_state.result_detail = json.dumps(
+            report, ensure_ascii=False, separators=(",", ":")
+        )
+        await session.commit()
+    return {
+        "completed": repaired.requested,
+        "total": repaired.requested,
+        "success": repaired.repaired,
+        "failed": len(repaired.errors),
+        "phase": (
+            f"已重新入队 {repaired.repaired} 条，等待资源补库"
+            if repaired.repaired
+            else "没有需要重新入队的资源"
+        ),
+    }
+
+
 OPERATIONS: dict[str, Operation] = {
     "catalog_supplement": op_supplement,
     "catalog_metadata": op_catalog_metadata,
@@ -991,6 +1088,7 @@ OPERATIONS: dict[str, Operation] = {
     "search_index_prefetch": op_search_index,
     "tmdb_sync": op_tmdb_sync,
     "quark_cache_cleanup": op_quark_cache_cleanup,
+    RESOURCE_MATCH_AUDIT_KEY: op_resource_match_audit,
 }
 
 
