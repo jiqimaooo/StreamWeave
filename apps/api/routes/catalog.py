@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.orm import selectinload
 
 from apps.api.deps import AppSettings, CurrentAdmin, DbSession
-from internal.db.models import MediaItem
+from internal.db.models import ItemStatus, MediaFile, MediaItem
 from internal.emby.client import EmbyClient
 from internal.generator.catalog_generator import CatalogGenerator
 from internal.catalog.quark_expand import expand_quark_shares
@@ -89,11 +90,33 @@ async def tmdb_match(
 
 
 @router.get("/items")
-async def list_items(db: DbSession, admin: CurrentAdmin):
-    result = await db.execute(select(MediaItem).order_by(MediaItem.created_at.desc()))
+async def list_items(
+    db: DbSession,
+    admin: CurrentAdmin,
+    query: str | None = None,
+    limit: int = 50,
+):
+    stmt = select(MediaItem).options(
+        selectinload(MediaItem.files).selectinload(MediaFile.sources)
+    )
+    search = str(query or "").strip()
+    if search:
+        pattern = f"%{search}%"
+        stmt = stmt.where(
+            or_(MediaItem.title.ilike(pattern), MediaItem.original_title.ilike(pattern))
+        )
+    stmt = stmt.where(MediaItem.status != ItemStatus.invalid).order_by(
+        MediaItem.created_at.desc()
+    ).limit(max(1, min(limit, 100)))
+    result = await db.execute(stmt)
     items = result.scalars().all()
-    return [
-        {
+    payload = []
+    for i in items:
+        files = [row for row in i.files if row.status.value == "active"]
+        primary_file = min(files, key=lambda row: min((source.priority for source in row.sources if source.status.value == "available"), default=10_000), default=None)
+        sources = [source for row in files for source in row.sources if source.status.value == "available"]
+        primary_source = min(sources, key=lambda row: row.priority, default=None)
+        payload.append({
             "id": i.id,
             "media_type": i.media_type.value,
             "title": i.title,
@@ -101,9 +124,9 @@ async def list_items(db: DbSession, admin: CurrentAdmin):
             "status": i.status.value,
             "tmdb_id": i.tmdb_id,
             "poster_path": i.poster_path,
-        }
-        for i in items
-    ]
+            "current_file": ({"filename": primary_file.filename, "file_size": primary_file.file_size, "resolution": primary_file.resolution, "hdr": primary_file.hdr_type, "codec": primary_file.codec, "source_count": len(sources), "primary_source_channel": (primary_source.source_channel or primary_source.provider) if primary_source else None} if primary_file else None),
+        })
+    return payload
 
 
 @router.post("/items/{media_item_id}/refresh-metadata")

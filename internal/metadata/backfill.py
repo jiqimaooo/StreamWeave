@@ -127,6 +127,11 @@ def _credit_views(credits: list[MediaCredit]) -> list[CreditView]:
     ]
 
 
+def _credit_signature_sort_key(row: tuple[object, ...]) -> tuple[str, ...]:
+    """Sort credit signatures without comparing optional fields directly."""
+    return tuple("" if value is None else str(value) for value in row)
+
+
 def _safe_logical_path(root: Path, value: str | None) -> Path | None:
     if not value:
         return None
@@ -275,41 +280,50 @@ def _metadata_signature(item: MediaItem) -> str:
             item.extra_meta,
         ],
         "credits": sorted(
-            (
-                row.person_id,
-                row.credit_type,
-                row.role_name,
-                row.display_order,
-                row.person.name,
-                row.person.original_name,
-                row.person.profile_path,
-            )
-            for row in item.credits
+            [
+                (
+                    row.person_id,
+                    row.credit_type,
+                    row.role_name,
+                    row.display_order,
+                    row.person.name,
+                    row.person.original_name,
+                    row.person.profile_path,
+                )
+                for row in item.credits
+            ],
+            key=_credit_signature_sort_key,
         ),
         "episodes": sorted(
-            (
-                episode.season_number,
-                episode.episode_number,
-                episode.title,
-                episode.overview,
-                str(episode.air_date or ""),
-                episode.runtime_minutes,
-                episode.rating,
-                episode.vote_count,
-                episode.still_path,
-                episode.tmdb_id,
-                sorted(
-                    (
-                        row.person_id,
-                        row.credit_type,
-                        row.role_name,
-                        row.display_order,
-                        row.person.name,
-                    )
-                    for row in episode.credits
-                ),
-            )
-            for episode in item.episodes
+            [
+                (
+                    episode.season_number,
+                    episode.episode_number,
+                    episode.title,
+                    episode.overview,
+                    str(episode.air_date or ""),
+                    episode.runtime_minutes,
+                    episode.rating,
+                    episode.vote_count,
+                    episode.still_path,
+                    episode.tmdb_id,
+                    sorted(
+                        [
+                            (
+                                row.person_id,
+                                row.credit_type,
+                                row.role_name,
+                                row.display_order,
+                                row.person.name,
+                            )
+                            for row in episode.credits
+                        ],
+                        key=_credit_signature_sort_key,
+                    ),
+                )
+                for episode in item.episodes
+            ],
+            key=_credit_signature_sort_key,
         ),
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)

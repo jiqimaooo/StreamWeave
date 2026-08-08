@@ -27,6 +27,7 @@ from adapters.quark.base import (
     TransferStatus,
 )
 from internal.config.settings import Settings, get_settings
+from internal.discovery.resource_matching import contains_excluded_marker
 
 
 class DirectQuarkAdapter(QuarkTransferAdapter):
@@ -113,6 +114,8 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         video_exts = {".mp4", ".mkv", ".mov", ".m4v", ".avi", ".webm", ".ts", ".flv"}
         if not any(name.lower().endswith(ext) for ext in video_exts):
             return False
+        if contains_excluded_marker(name):
+            return False
         if re.search(r"(?:广告|预告|片花|sample|trailer)", name, re.I):
             return False
         minimum = max(0, self.settings.quark_min_video_size_mb) * 1024 * 1024
@@ -189,10 +192,11 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         return stoken, selected
 
     async def _list_share_video_files(
-        self, source: Source, pwd_id: str, stoken: str
+        self, source: Source, pwd_id: str, stoken: str, *, max_files: int | None = None
     ) -> list[dict[str, Any]]:
         pending = [(source.share_parent_id or "0", "")]
         videos: list[dict[str, Any]] = []
+        inspected = 0
         while pending:
             parent_id, parent_path = pending.pop()
             page = 1
@@ -214,6 +218,9 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 )
                 rows = detail.get("data", {}).get("list") or []
                 for item in rows:
+                    inspected += 1
+                    if max_files is not None and inspected > max_files:
+                        return videos
                     name = item.get("file_name") or item.get("name") or item.get("fid")
                     relative_path = f"{parent_path}/{name}".lstrip("/")
                     if item.get("dir"):
@@ -235,7 +242,7 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 page += 1
         return videos
 
-    async def list_share_video_files(self, source: Source) -> list[dict[str, Any]]:
+    async def list_share_video_files(self, source: Source, *, max_files: int | None = None) -> list[dict[str, Any]]:
         """Recursively enumerate verified video files from one user-provided share."""
         pwd_id = self._share_id(source)
         token = await self._request(
@@ -244,7 +251,23 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             params={"pr": "ucpro", "fr": "pc"},
             json={"pwd_id": pwd_id, "passcode": source.share_password or ""},
         )
-        return await self._list_share_video_files(source, pwd_id, token["data"]["stoken"])
+        return await self._list_share_video_files(source, pwd_id, token["data"]["stoken"], max_files=max_files)
+
+    async def probe_share_video(self, source: Source) -> dict[str, Any]:
+        """Read media fields exposed by Quark without saving or downloading it."""
+        _, item = await self._share_item(source)
+        width = item.get("video_width") or item.get("width")
+        height = item.get("video_height") or item.get("height")
+        codec = item.get("video_codec") or item.get("codec")
+        duration = item.get("duration") or item.get("video_duration")
+        return {
+            "width": int(width) if str(width or "").isdigit() else None,
+            "height": int(height) if str(height or "").isdigit() else None,
+            "codec": str(codec) if codec else None,
+            "duration": int(duration) if str(duration or "").isdigit() else None,
+            "size": int(item.get("size") or 0) or None,
+            "source": "夸克文件元信息",
+        }
 
     async def test_account(self, ctx: Any = None) -> None:
         await self.get_account_info(ctx)

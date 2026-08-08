@@ -314,8 +314,6 @@ function TaskCard({ task }: { task: Task }) {
     && cleanupResult.candidates > 0
     && (!cleanupResult.preview_expires_at || new Date(cleanupResult.preview_expires_at).getTime() > Date.now())
   );
-  const interactionError = toggle.error || command.error || confirmCleanup.error;
-
   const changeEnabled = () => {
     const nextEnabled = !enabled;
     if (
@@ -328,8 +326,8 @@ function TaskCard({ task }: { task: Task }) {
   };
 
   return (
-    <article className="flex h-[293px] flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-      <div className="flex items-start gap-4">
+    <article className="flex h-[293px] min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+      <div className="flex shrink-0 items-start gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="font-semibold tracking-tight text-slate-950">{task.label}</h3>
@@ -376,7 +374,7 @@ function TaskCard({ task }: { task: Task }) {
         </div>
       </div>
 
-      <div className="mt-3">
+      <div className="mt-3 min-h-0 flex-1 overflow-y-auto pr-1">
         <div className="mb-2 flex items-center justify-between gap-3">
           <span className="truncate text-xs text-slate-500">
             {task.phase || (enabled ? "等待下一次调度" : "任务开关已关闭，可手动运行")}
@@ -429,12 +427,7 @@ function TaskCard({ task }: { task: Task }) {
         </dl>
       </div>
 
-      <div className="mt-auto pt-3">
-        {(task.last_error || interactionError) && (
-          <div className="mb-3 max-h-16 overflow-auto rounded-lg border border-red-100 bg-red-50 px-2.5 py-2 text-xs text-red-700">
-            {(interactionError as Error | null)?.message || task.last_error}
-          </div>
-        )}
+      <div className="shrink-0 pt-3">
         <div className="flex items-center justify-between border-t border-slate-100 pt-3">
           <Button variant="secondary" onClick={() => setEditing(true)}>
             <EditIcon />

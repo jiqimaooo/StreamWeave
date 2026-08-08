@@ -83,6 +83,22 @@ class CatalogTargetStatus(str, enum.Enum):
     skipped = "skipped"
 
 
+class DirectedSearchJobStatus(str, enum.Enum):
+    queued = "queued"
+    running = "running"
+    success = "success"
+    failed = "failed"
+    cancelled = "cancelled"
+    expired = "expired"
+
+
+class DirectedSearchResultStatus(str, enum.Enum):
+    verified = "verified"
+    invalid = "invalid"
+    unconfirmed = "unconfirmed"
+    applied = "applied"
+
+
 class AnimeMatchStatus(str, enum.Enum):
     pending = "pending"
     matched = "matched"
@@ -164,6 +180,78 @@ class CatalogTarget(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class DirectedSearchJob(Base):
+    """A user initiated, non-scheduled search that has no catalog side effects."""
+
+    __tablename__ = "directed_search_jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    media_type: Mapped[MediaType] = mapped_column(Enum(MediaType), index=True)
+    year: Mapped[Optional[int]] = mapped_column(Integer)
+    media_item_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("media_items.id", ondelete="SET NULL"), index=True
+    )
+    mode: Mapped[str] = mapped_column(String(16), default="new")
+    tmdb_id: Mapped[Optional[str]] = mapped_column(String(64))
+    anilist_id: Mapped[Optional[str]] = mapped_column(String(64))
+    status: Mapped[DirectedSearchJobStatus] = mapped_column(
+        Enum(DirectedSearchJobStatus), default=DirectedSearchJobStatus.queued, index=True
+    )
+    phase: Mapped[str] = mapped_column(String(128), default="排队等待")
+    completed: Mapped[int] = mapped_column(Integer, default=0)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[Optional[str]] = mapped_column(Text)
+    metadata_candidates: Mapped[Optional[str]] = mapped_column(Text)
+    selected_result_id: Mapped[Optional[str]] = mapped_column(String(64))
+    confirmation_token: Mapped[Optional[str]] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    results: Mapped[List[DirectedSearchResult]] = relationship(
+        back_populates="job", cascade="all, delete-orphan"
+    )
+
+
+class DirectedSearchResult(Base):
+    """Read-only candidate details until the user explicitly applies one."""
+
+    __tablename__ = "directed_search_results"
+    __table_args__ = (
+        UniqueConstraint("job_id", "share_url", "share_file_id", name="uq_directed_search_candidate"),
+        Index("ix_directed_search_result_job_status", "job_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("directed_search_jobs.id", ondelete="CASCADE"), index=True
+    )
+    share_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    source_channel: Mapped[Optional[str]] = mapped_column(String(256))
+    candidate_title: Mapped[str] = mapped_column(String(512), nullable=False)
+    share_id: Mapped[Optional[str]] = mapped_column(String(256))
+    share_file_id: Mapped[str] = mapped_column(String(256), default="")
+    share_parent_id: Mapped[Optional[str]] = mapped_column(String(256))
+    filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    relative_path: Mapped[Optional[str]] = mapped_column(String(2048))
+    file_size: Mapped[Optional[int]] = mapped_column(BigInteger)
+    parsed_specs: Mapped[Optional[str]] = mapped_column(Text)
+    probe_status: Mapped[str] = mapped_column(String(32), default="not_requested")
+    probe_data: Mapped[Optional[str]] = mapped_column(Text)
+    semantic_score: Mapped[float] = mapped_column(Float, default=0)
+    episode_map: Mapped[Optional[str]] = mapped_column(Text)
+    coverage_status: Mapped[str] = mapped_column(String(32), default="unknown")
+    status: Mapped[DirectedSearchResultStatus] = mapped_column(
+        Enum(DirectedSearchResultStatus), default=DirectedSearchResultStatus.unconfirmed, index=True
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    job: Mapped[DirectedSearchJob] = relationship(back_populates="results")
 
 
 class AnimeCandidate(Base):
@@ -369,7 +457,9 @@ class MediaCredit(Base):
         String(64), ForeignKey("media_people.tmdb_id", ondelete="CASCADE"), index=True
     )
     credit_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    role_name: Mapped[Optional[str]] = mapped_column(String(512))
+    # TMDB may join multiple segment characters into one value.  Keep this
+    # unbounded so a long but valid character list cannot abort metadata sync.
+    role_name: Mapped[Optional[str]] = mapped_column(Text)
     display_order: Mapped[int] = mapped_column(Integer, default=0)
 
     media_item: Mapped[Optional[MediaItem]] = relationship(back_populates="credits")
@@ -418,6 +508,7 @@ class MediaSource(Base):
         String(64), ForeignKey("media_files.id", ondelete="CASCADE"), index=True
     )
     provider: Mapped[str] = mapped_column(String(64), default="quark")
+    source_channel: Mapped[Optional[str]] = mapped_column(String(256))
     share_url: Mapped[Optional[str]] = mapped_column(String(2048))
     share_id: Mapped[Optional[str]] = mapped_column(String(256))
     share_file_id: Mapped[Optional[str]] = mapped_column(String(256))

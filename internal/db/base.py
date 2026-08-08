@@ -91,6 +91,26 @@ async def init_db() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            # Older deployments created role_name as VARCHAR(512).  TMDB's
+            # character field can contain a long list of segment roles, so
+            # widen it idempotently before the worker persists new credits.
+            role_name_limit = await conn.scalar(
+                text(
+                    "SELECT character_maximum_length "
+                    "FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'media_credits' "
+                    "AND column_name = 'role_name'"
+                )
+            )
+            if role_name_limit is not None:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE media_credits "
+                        "ALTER COLUMN role_name TYPE TEXT"
+                    )
+                )
         if conn.dialect.name in {"postgresql", "sqlite"}:
             await _ensure_columns(
                 conn,
@@ -132,6 +152,11 @@ async def init_db() -> None:
                     "original_language": "VARCHAR(16)",
                     "external_ids": "TEXT",
                 },
+            )
+            await _ensure_columns(
+                conn,
+                "media_sources",
+                {"source_channel": "VARCHAR(256)"},
             )
             await _ensure_columns(
                 conn,

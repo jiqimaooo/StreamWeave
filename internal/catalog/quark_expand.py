@@ -25,6 +25,7 @@ from internal.db.models import (
     MediaType,
     SourceStatus,
 )
+from internal.catalog.dedup import deduplicate_media_item_files
 from internal.failures.registry import FailureRegistry
 
 EPISODE_RE = re.compile(r"S(\d{1,2})E(\d{1,3})", re.I)
@@ -197,19 +198,14 @@ async def materialize_verified_share(
 ) -> ExpandResult:
     """Turn an already verified video listing into file-level catalog rows."""
     result = result or ExpandResult()
-    videos = sorted(videos, key=lambda row: row["relative_path"])
-    if item.media_type in {MediaType.movie, MediaType.documentary}:
-        videos = [max(videos, key=adapter.video_quality_score)]
-    elif len(videos) > 1:
-        best_by_episode: dict[tuple[int, int], dict] = {}
-        for index, video in enumerate(videos, start=1):
-            key = episode_numbers(video["relative_path"], index)
-            current = best_by_episode.get(key)
-            if current is None or adapter.video_quality_score(
-                video
-            ) > adapter.video_quality_score(current):
-                best_by_episode[key] = video
-        videos = [best_by_episode[key] for key in sorted(best_by_episode)]
+    # Keep all semantically verified versions long enough to attach their
+    # sources.  The dedup pass below merges same-movie/same-episode files into
+    # one Emby-visible MediaFile; quality only decides the canonical row.
+    videos = sorted(
+        videos,
+        key=lambda row: adapter.video_quality_score(row),
+        reverse=True,
+    )
 
     for index, video in enumerate(videos, start=1):
         if index == 1:
@@ -239,7 +235,7 @@ async def materialize_verified_share(
                     share_url=source.share_url,
                     share_id=source.share_id,
                     share_password=source.share_password,
-                    priority=source.priority,
+                    priority=source.priority + index,
                     status=source.status,
                     demo_data=source.demo_data,
                 )
@@ -260,6 +256,7 @@ async def materialize_verified_share(
     result.items_expanded += 1
     result.item_ids.add(item.id)
     await session.flush()
+    await deduplicate_media_item_files(session, item.id)
     return result
 
 

@@ -7,6 +7,7 @@ import DashboardPage from "./pages/DashboardPage";
 import SettingsPage from "./pages/SettingsPage";
 import LogsPage from "./pages/LogsPage";
 import SearchSourcesPage from "./pages/SearchSourcesPage";
+import DirectedSearchPage from "./pages/DirectedSearchPage";
 
 function Redirect({ to }: { to: string }) {
   useEffect(() => navigate(to, true), [to]);
@@ -29,6 +30,9 @@ export default function App() {
       break;
     case "/search-sources":
       page = <SearchSourcesPage />;
+      break;
+    case "/directed-search":
+      page = <DirectedSearchPage />;
       break;
     case "/logs":
       page = <LogsPage />;

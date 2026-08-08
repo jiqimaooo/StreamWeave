@@ -13,6 +13,10 @@ type Field = {
   type?: "number" | "password" | "select";
   help?: string;
   options?: string[];
+  optionLabels?: Record<string, string>;
+  visibleWhen?: { key: string; value: string };
+  min?: number;
+  max?: number;
   wide?: boolean;
 };
 type Summary = { label: string; keys: string[]; configured?: boolean };
@@ -100,14 +104,35 @@ const sections: Section[] = [
     title: "播放链路",
     desc: "代理模式、分段与转存准备参数",
     fields: [
-      { key: "playback_mode", label: "播放模式", type: "select", options: ["proxy", "redirect"] },
-      { key: "playback_proxy_chunk_size_mb", label: "代理分段大小（MB）", type: "number" },
+      {
+        key: "playback_mode",
+        label: "播放模式",
+        type: "select",
+        options: ["proxy", "redirect"],
+        optionLabels: { proxy: "代理转发", redirect: "直连重定向" },
+      },
+      {
+        key: "playback_proxy_chunk_mode",
+        label: "代理分段方式",
+        type: "select",
+        options: ["auto", "manual"],
+        optionLabels: { auto: "自动", manual: "手动" },
+      },
+      {
+        key: "playback_proxy_chunk_size_mb",
+        label: "手动分段大小（MB）",
+        type: "number",
+        min: 8,
+        max: 512,
+        help: "可设置 8–512 MB；数值越大，请求次数越少，但单次失败后的重试成本也越高。",
+        visibleWhen: { key: "playback_proxy_chunk_mode", value: "manual" },
+      },
       { key: "transfer_wait_timeout", label: "播放准备超时（秒）", type: "number" },
       { key: "transfer_poll_interval", label: "状态轮询间隔（秒）", type: "number" },
     ],
     summaries: [
       { label: "播放模式", keys: ["playback_mode"] },
-      { label: "代理分段", keys: ["playback_proxy_chunk_size_mb"] },
+      { label: "代理分段", keys: ["playback_proxy_chunk_mode", "playback_proxy_chunk_size_mb"] },
       { label: "准备超时", keys: ["transfer_wait_timeout"] },
       { label: "轮询间隔", keys: ["transfer_poll_interval"] },
     ],
@@ -224,6 +249,11 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
   const [secretsLoading, setSecretsLoading] = useState(configuredSecretKeys.length > 0);
   const [secretsError, setSecretsError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const visibleFields = section.fields.filter((field) => (
+    !field.visibleWhen || values[field.visibleWhen.key] === field.visibleWhen.value
+  ));
+  const visibleKeys = new Set(visibleFields.map((field) => field.key));
+  const savableDirty = [...dirty].filter((key) => visibleKeys.has(key));
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -272,7 +302,7 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
   const save = useMutation({
     mutationFn: () => api<SettingsResponse>("/api/v1/settings", {
       method: "PATCH",
-      body: JSON.stringify({ values: Object.fromEntries([...dirty].map((key) => [key, values[key]])) }),
+      body: JSON.stringify({ values: Object.fromEntries(savableDirty.map((key) => [key, values[key]])) }),
     }),
     onSuccess: async () => {
       await client.invalidateQueries({ queryKey: ["settings"] });
@@ -334,7 +364,7 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
             </div>
           )}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {section.fields.map((field) => {
+            {visibleFields.map((field) => {
               const meta = group[field.key];
               const isSecret = Boolean(meta?.secret);
               const secretVisible = visibleSecrets.has(field.key);
@@ -353,7 +383,11 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
                       onChange={(event) => change(field.key, event.target.value)}
                       className={inputClass}
                     >
-                      {field.options?.map((option) => <option key={option}>{option}</option>)}
+                      {field.options?.map((option) => (
+                        <option key={option} value={option}>
+                          {field.optionLabels?.[option] || option}
+                        </option>
+                      ))}
                     </select>
                   ) : (
                     <div className={isSecret ? "relative" : ""}>
@@ -361,6 +395,8 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
                         id={`setting-${section.key}-${field.key}`}
                         type={isSecret ? (secretVisible ? "text" : "password") : field.type === "number" ? "number" : "text"}
                         step={field.key === "transfer_poll_interval" ? "0.1" : undefined}
+                        min={field.min}
+                        max={field.max}
                         value={values[field.key] || ""}
                         placeholder={isSecret && secretsLoading ? "正在读取已保存的凭据…" : ""}
                         onChange={(event) => change(field.key, event.target.value)}
@@ -389,6 +425,11 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
               );
             })}
           </div>
+          {section.key === "playback" && values.playback_proxy_chunk_mode === "auto" && (
+            <div role="note" className="rounded-xl border border-blue-100 bg-blue-50/60 px-3.5 py-3 text-xs leading-5 text-slate-600">
+              自动模式会根据影片体积和时长，在 64、128、256、512 MB 中选择至少覆盖约一分钟平均播放数据的分段；元数据不足时会把已保存的手动值限制在 64–512 MB 范围内作为兜底。此设置仅对“代理转发”生效。
+            </div>
+          )}
           {secretsError && <Alert tone="danger">已保存的凭据读取失败：{secretsError}</Alert>}
           {testResult && <Alert tone={testResult.ok ? "info" : "danger"}>{testResult.message}</Alert>}
           {save.error && <Alert tone="danger">{(save.error as Error).message}</Alert>}
@@ -404,8 +445,8 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
           </div>
           <div className="flex items-center justify-end gap-2">
             <Button variant="secondary" onClick={onClose}>取消</Button>
-            <Button disabled={!dirty.size || save.isPending} onClick={() => save.mutate()}>
-              {save.isPending ? "保存中…" : dirty.size ? `保存更改（${dirty.size}）` : "保存更改"}
+            <Button disabled={!savableDirty.length || save.isPending} onClick={() => save.mutate()}>
+              {save.isPending ? "保存中…" : savableDirty.length ? `保存更改（${savableDirty.length}）` : "保存更改"}
             </Button>
           </div>
         </div>
@@ -425,13 +466,22 @@ function SummaryValue({ summary, group }: { summary: Summary; group: Record<stri
   if (value === null || value === undefined || value === "") return <span className="font-normal text-slate-400">未设置</span>;
   if (key === "trending_source") return <>{value === "douban" ? "豆瓣" : "TMDB"}</>;
   if (key === "playback_mode") return <>{value === "proxy" ? "代理转发" : "直连重定向"}</>;
+  if (key === "playback_proxy_chunk_mode") return <>{playbackChunkSummary(group)}</>;
   return <>{String(value)}{summaryUnit(key)}</>;
 }
 
 function summaryTitle(summary: Summary, group: Record<string, SettingValue>) {
   if (summary.configured) return summary.keys.some((key) => group[key]?.configured) ? "已配置" : "未配置";
+  if (summary.keys[0] === "playback_proxy_chunk_mode") return playbackChunkSummary(group);
   const value = group[summary.keys[0]]?.value;
   return value === null || value === undefined || value === "" ? "未设置" : String(value);
+}
+
+function playbackChunkSummary(group: Record<string, SettingValue>) {
+  const mode = group.playback_proxy_chunk_mode?.value;
+  const size = group.playback_proxy_chunk_size_mb?.value;
+  if (mode === "auto") return "自动 · 64–512 MB";
+  return `手动 · ${size ?? 256} MB`;
 }
 
 function summaryUnit(key: string) {

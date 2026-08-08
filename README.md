@@ -126,8 +126,8 @@ data/media-library/
 
 代理模式针对夸克 CDN 做了额外处理：
 
-- 无 Range 和开放式 Range 会转换为可配置的有界分段；
-- 默认分段大小为 8 MiB；
+- 无 Range、开放式 Range 和超大显式 Range 会转换为可配置的有界分段；
+- 默认使用 256 MiB 手动分段，也可按影片体积和时长自动选择 64/128/256/512 MiB；
 - 不复用不稳定的 CDN Keep-Alive 连接；
 - 流式传输前提交数据库事务，允许 Emby 并发读取文件头、尾部和播放区间；
 - 透传 `Content-Range`、`Content-Length`、`ETag` 等播放所需响应头。
@@ -178,7 +178,8 @@ TMDB_READ_ACCESS_TOKEN=TMDB_API_Read_Access_Token
 TRENDING_SOURCE=douban
 
 PLAYBACK_MODE=proxy
-PLAYBACK_PROXY_CHUNK_SIZE_MB=8
+PLAYBACK_PROXY_CHUNK_MODE=manual
+PLAYBACK_PROXY_CHUNK_SIZE_MB=256
 ```
 
 完整变量和默认值见 [`.env.example`](.env.example)。
@@ -317,7 +318,8 @@ docker exec sw-emby /bin/ffprobe -v error \
 | `PUBLIC_API_BASE` | `http://localhost:8080` | 写入 STRM 的 API 地址，必须能被 Emby 访问 |
 | `PLAY_TOKEN` | 示例值 | STRM 独立播放令牌，生产环境必须更换 |
 | `PLAYBACK_MODE` | `redirect` | 推荐生产环境显式设为 `proxy` |
-| `PLAYBACK_PROXY_CHUNK_SIZE_MB` | `8` | 无界 Range 转换后的块大小 |
+| `PLAYBACK_PROXY_CHUNK_MODE` | `manual` | `manual` 使用指定大小；`auto` 按码率自动选择 64/128/256/512 MB |
+| `PLAYBACK_PROXY_CHUNK_SIZE_MB` | `256` | 手动代理分段大小；自动模式下作为元数据缺失时的安全兜底 |
 | `QUARK_ADAPTER_MODE` | `mock` | `mock`、`direct` 或 `real` |
 | `QUARK_COOKIE` | 空 | `direct` 模式个人账号 Cookie |
 | `QUARK_CACHE_ROOT` | `/StreamWeaveCache` | 当前夸克 provider 的个人网盘转存目录 |

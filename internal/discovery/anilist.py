@@ -41,6 +41,28 @@ ANILIST_COLLECTIONS = (
     ANILIST_CLASSIC_GLOBAL_COLLECTION,
     ANILIST_CLASSIC_CN_COLLECTION,
 )
+ANILIST_CLASSIC_CN_PRIORITY_TITLES = (
+    "时光代理人",
+    "凡人修仙传",
+    "灵笼",
+    "雾山五行",
+    "伍六七",
+    "一人之下",
+    "画江湖之不良人",
+    "全职高手",
+    "魔道祖师",
+    "天官赐福",
+    "斗破苍穹",
+    "吞噬星空",
+    "仙逆",
+    "诡秘之主",
+    "凸变英雄X",
+    "中国奇谭",
+    "大理寺日志",
+    "罗小黑战记",
+    "风灵玉秀",
+    "星游记",
+)
 
 _EXCLUDED_TITLE_RE = re.compile(
     r"(?:\b(?:specials?|short(?:\s+film)?|music|pv|cm)\b|"
@@ -108,6 +130,47 @@ def _title_keys(value: str) -> set[str]:
     )
     keys.add(_title_key(base))
     return {key for key in keys if key}
+
+
+_ANILIST_CLASSIC_CN_PRIORITY_KEYS = tuple(
+    (rank, _title_keys(title))
+    for rank, title in enumerate(ANILIST_CLASSIC_CN_PRIORITY_TITLES)
+)
+
+
+def _cn_priority_rank(entry: AniListEntry) -> int | None:
+    entry_keys = {
+        key for title in (*entry.aliases, *entry.relation_aliases) for key in _title_keys(title)
+    }
+    for rank, title_keys in _ANILIST_CLASSIC_CN_PRIORITY_KEYS:
+        if entry_keys.intersection(title_keys) or any(
+            title_key in entry_key
+            for title_key in title_keys
+            for entry_key in entry_keys
+        ):
+            return rank
+    return None
+
+
+def _prioritize_cn_classics(
+    priority_rows: list[AniListEntry],
+    dynamic_rows: list[AniListEntry],
+) -> list[AniListEntry]:
+    seen: set[int] = set()
+    seen_priority_ranks: set[int] = set()
+    rows: list[tuple[int | None, int, AniListEntry]] = []
+    for index, entry in enumerate([*priority_rows, *dynamic_rows]):
+        if entry.anilist_id in seen:
+            continue
+        seen.add(entry.anilist_id)
+        priority_rank = _cn_priority_rank(entry)
+        if priority_rank is not None:
+            if priority_rank in seen_priority_ranks:
+                continue
+            seen_priority_ranks.add(priority_rank)
+        rows.append((priority_rank, index, entry))
+    rows.sort(key=lambda row: (row[0] is None, row[0] if row[0] is not None else 9999, row[1]))
+    return [entry for _, _, entry in rows]
 
 
 def _entry_from_raw(raw: dict) -> AniListEntry | None:
@@ -179,15 +242,22 @@ def _is_series(entry: AniListEntry) -> bool:
 class AniListClient:
     QUERY = """
     query AnimeCandidates(
-      $page: Int!, $perPage: Int!, __SEASON_VARIABLES__$status: MediaStatus,
-      __COUNTRY_VARIABLES__$sort: [MediaSort]
+      $page: Int!, $perPage: Int!,
+      __SEARCH_VARIABLES__
+      __SEASON_VARIABLES__
+      __STATUS_VARIABLES__
+      __COUNTRY_VARIABLES__
+      $sort: [MediaSort]
     ) {
       Page(page: $page, perPage: $perPage) {
         pageInfo { hasNextPage }
         media(
           type: ANIME, format_in: [TV, ONA], isAdult: false,
-          __SEASON_FILTERS__status: $status,
-          __COUNTRY_FILTERS__sort: $sort
+          __SEARCH_FILTERS__
+          __SEASON_FILTERS__
+          __STATUS_FILTERS__
+          __COUNTRY_FILTERS__
+          sort: $sort
         ) {
           id title { romaji english native } synonyms season seasonYear status
           averageScore popularity format episodes duration countryOfOrigin
@@ -211,6 +281,13 @@ class AniListClient:
     async def _page(self, variables: dict) -> tuple[list[AniListEntry], bool]:
         retries = max(0, self.settings.anilist_max_retries)
         request_variables = dict(variables)
+        if request_variables.get("search"):
+            search_variables = "$search: String, "
+            search_filters = "search: $search, "
+        else:
+            search_variables = ""
+            search_filters = ""
+            request_variables.pop("search", None)
         if request_variables.get("season"):
             season_variables = "$season: MediaSeason, $seasonYear: Int, "
             season_filters = "season: $season, seasonYear: $seasonYear, "
@@ -219,6 +296,21 @@ class AniListClient:
             season_filters = ""
             request_variables.pop("season", None)
             request_variables.pop("seasonYear", None)
+        status = request_variables.get("status")
+        statuses = request_variables.get("statuses")
+        if statuses:
+            status_variables = "$statuses: [MediaStatus], "
+            status_filters = "status_in: $statuses, "
+            request_variables.pop("status", None)
+        elif status:
+            status_variables = "$status: MediaStatus, "
+            status_filters = "status: $status, "
+            request_variables.pop("statuses", None)
+        else:
+            status_variables = ""
+            status_filters = ""
+            request_variables.pop("status", None)
+            request_variables.pop("statuses", None)
         country = request_variables.get("country")
         country_not_in = request_variables.get("countryNotIn")
         if country:
@@ -234,8 +326,14 @@ class AniListClient:
             country_filters = ""
             request_variables.pop("country", None)
             request_variables.pop("countryNotIn", None)
-        query = self.QUERY.replace("__SEASON_VARIABLES__", season_variables).replace(
+        query = self.QUERY.replace("__SEARCH_VARIABLES__", search_variables).replace(
+            "__SEARCH_FILTERS__", search_filters
+        )
+        query = query.replace("__SEASON_VARIABLES__", season_variables).replace(
             "__SEASON_FILTERS__", season_filters
+        )
+        query = query.replace("__STATUS_VARIABLES__", status_variables).replace(
+            "__STATUS_FILTERS__", status_filters
         )
         query = query.replace("__COUNTRY_VARIABLES__", country_variables).replace(
             "__COUNTRY_FILTERS__", country_filters
@@ -293,8 +391,10 @@ class AniListClient:
         season: str | None = None,
         season_year: int | None = None,
         status: str | None = None,
+        statuses: list[str] | None = None,
         country: str | None = None,
         exclude_countries: list[str] | None = None,
+        search: str | None = None,
     ) -> list[AniListEntry]:
         rows: list[AniListEntry] = []
         page = 1
@@ -306,8 +406,10 @@ class AniListClient:
                     "season": season,
                     "seasonYear": season_year,
                     "status": status,
+                    "statuses": statuses,
                     "country": country,
                     "countryNotIn": exclude_countries,
+                    "search": search,
                     "sort": sort,
                 }
             )
@@ -317,9 +419,33 @@ class AniListClient:
             page += 1
         return rows[:limit]
 
+    async def fetch_cn_priority_pool(self, dynamic_rows: list[AniListEntry]) -> list[AniListEntry]:
+        keyed = {_title_key(alias) for row in dynamic_rows for alias in row.aliases}
+        missing_titles = [
+            title
+            for title in ANILIST_CLASSIC_CN_PRIORITY_TITLES
+            if not keyed.intersection(_title_keys(title))
+        ]
+        searched = await asyncio.gather(
+            *(
+                self.fetch_pool(
+                    limit=3,
+                    sort=["SEARCH_MATCH", "POPULARITY_DESC"],
+                    statuses=["RELEASING", "FINISHED"],
+                    country="CN",
+                    search=title,
+                )
+                for title in missing_titles
+            )
+        )
+        return _prioritize_cn_classics(
+            [entry for rows in searched for entry in rows],
+            dynamic_rows,
+        )
+
     async def candidate_pools(self, today: date | None = None) -> dict[str, list[AniListEntry]]:
         season, year = current_anilist_season(today)
-        seasonal, global_classics, cn_classics = await asyncio.gather(
+        seasonal, global_classics, dynamic_cn_classics = await asyncio.gather(
             self.fetch_pool(
                 limit=100,
                 sort=["POPULARITY_DESC"],
@@ -336,10 +462,11 @@ class AniListClient:
             self.fetch_pool(
                 limit=100,
                 sort=["SCORE_DESC", "POPULARITY_DESC"],
-                status="FINISHED",
+                statuses=["RELEASING", "FINISHED"],
                 country="CN",
             ),
         )
+        cn_classics = await self.fetch_cn_priority_pool(dynamic_cn_classics)
         return {
             ANILIST_SEASONAL_COLLECTION: seasonal,
             ANILIST_CLASSIC_GLOBAL_COLLECTION: global_classics,

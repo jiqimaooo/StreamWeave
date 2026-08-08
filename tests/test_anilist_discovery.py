@@ -24,9 +24,11 @@ from internal.db.models import (
 from internal.discovery.anilist import (
     ANILIST_CLASSIC_CN_COLLECTION,
     ANILIST_CLASSIC_GLOBAL_COLLECTION,
+    ANILIST_CLASSIC_CN_PRIORITY_TITLES,
     ANILIST_SEASONAL_COLLECTION,
     AniListClient,
     AniListEntry,
+    _prioritize_cn_classics,
     sync_anime_targets,
     write_anime_migration_dry_run,
 )
@@ -123,6 +125,162 @@ async def test_anilist_public_query_filters_non_series_entries():
     assert [row.title for row in rows] == ["时光代理人"]
     assert observed["country"] == "CN"
     assert observed["status"] == "FINISHED"
+
+
+@pytest.mark.asyncio
+async def test_anilist_public_query_supports_multiple_release_statuses():
+    observed = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        observed.update(payload["variables"])
+        assert "status_in: $statuses" in payload["query"]
+        assert "status: $status" not in payload["query"]
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "Page": {
+                        "pageInfo": {"hasNextPage": False},
+                        "media": [
+                            {
+                                "id": 3,
+                                "title": {"native": "连载国漫"},
+                                "synonyms": [],
+                                "status": "RELEASING",
+                                "averageScore": 85,
+                                "popularity": 9000,
+                                "format": "ONA",
+                                "episodes": 12,
+                                "duration": 24,
+                                "countryOfOrigin": "CN",
+                                "startDate": {"year": 2026},
+                                "relations": {"edges": []},
+                            },
+                            {
+                                "id": 4,
+                                "title": {"native": "完结国漫"},
+                                "synonyms": [],
+                                "status": "FINISHED",
+                                "averageScore": 84,
+                                "popularity": 8000,
+                                "format": "TV",
+                                "episodes": 12,
+                                "duration": 24,
+                                "countryOfOrigin": "CN",
+                                "startDate": {"year": 2025},
+                                "relations": {"edges": []},
+                            },
+                        ],
+                    }
+                }
+            },
+        )
+
+    settings = get_settings().model_copy(update={"anilist_api_url": "https://graphql.anilist.test"})
+    rows = await AniListClient(settings, httpx.MockTransport(handler)).fetch_pool(
+        limit=20,
+        sort=["SCORE_DESC", "POPULARITY_DESC"],
+        statuses=["RELEASING", "FINISHED"],
+        country="CN",
+    )
+
+    assert [row.status for row in rows] == ["RELEASING", "FINISHED"]
+    assert observed["statuses"] == ["RELEASING", "FINISHED"]
+    assert observed["country"] == "CN"
+
+
+@pytest.mark.asyncio
+async def test_anilist_public_query_supports_title_search():
+    observed = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        observed.update(payload["variables"])
+        assert "search: $search" in payload["query"]
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "Page": {
+                        "pageInfo": {"hasNextPage": False},
+                        "media": [
+                            {
+                                "id": 5,
+                                "title": {"native": "凡人修仙传"},
+                                "synonyms": [],
+                                "status": "RELEASING",
+                                "averageScore": 76,
+                                "popularity": 3000,
+                                "format": "ONA",
+                                "episodes": 52,
+                                "duration": 20,
+                                "countryOfOrigin": "CN",
+                                "startDate": {"year": 2026},
+                                "relations": {"edges": []},
+                            },
+                        ],
+                    }
+                }
+            },
+        )
+
+    settings = get_settings().model_copy(update={"anilist_api_url": "https://graphql.anilist.test"})
+    rows = await AniListClient(settings, httpx.MockTransport(handler)).fetch_pool(
+        limit=3,
+        sort=["SEARCH_MATCH", "POPULARITY_DESC"],
+        statuses=["RELEASING", "FINISHED"],
+        country="CN",
+        search="凡人修仙传",
+    )
+
+    assert rows[0].title == "凡人修仙传"
+    assert observed["search"] == "凡人修仙传"
+
+
+@pytest.mark.asyncio
+async def test_anilist_cn_pool_includes_releasing_and_finished():
+    settings = get_settings().model_copy(update={"anilist_api_url": "https://graphql.anilist.test"})
+    client = AniListClient(settings)
+    calls = []
+
+    async def fake_fetch_pool(**kwargs):
+        calls.append(kwargs)
+        return []
+
+    client.fetch_pool = fake_fetch_pool
+    await client.candidate_pools()
+
+    cn_call = next(call for call in calls if call.get("country") == "CN")
+    assert cn_call["statuses"] == ["RELEASING", "FINISHED"]
+    assert "status" not in cn_call
+
+
+def test_anilist_cn_classics_prioritize_chinese_audience_titles():
+    dynamic_rows = [
+        _entry(201 + index, f"普通国漫{index}", country="CN")
+        for index in range(30)
+    ]
+    mortal = _entry(260, "凡人修仙传 第四季", country="CN")
+
+    rows = _prioritize_cn_classics([mortal], dynamic_rows)
+
+    assert rows[0].title == "凡人修仙传 第四季"
+    assert "凡人修仙传" in ANILIST_CLASSIC_CN_PRIORITY_TITLES
+
+
+def test_anilist_cn_priority_keeps_one_featured_entry_per_title():
+    dynamic_rows = [_entry(201, "普通国漫", country="CN")]
+    priority_rows = [
+        _entry(260, "凡人修仙传", country="CN"),
+        _entry(261, "凡人修仙传 第四季", country="CN"),
+        _entry(263, "凡人修仙传·年番", country="CN"),
+        _entry(262, "灵笼", country="CN"),
+    ]
+
+    rows = _prioritize_cn_classics(priority_rows, dynamic_rows)
+
+    assert [row.title for row in rows[:3]] == ["凡人修仙传", "灵笼", "普通国漫"]
 
 
 @pytest.mark.asyncio

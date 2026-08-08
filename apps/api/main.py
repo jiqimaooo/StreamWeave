@@ -26,6 +26,7 @@ from apps.api.routes import (
     auth,
     catalog,
     dashboard,
+    directed_search,
     maintenance,
     playback,
     search_sources,
@@ -93,6 +94,7 @@ app.add_middleware(
 
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(dashboard.router, prefix="/api/v1")
+app.include_router(directed_search.router, prefix="/api/v1")
 app.include_router(maintenance.router, prefix="/api/v1")
 app.include_router(catalog.router, prefix="/api/v1")
 app.include_router(playback.router, prefix="/api/v1")

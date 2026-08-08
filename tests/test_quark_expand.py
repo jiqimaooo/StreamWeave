@@ -4,8 +4,16 @@ import json
 import pytest
 from sqlalchemy import select
 
-from internal.catalog.quark_expand import expand_quark_shares
-from internal.db.models import MediaFile, MediaItem, MediaSource, MediaType, SourceStatus
+from internal.catalog.dedup import deduplicate_media_item_files
+from internal.catalog.quark_expand import expand_quark_shares, materialize_verified_share
+from internal.db.models import (
+    ItemStatus,
+    MediaFile,
+    MediaItem,
+    MediaSource,
+    MediaType,
+    SourceStatus,
+)
 
 
 class ListingAdapter:
@@ -31,6 +39,88 @@ class ListingAdapter:
                 "size": 102,
             },
         ]
+
+
+class MovieListingAdapter:
+    @staticmethod
+    def video_quality_score(item):
+        return 0, 0, int(item.get("size") or 0)
+
+
+@pytest.mark.asyncio
+async def test_two_share_urls_for_one_movie_stay_one_media_file(session):
+    item = MediaItem(
+        id="same-movie",
+        media_type=MediaType.movie,
+        title="海上钢琴师",
+        year=1998,
+        tmdb_id="10376",
+    )
+    first = MediaFile(
+        id="same-movie-a",
+        media_item_id=item.id,
+        filename="The.Legend.of.1900.1080p.mkv",
+        file_size=1_000,
+        status=ItemStatus.active,
+    )
+    second = MediaFile(
+        id="same-movie-b",
+        media_item_id=item.id,
+        filename="The.Legend.of.1900.4K.mkv",
+        file_size=2_000,
+        status=ItemStatus.active,
+    )
+    source_a = MediaSource(
+        id="same-source-a",
+        media_file_id=first.id,
+        share_url="https://pan.quark.cn/s/same-movie-a",
+        share_file_id="file-a",
+        status=SourceStatus.available,
+    )
+    source_b = MediaSource(
+        id="same-source-b",
+        media_file_id=second.id,
+        share_url="https://pan.quark.cn/s/same-movie-b",
+        share_file_id="file-b",
+        status=SourceStatus.available,
+    )
+    session.add_all([item, first, second, source_a, source_b])
+    await session.flush()
+
+    videos = [
+        {
+            "fid": "feature",
+            "parent_id": "root",
+            "file_name": "The.Legend.of.1900.1998.mkv",
+            "relative_path": "The.Legend.of.1900.1998.mkv",
+            "size": 1_000,
+        }
+    ]
+    await materialize_verified_share(
+        session, MovieListingAdapter(), item, first, source_a, videos
+    )
+    await materialize_verified_share(
+        session, MovieListingAdapter(), item, second, source_b, videos
+    )
+
+    active_files = (
+        await session.execute(
+            select(MediaFile).where(
+                MediaFile.media_item_id == item.id,
+                MediaFile.status == ItemStatus.active,
+            )
+        )
+    ).scalars().all()
+    assert len(active_files) == 1
+    sources = (
+        await session.execute(
+            select(MediaSource).where(MediaSource.media_file_id == active_files[0].id)
+        )
+    ).scalars().all()
+    assert {row.share_url for row in sources} == {
+        source_a.share_url,
+        source_b.share_url,
+    }
 
 
 @pytest.mark.asyncio
@@ -59,6 +149,65 @@ async def test_expand_share_creates_file_level_sources(session):
     sources = (await session.execute(select(MediaSource))).scalars().all()
     assert {row.share_file_id for row in sources} == {"episode-1", "episode-2"}
     assert {row.share_parent_id for row in sources} == {"season-1"}
+
+
+@pytest.mark.asyncio
+async def test_duplicate_movie_files_merge_sources_into_one_primary(session):
+    item = MediaItem(
+        id="duplicate-movie",
+        media_type=MediaType.movie,
+        title="海上钢琴师",
+        year=1998,
+        tmdb_id="3782",
+    )
+    first = MediaFile(
+        id="duplicate-movie-a",
+        media_item_id=item.id,
+        filename="The.Legend.of.1900.1080p.mkv",
+        logical_path="STRM/电影/其他/海上钢琴师 (1998)/movie.strm",
+        file_size=1_000,
+        status=ItemStatus.active,
+    )
+    second = MediaFile(
+        id="duplicate-movie-b",
+        media_item_id=item.id,
+        filename="海上钢琴师.mkv",
+        file_size=900,
+        status=ItemStatus.active,
+    )
+    source_a = MediaSource(
+        id="duplicate-source-a",
+        media_file_id=first.id,
+        share_url="https://pan.quark.cn/s/movie-a",
+        share_file_id="file-a",
+        status=SourceStatus.available,
+    )
+    source_b = MediaSource(
+        id="duplicate-source-b",
+        media_file_id=second.id,
+        share_url="https://pan.quark.cn/s/movie-b",
+        share_file_id="file-b",
+        status=SourceStatus.available,
+    )
+    session.add_all([item, first, second, source_a, source_b])
+    await session.flush()
+
+    report = await deduplicate_media_item_files(session, item.id)
+
+    assert len(report) == 1
+    await session.refresh(second)
+    await session.refresh(source_b)
+    assert second.status == ItemStatus.invalid
+    assert source_b.media_file_id == first.id
+    active_files = (
+        await session.execute(
+            select(MediaFile).where(
+                MediaFile.media_item_id == item.id,
+                MediaFile.status == ItemStatus.active,
+            )
+        )
+    ).scalars().all()
+    assert [row.id for row in active_files] == [first.id]
 
 
 class ShortDramaAdapter(ListingAdapter):

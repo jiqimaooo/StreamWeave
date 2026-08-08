@@ -91,6 +91,72 @@ async def test_public_page_prefetch_populates_local_index(session):
     assert source.last_message_id == 321
 
 
+@pytest.mark.asyncio
+async def test_excluded_index_entry_is_not_resurrected(session):
+    excluded = SearchCandidate(
+        title="海上钢琴师 书评",
+        share_url="https://pan.quark.cn/s/book-review",
+    )
+    assert await store_candidates(session, [excluded]) == 0
+
+    # A stale row from an older deployment is invalidated and remains so even
+    # when the same URL is seen again with a neutral title.
+    row = SearchIndexEntry(
+        id="stale-book-review",
+        share_url=excluded.share_url,
+        raw_title=excluded.title,
+        normalized_text="海上钢琴师书评",
+        status="available",
+    )
+    session.add(row)
+    await session.flush()
+    assert await search_local_candidates(session, "海上钢琴师", 1998) == []
+    await store_candidates(
+        session,
+        [
+            SearchCandidate(
+                title="海上钢琴师 1998 4K",
+                share_url=excluded.share_url,
+            )
+        ],
+    )
+    await session.refresh(row)
+    assert row.status == "invalid"
+    assert await search_local_candidates(session, "海上钢琴师", 1998) == []
+
+
+@pytest.mark.asyncio
+async def test_remote_search_deduplicates_same_url_across_channels():
+    settings = get_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        channel = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(
+            200,
+            text=(
+                '<div class="tgme_widget_message_wrap">'
+                f'<div data-post="{channel}/100">'
+                '<div class="tgme_widget_message_text">'
+                '海上钢琴师 1998 '
+                'https://pan.quark.cn/s/sameResult'
+                '</div></div></div>'
+            ),
+        )
+
+    client = IndependentSearchClient(
+        settings,
+        httpx.MockTransport(handler),
+        channels=[
+            {"name": "一", "channel_id": "one"},
+            {"name": "二", "channel_id": "two"},
+        ],
+    )
+    rows = await client.search_remote("海上钢琴师", 1998)
+    assert [row.share_url for row in rows] == [
+        "https://pan.quark.cn/s/sameResult"
+    ]
+
+
 def test_roundup_post_assigns_each_share_its_nearest_resource_title():
     client = IndependentSearchClient(get_settings())
     html = """

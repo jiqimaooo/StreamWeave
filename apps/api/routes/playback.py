@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import Optional
@@ -7,11 +9,13 @@ from typing import Optional
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
+from sqlalchemy import select
 from starlette.responses import StreamingResponse
 
 from apps.api.deps import DbSession, get_redis
 from internal.config.settings import get_settings
 from internal.config.runtime import get_effective_settings
+from internal.db.models import MediaEpisode, MediaFile, MediaItem
 from internal.playback.prewarm import schedule_next_episode_prewarm
 from internal.playback.resolver import PlaybackResolver
 from adapters.quark.factory import get_quark_adapter
@@ -19,29 +23,165 @@ from adapters.quark.mock import MockQuarkAdapter
 
 router = APIRouter(tags=["playback"])
 
+_MIB = 1024 * 1024
+_AUTO_CHUNK_BUCKETS_MB = (64, 128, 256, 512)
+_AUTO_BUFFER_SECONDS = 60
+_PARALLEL_SEGMENT_SIZE = 8 * _MIB
+_PARALLEL_CONNECTIONS = 4
+_PARALLEL_BACKGROUND_CONNECTIONS = 16
+_PARALLEL_SEGMENT_ATTEMPTS = 3
+_PARALLEL_SEGMENT_TIMEOUT_SECONDS = 30
+_PROXY_YIELD_SIZE = 256 * 1024
+
+
+@dataclass(frozen=True)
+class _PlaybackMediaProfile:
+    file_size: int | None = None
+    runtime_seconds: int | None = None
+
 
 def _is_media_probe(user_agent: str | None) -> bool:
     value = (user_agent or "").lower()
     return any(marker in value for marker in ("lavf/", "ffprobe", "ffmpeg"))
 
 
-def _bounded_proxy_range(range_header: str | None, chunk_size: int) -> str:
+def _bounded_proxy_range(
+    range_header: str | None,
+    chunk_size: int,
+    total_size: int | None = None,
+) -> str:
     """Bound CDN requests that would otherwise stream to EOF very slowly."""
     if not range_header:
-        return f"bytes=0-{chunk_size - 1}"
-    match = re.fullmatch(r"bytes=(\d+)-", range_header.strip(), re.IGNORECASE)
-    if not match:
+        end = chunk_size - 1
+        if total_size and total_size > 0:
+            end = min(end, total_size - 1)
+        return f"bytes=0-{end}"
+    normalized = range_header.strip()
+    open_ended = re.fullmatch(r"bytes=(\d+)-", normalized, re.IGNORECASE)
+    bounded = re.fullmatch(
+        r"bytes=(\d+)-(\d+)", normalized, re.IGNORECASE
+    )
+    suffix = re.fullmatch(r"bytes=-(\d+)", normalized, re.IGNORECASE)
+    if suffix:
+        length = min(int(suffix.group(1)), chunk_size)
+        return f"bytes=-{length}"
+    if not open_ended and not bounded:
         return range_header
-    start = int(match.group(1))
-    return f"bytes={start}-{start + chunk_size - 1}"
+    start = int((open_ended or bounded).group(1))
+    requested_end = int(bounded.group(2)) if bounded else None
+    end = start + chunk_size - 1
+    if requested_end is not None:
+        end = min(end, requested_end)
+    if total_size and 0 <= start < total_size:
+        end = min(end, total_size - 1)
+    return f"bytes={start}-{end}"
 
 
 def _proxy_range(
     range_header: str | None,
     chunk_size: int,
     user_agent: str | None,
+    total_size: int | None = None,
 ) -> str | None:
-    return _bounded_proxy_range(range_header, chunk_size)
+    return _bounded_proxy_range(range_header, chunk_size, total_size)
+
+
+def _byte_range(value: str | None) -> tuple[int, int] | None:
+    match = re.fullmatch(
+        r"bytes=(\d+)-(\d+)",
+        (value or "").strip(),
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    start, end = (int(part) for part in match.groups())
+    if start > end:
+        return None
+    return start, end
+
+
+def _suffix_range_length(value: str | None) -> int | None:
+    match = re.fullmatch(
+        r"bytes=-(\d+)",
+        (value or "").strip(),
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    length = int(match.group(1))
+    return length if length > 0 else None
+
+
+def _is_supported_proxy_range(value: str | None) -> bool:
+    if not value:
+        return True
+    normalized = value.strip()
+    if _suffix_range_length(normalized) is not None:
+        return True
+    match = re.fullmatch(
+        r"bytes=(\d+)-(\d*)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if not match:
+        return False
+    start = int(match.group(1))
+    return not match.group(2) or start <= int(match.group(2))
+
+
+def _positive_int(value: str | None) -> int | None:
+    try:
+        parsed = int(value or "")
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _auto_proxy_chunk_size_mb(
+    profile: _PlaybackMediaProfile,
+    fallback_mb: int,
+) -> int:
+    """Choose a chunk that covers roughly one minute of average bitrate."""
+    if profile.file_size and profile.runtime_seconds:
+        target_mb = (
+            profile.file_size
+            / profile.runtime_seconds
+            * _AUTO_BUFFER_SECONDS
+            / _MIB
+        )
+        for bucket in _AUTO_CHUNK_BUCKETS_MB:
+            if target_mb <= bucket:
+                return bucket
+        return _AUTO_CHUNK_BUCKETS_MB[-1]
+    return max(
+        _AUTO_CHUNK_BUCKETS_MB[0],
+        min(fallback_mb, _AUTO_CHUNK_BUCKETS_MB[-1]),
+    )
+
+
+async def _playback_media_profile(db, media_file_id: str) -> _PlaybackMediaProfile:
+    row = (
+        await db.execute(
+            select(
+                MediaFile.file_size,
+                MediaItem.runtime_minutes,
+                MediaEpisode.runtime_minutes,
+            )
+            .join(MediaItem, MediaItem.id == MediaFile.media_item_id)
+            .outerjoin(MediaEpisode, MediaEpisode.id == MediaFile.episode_id)
+            .where(MediaFile.id == media_file_id)
+        )
+    ).one_or_none()
+    if row is None:
+        return _PlaybackMediaProfile()
+    file_size, item_runtime, episode_runtime = row
+    runtime_minutes = episode_runtime or item_runtime
+    return _PlaybackMediaProfile(
+        file_size=int(file_size) if file_size and file_size > 0 else None,
+        runtime_seconds=(int(runtime_minutes) * 60)
+        if runtime_minutes and runtime_minutes > 0
+        else None,
+    )
 
 
 def _content_range(value: str | None) -> tuple[int, int, int] | None:
@@ -88,6 +228,17 @@ async def play(
         playback_cache=playback_cache,
     )
     result = await resolver.resolve(media_file_id, token, client_ip=client_ip)
+    media_profile = _PlaybackMediaProfile()
+    proxy_chunk_size = settings.playback_proxy_chunk_size_mb * _MIB
+    if result.status_code == 302 and result.location and result.mode == "proxy":
+        # Load the profile before commit. Streaming responses can stay open for
+        # minutes, so no database transaction should be created afterwards.
+        media_profile = await _playback_media_profile(db, media_file_id)
+        if settings.playback_proxy_chunk_mode == "auto":
+            proxy_chunk_size = _auto_proxy_chunk_size_mb(
+                media_profile,
+                settings.playback_proxy_chunk_size_mb,
+            ) * _MIB
     # Streaming responses may stay open while players issue another Range
     # request. Commit resolver updates now so concurrent ranges do not block on
     # the personal-copy row until the previous response finishes.
@@ -107,36 +258,89 @@ async def play(
                     ),
                 )
                 request.app.state.playback_http_client = client
+
+            parallel_segment_semaphore = getattr(
+                request.app.state,
+                "playback_parallel_segment_semaphore",
+                None,
+            )
+            if parallel_segment_semaphore is None:
+                parallel_segment_semaphore = asyncio.Semaphore(
+                    _PARALLEL_BACKGROUND_CONNECTIONS
+                )
+                request.app.state.playback_parallel_segment_semaphore = (
+                    parallel_segment_semaphore
+                )
+
+            request_range = request.headers.get("range")
+            user_agent = request.headers.get("user-agent")
+            stitch_chunks = (
+                request.method == "GET"
+                and _is_media_probe(user_agent)
+                and _is_open_ended_range(request_range)
+            )
+            if not _is_supported_proxy_range(request_range):
+                invalid_range_headers = {}
+                if media_profile.file_size:
+                    invalid_range_headers["Content-Range"] = (
+                        f"bytes */{media_profile.file_size}"
+                    )
+                return Response(status_code=416, headers=invalid_range_headers)
+            response_range = (
+                "bytes=0-0"
+                if request.method == "HEAD" and not request_range
+                else _proxy_range(
+                    request_range,
+                    proxy_chunk_size,
+                    user_agent,
+                    media_profile.file_size,
+                )
+            )
+            upstream_range = response_range
+            parallel_target_range = _byte_range(response_range)
+            if (
+                request.method == "GET"
+                and parallel_target_range
+                and parallel_target_range[1] - parallel_target_range[0] + 1
+                > _PARALLEL_SEGMENT_SIZE
+            ):
+                first_start = parallel_target_range[0]
+                upstream_range = (
+                    f"bytes={first_start}-"
+                    f"{first_start + _PARALLEL_SEGMENT_SIZE - 1}"
+                )
+            else:
+                parallel_target_range = None
+
             async def open_upstream(
                 resolve_result,
-                range_override: str | None = None,
+                requested_range: str | None,
             ):
                 headers = dict(resolve_result.upstream_headers or {})
-                if request.method == "GET":
-                    chunk_size = (
-                        resolver.settings.playback_proxy_chunk_size_mb * 1024 * 1024
-                    )
-                    proxy_range = range_override or _proxy_range(
-                        request.headers.get("range"),
-                        chunk_size,
-                        request.headers.get("user-agent"),
-                    )
-                    if proxy_range:
-                        headers["Range"] = proxy_range
-                    else:
-                        headers.pop("Range", None)
-                elif request.headers.get("range"):
-                    headers["Range"] = request.headers["range"]
+                if requested_range:
+                    headers["Range"] = requested_range
+                else:
+                    headers.pop("Range", None)
+                # A ranged GET is more reliable than HEAD with Quark CDNs and
+                # is closed immediately after the response headers arrive.
+                upstream_method = (
+                    "GET"
+                    if request.method == "HEAD" and requested_range
+                    else request.method
+                )
                 upstream_request = client.build_request(
-                    request.method,
+                    upstream_method,
                     resolve_result.location,
                     headers=headers,
                 )
-                return await client.send(upstream_request, stream=True)
+                async with asyncio.timeout(_PARALLEL_SEGMENT_TIMEOUT_SECONDS):
+                    return await client.send(upstream_request, stream=True)
 
-            upstream = await open_upstream(result)
-            if upstream.status_code in {403, 412}:
-                await upstream.aclose()
+            async def open_with_auth_refresh(resolve_result, requested_range):
+                opened = await open_upstream(resolve_result, requested_range)
+                if opened.status_code not in {403, 412}:
+                    return resolve_result, opened, None
+                await opened.aclose()
                 resolver.invalidate_playback_cache(media_file_id)
                 refreshed = await resolver.resolve(
                     media_file_id, token, client_ip=client_ip
@@ -147,36 +351,88 @@ async def play(
                     or not refreshed.location
                     or refreshed.mode != "proxy"
                 ):
-                    return JSONResponse(
+                    return refreshed, None, JSONResponse(
                         status_code=refreshed.status_code,
                         content={
                             "detail": refreshed.detail or "Failed to refresh playback URL",
                             "media_file_id": media_file_id,
                         },
                     )
-                result = refreshed
-                upstream = await open_upstream(result)
-
-            request_range = request.headers.get("range")
-            if (
-                request.method == "GET"
-                and upstream.status_code == 200
-                and request_range
-                and _is_open_ended_range(request_range)
-                and _proxy_range(
-                    request_range,
-                    resolver.settings.playback_proxy_chunk_size_mb * 1024 * 1024,
-                    request.headers.get("user-agent"),
+                return (
+                    refreshed,
+                    await open_upstream(refreshed, requested_range),
+                    None,
                 )
-                != request_range
-            ):
-                # Some CDNs ignore a bounded Range whose calculated end runs
-                # past EOF and return the entire file with 200. This happens
-                # when a player seeks near an MP4's trailing moov atom. Retry
-                # the client's original open-ended Range so the CDN can clamp
-                # the response to the real file end and return a valid 206.
+
+            try:
+                result, upstream, refresh_error = await open_with_auth_refresh(
+                    result, upstream_range
+                )
+            except (TimeoutError, httpx.HTTPError, OSError):
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "detail": "连接上游视频源超时",
+                        "media_file_id": media_file_id,
+                    },
+                )
+            if refresh_error is not None:
+                return refresh_error
+
+            expected_range = _byte_range(upstream_range)
+            if upstream.status_code == 200 and expected_range:
+                start, requested_end = expected_range
+                total_size = (
+                    _positive_int(upstream.headers.get("content-length"))
+                    or media_profile.file_size
+                )
+                corrected_end = (
+                    min(requested_end, total_size - 1)
+                    if total_size and start < total_size
+                    else None
+                )
+                corrected_range = (
+                    f"bytes={start}-{corrected_end}"
+                    if corrected_end is not None
+                    else None
+                )
+                # A 200 body always starts at byte zero. It is safe to cap a
+                # first chunk, but a seek must be retried with a precise end.
+                if request.method == "GET" and start > 0:
+                    if not corrected_range or corrected_range == upstream_range:
+                        await upstream.aclose()
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "detail": "上游未正确响应分段请求",
+                                "media_file_id": media_file_id,
+                            },
+                        )
+                    await upstream.aclose()
+                    upstream_range = corrected_range
+                    try:
+                        result, upstream, refresh_error = await open_with_auth_refresh(
+                            result, upstream_range
+                        )
+                    except (TimeoutError, httpx.HTTPError, OSError):
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "detail": "连接上游视频源超时",
+                                "media_file_id": media_file_id,
+                            },
+                        )
+                    if refresh_error is not None:
+                        return refresh_error
+
+            if upstream.status_code == 416:
+                response_headers = {
+                    key: value
+                    for key, value in upstream.headers.items()
+                    if key.lower() in {"accept-ranges", "content-range"}
+                }
                 await upstream.aclose()
-                upstream = await open_upstream(result, request_range)
+                return Response(status_code=416, headers=response_headers)
 
             response_headers = {
                 key: value
@@ -191,14 +447,142 @@ async def play(
                     "last-modified",
                 }
             }
-            stitch_chunks = (
-                request.method == "GET"
-                and _is_media_probe(request.headers.get("user-agent"))
-                and _is_open_ended_range(request_range)
-            )
+            expected_range = _byte_range(upstream_range)
+            suffix_length = _suffix_range_length(upstream_range)
             first_content_range = _content_range(
                 upstream.headers.get("content-range")
             )
+            if expected_range:
+                expected_start, expected_end = expected_range
+                if upstream.status_code == 206 and first_content_range:
+                    actual_start, actual_end, total_size = first_content_range
+                    if actual_start != expected_start:
+                        await upstream.aclose()
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "detail": "上游返回了错误的分段位置",
+                                "media_file_id": media_file_id,
+                            },
+                        )
+                    first_content_range = (
+                        actual_start,
+                        min(actual_end, expected_end),
+                        total_size,
+                    )
+                elif upstream.status_code == 200 and (
+                    expected_start == 0 or request.method == "HEAD"
+                ):
+                    total_size = (
+                        _positive_int(upstream.headers.get("content-length"))
+                        or media_profile.file_size
+                    )
+                    if not total_size or expected_start >= total_size:
+                        first_content_range = None
+                    else:
+                        first_content_range = (
+                            expected_start,
+                            min(expected_end, total_size - 1),
+                            total_size,
+                        )
+                else:
+                    first_content_range = None
+                if first_content_range is None:
+                    await upstream.aclose()
+                    return JSONResponse(
+                        status_code=502,
+                        content={
+                            "detail": "上游未返回可验证的分段响应",
+                            "media_file_id": media_file_id,
+                        },
+                    )
+                first_start, first_end, total_size = first_content_range
+                response_headers["accept-ranges"] = "bytes"
+                response_headers["content-range"] = (
+                    f"bytes {first_start}-{first_end}/{total_size}"
+                )
+                response_headers["content-length"] = str(
+                    first_end - first_start + 1
+                )
+                upstream_status = 206
+                first_limit = first_end - first_start + 1
+            elif suffix_length:
+                if upstream.status_code != 206 or not first_content_range:
+                    await upstream.aclose()
+                    return JSONResponse(
+                        status_code=502,
+                        content={
+                            "detail": "上游未正确响应尾部分段请求",
+                            "media_file_id": media_file_id,
+                        },
+                    )
+                first_start, first_end, total_size = first_content_range
+                if (
+                    first_end != total_size - 1
+                    or first_end - first_start + 1 > suffix_length
+                ):
+                    await upstream.aclose()
+                    return JSONResponse(
+                        status_code=502,
+                        content={
+                            "detail": "上游返回了错误的尾部分段位置",
+                            "media_file_id": media_file_id,
+                        },
+                    )
+                response_headers["accept-ranges"] = "bytes"
+                response_headers["content-range"] = (
+                    f"bytes {first_start}-{first_end}/{total_size}"
+                )
+                response_headers["content-length"] = str(
+                    first_end - first_start + 1
+                )
+                upstream_status = 206
+                first_limit = first_end - first_start + 1
+            else:
+                upstream_status = upstream.status_code
+                first_limit = _positive_int(
+                    upstream.headers.get("content-length")
+                )
+
+            declared_length = upstream.headers.get("content-length")
+            if (
+                first_limit is not None
+                and declared_length is not None
+                and declared_length.isdecimal()
+                and int(declared_length) < first_limit
+            ):
+                await upstream.aclose()
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "detail": "上游分段数据长度不完整",
+                        "media_file_id": media_file_id,
+                    },
+                )
+
+            parallel_response_range: tuple[int, int, int] | None = None
+            if parallel_target_range and first_content_range:
+                target_start, target_end = parallel_target_range
+                first_start, first_end, total_size = first_content_range
+                response_end = (
+                    total_size - 1
+                    if stitch_chunks
+                    else min(target_end, total_size - 1)
+                )
+                expected_first_end = min(
+                    target_start + _PARALLEL_SEGMENT_SIZE - 1,
+                    response_end,
+                )
+                if (
+                    first_start == target_start
+                    and first_end == expected_first_end
+                    and response_end > first_end
+                ):
+                    parallel_response_range = (
+                        target_start,
+                        response_end,
+                        total_size,
+                    )
             if stitch_chunks and first_content_range:
                 first_start, _, total_size = first_content_range
                 response_headers["content-length"] = str(total_size - first_start)
@@ -210,65 +594,295 @@ async def play(
                 else:
                     response_headers.pop("content-range", None)
                     upstream_status = 200
-
-            # When proxy chunks the response, always signal to the player
-            # that this is a partial response so it will request more chunks.
-            else:
-                upstream_status = upstream.status_code
-            if (
-                not stitch_chunks
-                and not request.headers.get("range")
-                and "content-length" in response_headers
-            ):
-                chunk_len = int(upstream.headers.get("content-length", "0"))
-                # Try to extract full file size from CDN content-range
-                cr_match = re.search(
-                    r"bytes\s+\d+-\d+/(\d+)",
-                    upstream.headers.get("content-range", ""),
-                    re.IGNORECASE,
+            elif parallel_response_range:
+                response_start, response_end, total_size = (
+                    parallel_response_range
                 )
-                if cr_match:
-                    total = int(cr_match.group(1))
-                    response_headers["content-range"] = (
-                        f"bytes 0-{chunk_len - 1}/{total}"
+                response_headers["content-range"] = (
+                    f"bytes {response_start}-{response_end}/{total_size}"
+                )
+                response_headers["content-length"] = str(
+                    response_end - response_start + 1
+                )
+                upstream_status = 206
+
+            if request.method == "HEAD":
+                if not request_range and first_content_range:
+                    response_headers["content-length"] = str(
+                        first_content_range[2]
                     )
-                    upstream_status = 206
-            range_header = request_range
+                    response_headers.pop("content-range", None)
+                    upstream_status = 200
+                await upstream.aclose()
+                return Response(
+                    status_code=upstream_status,
+                    headers=response_headers,
+                )
+
             if (
-                request.method == "GET"
-                and upstream_status in {200, 206}
-                and not _is_media_probe(request.headers.get("user-agent"))
+                upstream_status in {200, 206}
+                and not _is_media_probe(user_agent)
                 and (
-                    not range_header
-                    or re.match(r"bytes=0(?:-|$)", range_header, re.IGNORECASE)
+                    not request_range
+                    or re.match(r"bytes=0(?:-|$)", request_range, re.IGNORECASE)
                 )
             ):
                 schedule_next_episode_prewarm(media_file_id)
+
+            async def read_parallel_segment(
+                segment_start: int,
+                segment_end: int,
+                total_size: int,
+            ) -> tuple[str, bytearray | None]:
+                expected_length = segment_end - segment_start + 1
+
+                async def read_once() -> tuple[str, bytearray | None]:
+                    segment = None
+                    try:
+                        segment = await open_upstream(
+                            result,
+                            f"bytes={segment_start}-{segment_end}",
+                        )
+                        if segment.status_code in {403, 412}:
+                            return "auth", None
+                        if segment.status_code != 206:
+                            return "retry", None
+                        actual_range = _content_range(
+                            segment.headers.get("content-range")
+                        )
+                        if (
+                            not actual_range
+                            or actual_range[0] != segment_start
+                            or actual_range[1] < segment_end
+                            or actual_range[2] != total_size
+                        ):
+                            return "retry", None
+                        declared_length = segment.headers.get("content-length")
+                        if (
+                            declared_length is not None
+                            and declared_length.isdecimal()
+                            and int(declared_length) < expected_length
+                        ):
+                            return "retry", None
+                        remaining = expected_length
+                        payload = bytearray()
+                        async for chunk in segment.aiter_raw():
+                            if remaining <= 0:
+                                break
+                            value = chunk[:remaining]
+                            if value:
+                                payload.extend(value)
+                                remaining -= len(value)
+                        if remaining:
+                            return "retry", None
+                        return "ok", payload
+                    finally:
+                        if segment is not None:
+                            await segment.aclose()
+
+                for _ in range(_PARALLEL_SEGMENT_ATTEMPTS):
+                    try:
+                        async with parallel_segment_semaphore:
+                            async with asyncio.timeout(
+                                _PARALLEL_SEGMENT_TIMEOUT_SECONDS
+                            ):
+                                outcome, payload = await read_once()
+                    except (TimeoutError, httpx.HTTPError, OSError):
+                        outcome, payload = "retry", None
+                    if outcome in {"ok", "auth"}:
+                        return outcome, payload
+                return "error", None
+
+            async def refresh_parallel_source() -> bool:
+                resolver.invalidate_playback_cache(media_file_id)
+                refreshed = await resolver.resolve(
+                    media_file_id,
+                    token,
+                    client_ip=client_ip,
+                )
+                await db.commit()
+                if (
+                    refreshed.status_code != 302
+                    or not refreshed.location
+                    or refreshed.mode != "proxy"
+                ):
+                    return False
+                result.location = refreshed.location
+                result.upstream_headers = refreshed.upstream_headers
+                return True
+
+            async def stream_parallel_proxy(
+                response_end: int,
+                total_size: int,
+            ):
+                pending: dict[
+                    int,
+                    tuple[
+                        int,
+                        int,
+                        asyncio.Task[tuple[str, bytearray | None]],
+                    ],
+                ] = {}
+                next_index = 0
+                expected_index = 0
+                next_start = first_content_range[1] + 1
+                refreshed_segments: set[int] = set()
+
+                def fill_window(limit: int = _PARALLEL_CONNECTIONS) -> None:
+                    nonlocal next_index, next_start
+                    while (
+                        len(pending) < limit
+                        and next_start <= response_end
+                    ):
+                        segment_end = min(
+                            next_start + _PARALLEL_SEGMENT_SIZE - 1,
+                            response_end,
+                        )
+                        pending[next_index] = (
+                            next_start,
+                            segment_end,
+                            asyncio.create_task(
+                                read_parallel_segment(
+                                    next_start,
+                                    segment_end,
+                                    total_size,
+                                )
+                            ),
+                        )
+                        next_index += 1
+                        next_start = segment_end + 1
+
+                async def cancel_pending() -> None:
+                    tasks = [entry[2] for entry in pending.values()]
+                    for task in tasks:
+                        task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    pending.clear()
+
+                async def emit_payload(payload: bytearray):
+                    for offset in range(0, len(payload), _PROXY_YIELD_SIZE):
+                        yield bytes(payload[offset : offset + _PROXY_YIELD_SIZE])
+
+                try:
+                    # The already-open first segment is one of the four
+                    # upstream connections until its body is complete.
+                    fill_window(_PARALLEL_CONNECTIONS - 1)
+                    remaining = first_limit
+                    first_iterator = upstream.aiter_raw().__aiter__()
+                    while remaining > 0:
+                        try:
+                            async with asyncio.timeout(
+                                _PARALLEL_SEGMENT_TIMEOUT_SECONDS
+                            ):
+                                chunk = await anext(first_iterator)
+                        except (
+                            StopAsyncIteration,
+                            TimeoutError,
+                            httpx.HTTPError,
+                            OSError,
+                        ):
+                            break
+                        payload = chunk[:remaining]
+                        if payload:
+                            yield payload
+                            remaining -= len(payload)
+                    await upstream.aclose()
+
+                    if remaining:
+                        retry_start = first_content_range[1] - remaining + 1
+                        outcome, payload = await read_parallel_segment(
+                            retry_start,
+                            first_content_range[1],
+                            total_size,
+                        )
+                        reset_window = outcome == "auth"
+                        if reset_window:
+                            await cancel_pending()
+                            if not await refresh_parallel_source():
+                                return
+                            outcome, payload = await read_parallel_segment(
+                                retry_start,
+                                first_content_range[1],
+                                total_size,
+                            )
+                        if outcome != "ok" or payload is None:
+                            return
+                        async for chunk in emit_payload(payload):
+                            yield chunk
+                        del payload
+                        if reset_window:
+                            next_index = 0
+                            expected_index = 0
+                            next_start = first_content_range[1] + 1
+                    fill_window()
+
+                    while pending:
+                        segment_start, _, task = pending[expected_index]
+                        outcome, payload = await task
+                        if outcome == "auth":
+                            if segment_start in refreshed_segments:
+                                return
+                            refreshed_segments.add(segment_start)
+                            await cancel_pending()
+                            if not await refresh_parallel_source():
+                                return
+                            next_start = segment_start
+                            next_index = expected_index
+                            fill_window()
+                            continue
+                        pending.pop(expected_index)
+                        if outcome != "ok" or payload is None:
+                            return
+                        expected_index += 1
+                        async for chunk in emit_payload(payload):
+                            yield chunk
+                        del payload
+                        fill_window()
+                finally:
+                    await upstream.aclose()
+                    await cancel_pending()
+
             async def stream_proxy():
                 current = upstream
                 current_range = first_content_range
+                current_limit = first_limit
+                stitched_total_size = (
+                    first_content_range[2] if first_content_range else None
+                )
                 try:
                     while True:
+                        remaining = current_limit
                         async for chunk in current.aiter_raw():
-                            yield chunk
+                            if remaining is None:
+                                yield chunk
+                                continue
+                            if remaining <= 0:
+                                break
+                            payload = chunk[:remaining]
+                            if payload:
+                                yield payload
+                                remaining -= len(payload)
+                            if remaining <= 0:
+                                break
                         await current.aclose()
+                        if remaining is not None and remaining > 0:
+                            return
                         if not stitch_chunks or not current_range:
                             return
-                        _, current_end, total_size = current_range
+                        _, current_end, _ = current_range
+                        if stitched_total_size is None:
+                            return
+                        total_size = stitched_total_size
                         if current_end >= total_size - 1:
                             return
                         next_start = current_end + 1
                         next_end = min(
-                            next_start
-                            + resolver.settings.playback_proxy_chunk_size_mb
-                            * 1024
-                            * 1024
-                            - 1,
+                            next_start + proxy_chunk_size - 1,
                             total_size - 1,
                         )
-                        current = await open_upstream(
-                            result, f"bytes={next_start}-{next_end}"
-                        )
+                        next_range = f"bytes={next_start}-{next_end}"
+                        current = await open_upstream(result, next_range)
                         if current.status_code in {403, 412}:
                             await current.aclose()
                             resolver.invalidate_playback_cache(media_file_id)
@@ -284,23 +898,51 @@ async def play(
                                 return
                             result.location = refreshed.location
                             result.upstream_headers = refreshed.upstream_headers
-                            current = await open_upstream(
-                                result, f"bytes={next_start}-{next_end}"
-                            )
+                            current = await open_upstream(result, next_range)
                         if current.status_code != 206:
                             await current.aclose()
                             return
-                        current_range = _content_range(
+                        actual_range = _content_range(
                             current.headers.get("content-range")
                         )
-                        if not current_range or current_range[0] != next_start:
+                        if (
+                            not actual_range
+                            or actual_range[0] != next_start
+                            or actual_range[2] != total_size
+                        ):
+                            await current.aclose()
+                            return
+                        current_range = (
+                            next_start,
+                            min(actual_range[1], next_end),
+                            actual_range[2],
+                        )
+                        current_limit = (
+                            current_range[1] - current_range[0] + 1
+                        )
+                        current_declared_length = current.headers.get(
+                            "content-length"
+                        )
+                        if (
+                            current_declared_length is not None
+                            and current_declared_length.isdecimal()
+                            and int(current_declared_length) < current_limit
+                        ):
                             await current.aclose()
                             return
                 finally:
                     await current.aclose()
 
+            response_body = (
+                stream_parallel_proxy(
+                    parallel_response_range[1],
+                    parallel_response_range[2],
+                )
+                if parallel_response_range
+                else stream_proxy()
+            )
             return StreamingResponse(
-                stream_proxy(),
+                response_body,
                 status_code=upstream_status,
                 headers=response_headers,
             )

@@ -50,7 +50,8 @@ class Settings(BaseSettings):
     transfer_wait_timeout: int = 90
     transfer_poll_interval: float = 2.0
     playback_mode: str = "redirect"  # redirect | proxy
-    playback_proxy_chunk_size_mb: int = 8
+    playback_proxy_chunk_mode: Literal["auto", "manual"] = "manual"
+    playback_proxy_chunk_size_mb: int = Field(default=256, ge=8, le=512)
 
     # Quark
     quark_adapter_mode: str = "mock"  # mock | direct | real

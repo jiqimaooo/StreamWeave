@@ -190,6 +190,98 @@ def test_editable_secret_defaults_are_empty():
 
 
 @pytest.mark.asyncio
+async def test_playback_chunk_settings_support_auto_and_manual_modes(
+    client, auth_headers, session
+):
+    automatic = await client.patch(
+        "/api/v1/settings",
+        headers=auth_headers,
+        json={
+            "values": {
+                "playback_proxy_chunk_mode": "auto",
+                "playback_proxy_chunk_size_mb": "256",
+            }
+        },
+    )
+    assert automatic.status_code == 200, automatic.text
+    playback = automatic.json()["groups"]["playback"]
+    assert playback["playback_proxy_chunk_mode"]["value"] == "auto"
+    assert playback["playback_proxy_chunk_size_mb"]["value"] == 256
+
+    mode_row = await session.get(SystemSetting, "playback_proxy_chunk_mode")
+    size_row = await session.get(SystemSetting, "playback_proxy_chunk_size_mb")
+    assert mode_row is not None and mode_row.value == "auto"
+    assert size_row is not None and size_row.value == "256"
+
+    invalid = await client.patch(
+        "/api/v1/settings",
+        headers=auth_headers,
+        json={
+            "values": {
+                "playback_proxy_chunk_mode": "adaptive",
+                "playback_proxy_chunk_size_mb": 128,
+            }
+        },
+    )
+    assert invalid.status_code == 422
+    await session.refresh(mode_row)
+    await session.refresh(size_row)
+    assert mode_row.value == "auto"
+    assert size_row.value == "256"
+
+    too_large = await client.patch(
+        "/api/v1/settings",
+        headers=auth_headers,
+        json={"values": {"playback_proxy_chunk_size_mb": 513}},
+    )
+    assert too_large.status_code == 422
+    await session.refresh(size_row)
+    assert size_row.value == "256"
+
+    too_small = await client.patch(
+        "/api/v1/settings",
+        headers=auth_headers,
+        json={"values": {"playback_proxy_chunk_size_mb": 7}},
+    )
+    assert too_small.status_code == 422
+
+    manual = await client.patch(
+        "/api/v1/settings",
+        headers=auth_headers,
+        json={
+            "values": {
+                "playback_proxy_chunk_mode": "manual",
+                "playback_proxy_chunk_size_mb": 512,
+            }
+        },
+    )
+    assert manual.status_code == 200, manual.text
+    playback = manual.json()["groups"]["playback"]
+    assert playback["playback_proxy_chunk_mode"]["value"] == "manual"
+    assert playback["playback_proxy_chunk_size_mb"]["value"] == 512
+
+
+@pytest.mark.asyncio
+async def test_existing_chunk_size_defaults_to_manual_mode(
+    client, auth_headers, session
+):
+    session.add(
+        SystemSetting(
+            key="playback_proxy_chunk_size_mb",
+            value="256",
+            is_secret=False,
+        )
+    )
+    await session.commit()
+
+    response = await client.get("/api/v1/settings", headers=auth_headers)
+    assert response.status_code == 200
+    playback = response.json()["groups"]["playback"]
+    assert playback["playback_proxy_chunk_mode"]["value"] == "manual"
+    assert playback["playback_proxy_chunk_size_mb"]["value"] == 256
+
+
+@pytest.mark.asyncio
 async def test_task_commands_are_persistent(client, auth_headers, session):
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     assert listed.status_code == 200

@@ -29,6 +29,8 @@ from internal.db.base import get_session_factory, init_db
 from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
+    DirectedSearchJob,
+    DirectedSearchJobStatus,
     ItemStatus,
     MediaFile,
     MediaItem,
@@ -38,6 +40,7 @@ from internal.db.models import (
     TaskState,
 )
 from internal.discovery.hot_targets import sync_hot_targets, sync_top250_targets
+from internal.discovery.directed_search import expire_directed_jobs, run_directed_search_job
 from internal.discovery.anilist import sync_anime_targets
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
 from internal.discovery.resource_audit import (
@@ -74,8 +77,19 @@ base_settings = get_settings()
 expand_lock = asyncio.Lock()
 search_index_lock = asyncio.Lock()
 supplement_drain_lock = asyncio.Lock()
+directed_search_lock = asyncio.Lock()
 running_tasks: set[str] = set()
 running_task_handles: dict[str, asyncio.Task] = {}
+
+
+def _directed_search_error(exc: Exception) -> str:
+    """Keep raw tracebacks in logs, but never expose SQL/metadata in the UI."""
+    text = str(exc)
+    if "StringDataRightTruncationError" in text or "value too long for type character varying" in text:
+        return "搜索结果字段过长，已跳过该候选；请重新搜索"
+    if "TimeoutError" in text or "timed out" in text.lower():
+        return "搜索超时，请稍后重试"
+    return "搜索失败，请稍后重试"
 
 Operation = Callable[[], Awaitable[dict]]
 
@@ -1391,6 +1405,41 @@ async def cleanup() -> None:
         await session.commit()
 
 
+async def directed_search_loop() -> None:
+    """Drain user-created searches without exposing another scheduled task."""
+    factory = get_session_factory()
+    while True:
+        try:
+            async with factory() as session:
+                await expire_directed_jobs(session)
+                job_id = (await session.execute(select(DirectedSearchJob.id).where(DirectedSearchJob.status == DirectedSearchJobStatus.queued).order_by(DirectedSearchJob.created_at).limit(1))).scalar_one_or_none()
+                await session.commit()
+            if job_id and not directed_search_lock.locked():
+                async with directed_search_lock:
+                    try:
+                        await asyncio.wait_for(run_directed_search_job(job_id, await _settings()), timeout=180)
+                    except asyncio.TimeoutError:
+                        async with factory() as session:
+                            job = await session.get(DirectedSearchJob, job_id)
+                            if job and job.status == DirectedSearchJobStatus.running:
+                                job.status = DirectedSearchJobStatus.failed
+                                job.phase = "搜索超时"
+                                job.error = "搜索超过 3 分钟，已安全停止"
+                                await session.commit()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("directed search failed id=%s", job_id)
+                        async with factory() as session:
+                            job = await session.get(DirectedSearchJob, job_id)
+                            if job and job.status not in {DirectedSearchJobStatus.cancelled, DirectedSearchJobStatus.expired}:
+                                job.status = DirectedSearchJobStatus.failed
+                                job.phase = "搜索失败"
+                                job.error = _directed_search_error(exc)
+                                await session.commit()
+        except Exception:  # noqa: BLE001
+            logger.exception("directed search polling failed")
+        await asyncio.sleep(2)
+
+
 async def run_scheduled(key: str) -> None:
     await execute_task(key)
 
@@ -1418,7 +1467,7 @@ async def main() -> None:
     scheduler.add_job(cleanup, "interval", hours=6, id="cleanup")
     scheduler.start()
     logger.info("StreamWeave worker started")
-    await asyncio.gather(control_loop(), schedule_monitor(scheduler))
+    await asyncio.gather(control_loop(), schedule_monitor(scheduler), directed_search_loop())
 
 
 if __name__ == "__main__":

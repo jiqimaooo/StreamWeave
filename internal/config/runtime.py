@@ -36,6 +36,7 @@ EDITABLE_KEYS = {
     "openlist_webdav_user",
     "openlist_webdav_password",
     "playback_mode",
+    "playback_proxy_chunk_mode",
     "playback_proxy_chunk_size_mb",
     "transfer_wait_timeout",
     "transfer_poll_interval",

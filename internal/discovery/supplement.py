@@ -42,10 +42,16 @@ from internal.discovery.tmdb import (
 from internal.failures.registry import FailureRegistry
 from internal.discovery.search_index import (
     SearchCandidate,
+    invalidate_excluded_index_entries,
     mark_index_invalid,
     mark_index_verified,
     search_local_candidates,
     store_candidates,
+)
+from internal.discovery.resource_matching import (
+    contains_excluded_marker,
+    match_movie_video,
+    select_movie_videos,
 )
 from internal.discovery.search_sources import (
     get_search_source_config,
@@ -272,6 +278,8 @@ class IndependentSearchClient:
         )
         for candidate in page_candidates:
             text = candidate.title
+            if contains_excluded_marker(text):
+                continue
             if target_key not in _key(text):
                 continue
             years = {int(value) for value in re.findall(r"(?:19|20)\d{2}", text)}
@@ -509,19 +517,52 @@ async def _search_and_verify_target(
                 else {}
             )
             invalid_urls: set[str] = set()
+            rejected_urls: set[str] = set()
 
             async def inspect(candidate: SearchCandidate):
                 async with candidate_semaphore:
                     try:
+                        if contains_excluded_marker(candidate.title):
+                            rejected_urls.add(candidate.share_url)
+                            return None
                         videos = await quark.list_share_video_files(
                             Source(share_url=candidate.share_url)
                         )
                         if not videos:
+                            rejected_urls.add(candidate.share_url)
                             return None
+                        if target.media_type == MediaType.movie:
+                            valid_videos = select_movie_videos(
+                                details,
+                                fallback_title=target.title,
+                                fallback_year=target.year,
+                                candidate_context=candidate.title,
+                                videos=videos,
+                            )
+                            if not valid_videos:
+                                rejected_urls.add(candidate.share_url)
+                                return None
+                            best_score = max(
+                                match_movie_video(
+                                    details,
+                                    fallback_title=target.title,
+                                    fallback_year=target.year,
+                                    candidate_context=candidate.title,
+                                    video=video,
+                                ).score
+                                for video in valid_videos
+                            )
+                            return candidate, valid_videos, 1, False, best_score
                         valid_videos: list[dict] = []
                         episodes: set[tuple[int, int]] = set()
                         has_out_of_range_episode = False
                         for index, video in enumerate(videos, start=1):
+                            if contains_excluded_marker(
+                                candidate.title,
+                                video.get("file_name"),
+                                video.get("relative_path"),
+                            ):
+                                continue
                             season, episode = episode_numbers(
                                 video["relative_path"], index
                             )
@@ -536,11 +577,15 @@ async def _search_and_verify_target(
                             else:
                                 valid_videos.append(video)
                                 episodes.add((season, episode))
+                        if not valid_videos:
+                            rejected_urls.add(candidate.share_url)
+                            return None
                         return (
                             candidate,
                             valid_videos,
                             len(episodes),
                             has_out_of_range_episode,
+                            0,
                         )
                     except Exception as exc:
                         if is_permanent_source_error(exc):
@@ -574,7 +619,8 @@ async def _search_and_verify_target(
                 ]
                 if not complete:
                     return None
-                candidate, videos, _, _ = complete[0]
+                complete.sort(key=lambda row: row[4], reverse=True)
+                candidate, videos, _, _, _ = complete[0]
                 return candidate, videos
 
             local_candidates = [
@@ -587,7 +633,9 @@ async def _search_and_verify_target(
                 return TargetSearchOutcome(
                     target=target,
                     verified=local_verified,
-                    invalid_urls=invalid_urls,
+                    invalid_urls=(invalid_urls | rejected_urls).difference(
+                        {local_verified[0].share_url}
+                    ),
                     used_local_index=True,
                     tmdb_details=details,
                     expected_episodes=expected_episodes,
@@ -601,11 +649,26 @@ async def _search_and_verify_target(
                 if _candidate_matches_aliases(candidate, aliases)
             ]
             remote_verified = await verify(remote_candidates)
+            if not remote_verified:
+                aliases = details.get("original_title") or details.get("original_name")
+                if aliases and _key(str(aliases)) != _key(target.title):
+                    remote_candidates = list(remote_candidates)
+                    remote_candidates.extend(
+                        await search_client.search_remote(str(aliases), target.year)
+                    )
+                    deduped: dict[str, SearchCandidate] = {
+                        row.share_url: row for row in remote_candidates
+                    }
+                    remote_candidates = list(deduped.values())
+                    remote_verified = await verify(remote_candidates)
+            if remote_verified:
+                invalid_urls.difference_update({remote_verified[0].share_url})
+                rejected_urls.difference_update({remote_verified[0].share_url})
             return TargetSearchOutcome(
                 target=target,
                 verified=remote_verified,
                 discovered=remote_candidates,
-                invalid_urls=invalid_urls,
+                invalid_urls=invalid_urls | rejected_urls,
                 remote_searched=True,
                 tmdb_details=details,
                 expected_episodes=expected_episodes,
@@ -620,6 +683,7 @@ async def prefetch_search_index(
     search_client: IndependentSearchClient,
 ) -> tuple[int, int]:
     """Store newly published links and atomically advance channel cursors."""
+    await invalidate_excluded_index_entries(session)
     config = await get_search_source_config(session)
     rows = (
         await session.execute(

@@ -4,6 +4,7 @@ import { Link, usePathname } from "../lib/router";
 const nav = [
   { to: "/", label: "仪表盘", icon: DashboardIcon },
   { to: "/search-sources", label: "搜索来源", icon: SearchIcon },
+  { to: "/directed-search", label: "定向搜索", icon: TargetIcon },
   { to: "/settings", label: "系统设置", icon: SettingsIcon },
   { to: "/logs", label: "系统日志", icon: LogsIcon },
 ];
@@ -61,5 +62,6 @@ function Svg({ children }: { children: React.ReactNode }) {
 }
 function DashboardIcon() { return <Svg><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></Svg>; }
 function SearchIcon() { return <Svg><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/><path d="M8.5 11h5M11 8.5v5"/></Svg>; }
+function TargetIcon() { return <Svg><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M22 12h-3M12 22v-3M2 12h3"/></Svg>; }
 function SettingsIcon() { return <Svg><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1v.1h-4v-.1a1.7 1.7 0 0 0-1.1-1.6 1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1-.4h-.1v-4H3A1.7 1.7 0 0 0 4.6 8.5a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1v-.1h4V3A1.7 1.7 0 0 0 15.5 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.13.37.34.71.6 1 .28.27.62.41 1 .4h.1v4H21a1.7 1.7 0 0 0-1.6.6Z"/></Svg>; }
 function LogsIcon() { return <Svg><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></Svg>; }

@@ -345,6 +345,11 @@ def _person_payload(raw: dict) -> tuple[str, str, str | None, str | None] | None
     )
 
 
+def _credit_signature_sort_key(row: tuple[object, ...]) -> tuple[str, ...]:
+    """Sort credit signatures without comparing optional fields directly."""
+    return tuple("" if value is None else str(value) for value in row)
+
+
 async def _replace_credits(
     session: AsyncSession,
     *,
@@ -389,18 +394,21 @@ async def _replace_credits(
         )
     ).all()
     existing_signature = sorted(
-        (
-            credit.person_id,
-            credit.credit_type,
-            credit.role_name,
-            credit.display_order,
-            person.name,
-            person.original_name,
-            person.profile_path,
-        )
-        for credit, person in existing
+        [
+            (
+                credit.person_id,
+                credit.credit_type,
+                credit.role_name,
+                credit.display_order,
+                person.name,
+                person.original_name,
+                person.profile_path,
+            )
+            for credit, person in existing
+        ],
+        key=_credit_signature_sort_key,
     )
-    if existing_signature == sorted(normalized):
+    if existing_signature == sorted(normalized, key=_credit_signature_sort_key):
         return
 
     await session.execute(delete(MediaCredit).where(owner_filter))
@@ -608,9 +616,9 @@ class TMDBClient:
     @staticmethod
     def _append_to_response(media_type: str) -> str:
         if media_type == "movie":
-            return "credits,external_ids,release_dates,keywords,videos"
+            return "credits,external_ids,release_dates,alternative_titles,keywords,videos"
         if media_type == "tv":
-            return "credits,external_ids,content_ratings,keywords,videos"
+            return "credits,external_ids,content_ratings,alternative_titles,keywords,videos"
         raise ValueError("media_type must be movie or tv")
 
     def _movie_is_available(self, release_date: str, *, today: date | None = None) -> bool:

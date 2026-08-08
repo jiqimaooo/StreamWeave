@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy import Text
 
 from internal.config.settings import get_settings
 from internal.db.models import (
@@ -90,7 +91,7 @@ async def test_complete_movie_metadata_is_persisted_and_nfo_is_idempotent(sessio
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/3/movie/278"
-        assert request.url.params["append_to_response"] == "credits,external_ids,release_dates,keywords,videos"
+        assert request.url.params["append_to_response"] == "credits,external_ids,release_dates,alternative_titles,keywords,videos"
         return httpx.Response(200, json=_movie_details())
 
     settings = get_settings().model_copy(update={"tmdb_api_key": "key"})
@@ -126,6 +127,100 @@ async def test_complete_movie_metadata_is_persisted_and_nfo_is_idempotent(sessio
 
 
 @pytest.mark.asyncio
+async def test_credit_sorting_accepts_missing_character_for_duplicate_person(session):
+    item = MediaItem(
+        id="credit-null-role",
+        media_type=MediaType.movie,
+        title="空角色测试",
+        tmdb_id="279",
+        status=ItemStatus.active,
+    )
+    media_file = MediaFile(
+        id="credit-null-role-file",
+        media_item_id=item.id,
+        filename="credit-null-role.mkv",
+        status=ItemStatus.active,
+    )
+    source = MediaSource(
+        id="credit-null-role-source",
+        media_file_id=media_file.id,
+        share_file_id="fid-279",
+        status=SourceStatus.available,
+    )
+    session.add_all([item, media_file, source])
+    await session.flush()
+
+    details = _movie_details()
+    details["id"] = 279
+    details["credits"]["cast"].append(
+        {"id": 1, "name": "演员 1", "character": None}
+    )
+    settings = get_settings().model_copy(update={"tmdb_api_key": "key"})
+    client = TMDBClient(
+        settings,
+        httpx.MockTransport(lambda _: httpx.Response(200, json=details)),
+    )
+
+    errors = await hydrate_tmdb_metadata(session, client, item)
+
+    assert errors == []
+    assert await session.scalar(
+        select(func.count()).select_from(MediaCredit).where(
+            MediaCredit.media_item_id == item.id,
+        )
+    ) == 15
+
+
+def test_credit_role_name_uses_unbounded_text_column():
+    assert isinstance(MediaCredit.__table__.c.role_name.type, Text)
+
+
+@pytest.mark.asyncio
+async def test_long_credit_character_is_persisted_without_truncation(session):
+    item = MediaItem(
+        id="credit-long-role",
+        media_type=MediaType.movie,
+        title="超长角色测试",
+        tmdb_id="280",
+        status=ItemStatus.active,
+    )
+    media_file = MediaFile(
+        id="credit-long-role-file",
+        media_item_id=item.id,
+        filename="credit-long-role.mkv",
+        status=ItemStatus.active,
+    )
+    source = MediaSource(
+        id="credit-long-role-source",
+        media_file_id=media_file.id,
+        share_file_id="fid-280",
+        status=SourceStatus.available,
+    )
+    session.add_all([item, media_file, source])
+    await session.flush()
+
+    long_role = "角色 " + ("x" * 600)
+    details = _movie_details()
+    details["id"] = 280
+    details["credits"]["cast"][0]["character"] = long_role
+    settings = get_settings().model_copy(update={"tmdb_api_key": "key"})
+    client = TMDBClient(
+        settings,
+        httpx.MockTransport(lambda _: httpx.Response(200, json=details)),
+    )
+
+    errors = await hydrate_tmdb_metadata(session, client, item)
+
+    assert errors == []
+    assert await session.scalar(
+        select(MediaCredit.role_name).where(
+            MediaCredit.media_item_id == item.id,
+            MediaCredit.person_id == "1",
+        )
+    ) == long_role
+
+
+@pytest.mark.asyncio
 async def test_complete_series_and_episode_metadata_are_persisted_and_written(session):
     item = MediaItem(
         id="show-full",
@@ -158,7 +253,7 @@ async def test_complete_series_and_episode_metadata_are_persisted_and_written(se
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/3/tv/99":
-            assert request.url.params["append_to_response"] == "credits,external_ids,content_ratings,keywords,videos"
+            assert request.url.params["append_to_response"] == "credits,external_ids,content_ratings,alternative_titles,keywords,videos"
             return httpx.Response(
                 200,
                 json={

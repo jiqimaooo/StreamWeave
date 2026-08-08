@@ -7,10 +7,14 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from internal.db.models import SearchIndexEntry, SearchIndexTerm
+from internal.discovery.resource_matching import (
+    RESOURCE_EXCLUSION_MARKERS,
+    contains_excluded_marker,
+)
 
 
 def normalize_search_text(value: str) -> str:
@@ -77,9 +81,15 @@ async def store_candidates(
     inserted = 0
     now = datetime.now(timezone.utc)
     for share_url, candidate in unique.items():
+        excluded = contains_excluded_marker(candidate.title)
         normalized = normalize_search_text(candidate.title)
         row = existing.get(share_url)
         if row is None:
+            if excluded:
+                # Do not pollute the inverted index with known companion
+                # material.  A later crawl can still see the URL, but it will
+                # never become a local playable candidate.
+                continue
             row = SearchIndexEntry(
                 id=_entry_id(share_url),
                 share_url=share_url,
@@ -98,6 +108,11 @@ async def store_candidates(
                 session.add(SearchIndexTerm(term=term, entry_id=row.id))
             inserted += 1
             continue
+        if excluded:
+            row.status = "invalid"
+            row.last_error = "候选上下文包含非正片内容关键词"
+            row.last_verified_at = now
+            continue
         row.raw_title = candidate.title
         row.last_seen_at = now
         row.source_channel = candidate.source_channel or row.source_channel
@@ -111,6 +126,8 @@ async def store_candidates(
             )
             for term in index_terms(candidate.title):
                 session.add(SearchIndexTerm(term=term, entry_id=row.id))
+        # Invalid entries are permanent local rejects.  A repeated channel
+        # crawl must not silently resurrect them.
         if row.status != "invalid":
             row.status = "available"
     await session.flush()
@@ -124,6 +141,7 @@ async def search_local_candidates(
     *,
     limit: int = 16,
 ) -> list[SearchCandidate]:
+    await invalidate_excluded_index_entries(session)
     target = normalize_search_text(title)
     terms = index_terms(title, limit=16)
     if not target or not terms:
@@ -194,8 +212,32 @@ async def mark_index_verified(session: AsyncSession, share_url: str) -> None:
             select(SearchIndexEntry).where(SearchIndexEntry.share_url == share_url)
         )
     ).scalar_one_or_none()
-    if row:
+    if row and row.status != "invalid":
         row.status = "available"
         row.last_error = None
         row.last_verified_at = datetime.now(timezone.utc)
         await session.flush()
+
+
+async def invalidate_excluded_index_entries(session: AsyncSession) -> int:
+    """Invalidate old index rows that predate the candidate content filter."""
+    if not RESOURCE_EXCLUSION_MARKERS:
+        return 0
+    conditions = [
+        SearchIndexEntry.raw_title.ilike(f"%{marker}%")
+        for marker in RESOURCE_EXCLUSION_MARKERS
+    ]
+    result = await session.execute(
+        update(SearchIndexEntry)
+        .where(
+            SearchIndexEntry.status == "available",
+            or_(*conditions),
+        )
+        .values(
+            status="invalid",
+            last_error="候选上下文包含非正片内容关键词",
+            last_verified_at=datetime.now(timezone.utc),
+        )
+    )
+    await session.flush()
+    return int(result.rowcount or 0)
