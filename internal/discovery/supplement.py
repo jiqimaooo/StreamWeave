@@ -478,6 +478,28 @@ class TargetSearchOutcome:
     error: Exception | None = None
 
 
+def _candidate_quality_rank(
+    adapter: DirectQuarkAdapter,
+    videos: list[dict],
+) -> tuple[int, int, int]:
+    """Rank verified files by technical quality, then by size.
+
+    Semantic matching is evaluated separately and always remains the primary
+    safety gate.  This rank is only used after a candidate has been confirmed
+    as the requested title, so a large companion video cannot win by size
+    alone.  ``video_quality_score`` orders resolution first, HDR second and
+    file size third; when the filename has no quality tags, size becomes the
+    useful fallback signal.
+    """
+    return max(
+        (
+            adapter.video_quality_score(video)
+            for video in videos
+        ),
+        default=(0, 0, 0),
+    )
+
+
 def _retry_at(attempts: int) -> datetime:
     days = min(30, 2 ** min(max(attempts - 1, 0), 5))
     return datetime.now(timezone.utc) + timedelta(days=days)
@@ -552,7 +574,14 @@ async def _search_and_verify_target(
                                 ).score
                                 for video in valid_videos
                             )
-                            return candidate, valid_videos, 1, False, best_score
+                            return (
+                                candidate,
+                                valid_videos,
+                                1,
+                                False,
+                                best_score,
+                                _candidate_quality_rank(quark, valid_videos),
+                            )
                         valid_videos: list[dict] = []
                         episodes: set[tuple[int, int]] = set()
                         has_out_of_range_episode = False
@@ -586,6 +615,7 @@ async def _search_and_verify_target(
                             len(episodes),
                             has_out_of_range_episode,
                             0,
+                            _candidate_quality_rank(quark, valid_videos),
                         )
                     except Exception as exc:
                         if is_permanent_source_error(exc):
@@ -619,8 +649,11 @@ async def _search_and_verify_target(
                 ]
                 if not complete:
                     return None
-                complete.sort(key=lambda row: row[4], reverse=True)
-                candidate, videos, _, _, _ = complete[0]
+                # Semantic confidence stays ahead of technical quality. Once
+                # the title/year/path are confirmed, prefer the best verified
+                # resolution/HDR and use file size as the final tie-breaker.
+                complete.sort(key=lambda row: (row[4], row[5]), reverse=True)
+                candidate, videos, _, _, _, _ = complete[0]
                 return candidate, videos
 
             local_candidates = [

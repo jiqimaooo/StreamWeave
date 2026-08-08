@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 from sqlalchemy import select
@@ -19,8 +21,90 @@ from internal.db.models import (
     TaskState,
 )
 from internal.discovery.search_index import SearchCandidate, store_candidates
-from internal.discovery.supplement import IndependentSearchClient, supplement_catalog
+from internal.discovery.supplement import (
+    IndependentSearchClient,
+    _search_and_verify_target,
+    supplement_catalog,
+)
 from internal.discovery.tmdb import TMDBClient
+
+
+@pytest.mark.asyncio
+async def test_verified_movie_candidates_prefer_quality_then_file_size():
+    class SearchClient:
+        async def search_remote(self, title, year):
+            return [
+                SearchCandidate(
+                    title="指环王1：护戒使者 2001",
+                    share_url="https://pan.quark.cn/s/small",
+                ),
+                SearchCandidate(
+                    title="指环王1：护戒使者 2001",
+                    share_url="https://pan.quark.cn/s/large",
+                ),
+            ]
+
+    class Quark:
+        video_quality_score = staticmethod(DirectQuarkAdapter.video_quality_score)
+
+        async def list_share_video_files(self, source):
+            if source.share_url.endswith("small"):
+                return [
+                    {
+                        "fid": "small-file",
+                        "parent_id": "0",
+                        "file_name": "The.Lord.of.the.Rings.2001.1080p.mkv",
+                        "relative_path": "The.Lord.of.the.Rings.2001.1080p.mkv",
+                        "size": 3_000_000_000,
+                    }
+                ]
+            return [
+                {
+                    "fid": "large-file",
+                    "parent_id": "0",
+                    "file_name": "The.Lord.of.the.Rings.2001.2160p.REMUX.mkv",
+                    "relative_path": "The.Lord.of.the.Rings.2001.2160p.REMUX.mkv",
+                    "size": 100_000_000_000,
+                }
+            ]
+
+    class Tmdb:
+        configured = True
+
+        @staticmethod
+        def _movie_is_available(release_date, *, today):
+            return True
+
+        async def details(self, media_type, tmdb_id):
+            return {
+                "id": tmdb_id,
+                "title": "指环王1：护戒使者",
+                "original_title": "The Lord of the Rings: The Fellowship of the Ring",
+                "release_date": "2001-12-19",
+            }
+
+    target = CatalogTarget(
+        id="quality-target",
+        source="manual",
+        media_type=MediaType.movie,
+        title="指环王1：护戒使者",
+        year=2001,
+        tmdb_id="120",
+        status=CatalogTargetStatus.pending,
+    )
+    outcome = await _search_and_verify_target(
+        target,
+        SearchClient(),
+        Quark(),
+        Tmdb(),
+        asyncio.Semaphore(1),
+        asyncio.Semaphore(2),
+        8,
+        [],
+    )
+
+    assert outcome.verified is not None
+    assert outcome.verified[0].share_url.endswith("/large")
 
 
 @pytest.mark.asyncio
