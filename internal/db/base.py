@@ -111,6 +111,25 @@ async def init_db() -> None:
                         "ALTER COLUMN role_name TYPE TEXT"
                     )
                 )
+            # Directed search jobs created before auto type detection carried a
+            # NOT NULL media_type.  NULL now means "let the user confirm the
+            # type when picking a metadata candidate", so relax idempotently.
+            media_type_nullable = await conn.scalar(
+                text(
+                    "SELECT is_nullable "
+                    "FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'directed_search_jobs' "
+                    "AND column_name = 'media_type'"
+                )
+            )
+            if media_type_nullable == "NO":
+                await conn.execute(
+                    text(
+                        "ALTER TABLE directed_search_jobs "
+                        "ALTER COLUMN media_type DROP NOT NULL"
+                    )
+                )
         if conn.dialect.name in {"postgresql", "sqlite"}:
             await _ensure_columns(
                 conn,

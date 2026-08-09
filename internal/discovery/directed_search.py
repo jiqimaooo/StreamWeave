@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import asyncio
+from itertools import zip_longest
 from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -114,6 +115,61 @@ def _episode_map(videos: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return result
 
 
+async def _anime_matches(client: TMDBClient, settings: Settings, title: str) -> list[dict[str, Any]]:
+    """AniList 按标题检索后回解析到 TMDB，候选统一标注动漫类型。"""
+    from internal.discovery.anilist import AniListClient, _resolve_tmdb
+
+    entries = await AniListClient(settings).fetch_pool(
+        limit=10,
+        sort=["SEARCH_MATCH", "POPULARITY_DESC"],
+        statuses=["RELEASING", "FINISHED"],
+        search=title,
+    )
+    matches: list[dict[str, Any]] = []
+    for entry in entries:
+        resolved = await _resolve_tmdb(client, entry)
+        if resolved:
+            matches.append({
+                "id": resolved["tmdb_id"],
+                "name": resolved["title"],
+                "first_air_date": f"{resolved.get('year')}-01-01" if resolved.get("year") else "",
+                "anilist_id": entry.anilist_id,
+                "anilist_title": entry.title,
+                "media_type": MediaType.anime.value,
+            })
+    return matches
+
+
+async def _auto_type_matches(client: TMDBClient, settings: Settings, job: DirectedSearchJob) -> list[dict[str, Any]]:
+    """未指定类型时并行跑电影/剧集/动漫三路检索，由用户在候选里确认类型。"""
+
+    async def _safe_anime() -> list[dict[str, Any]]:
+        try:
+            return await _anime_matches(client, settings, job.title)
+        except Exception as exc:  # AniList 故障不应拖垮 TMDB 两路结果
+            logger.warning("anime candidate lookup failed title=%s error=%s", job.title, exc)
+            return []
+
+    movie_rows, tv_rows, anime_rows = await asyncio.gather(
+        client.search("movie", job.title, job.year),
+        client.search("tv", job.title, job.year),
+        _safe_anime(),
+    )
+    # AniList 命中的 TMDB 条目按动漫归类，剔除剧集一路的重复候选。
+    anime_ids = {str(row.get("id")) for row in anime_rows}
+    movies = [{**row, "media_type": MediaType.movie.value} for row in movie_rows]
+    tvs = [
+        {**row, "media_type": MediaType.tv.value}
+        for row in tv_rows
+        if str(row.get("id")) not in anime_ids
+    ]
+    # 轮流取各类型的最优候选，保证 10 条上限内每种类型都有代表。
+    merged: list[dict[str, Any]] = []
+    for group in zip_longest(movies, tvs, anime_rows):
+        merged.extend(row for row in group if row is not None)
+    return merged
+
+
 async def _metadata(job: DirectedSearchJob, settings: Settings, session: AsyncSession) -> dict[str, Any] | None:
     if job.tmdb_id:
         client = TMDBClient(settings)
@@ -124,29 +180,16 @@ async def _metadata(job: DirectedSearchJob, settings: Settings, session: AsyncSe
         job.phase = "媒体信息解析失败"
         job.error = "未配置 TMDB 凭据，无法安全匹配媒体条目"
         return None
-    tmdb_type = "movie" if job.media_type == MediaType.movie else "tv"
-    if job.media_type == MediaType.anime:
-        from internal.discovery.anilist import AniListClient, _resolve_tmdb
-
-        entries = await AniListClient(settings).fetch_pool(
-            limit=10,
-            sort=["SEARCH_MATCH", "POPULARITY_DESC"],
-            statuses=["RELEASING", "FINISHED"],
-            search=job.title,
-        )
-        matches = []
-        for entry in entries:
-            resolved = await _resolve_tmdb(client, entry)
-            if resolved:
-                matches.append({
-                    "id": resolved["tmdb_id"],
-                    "name": resolved["title"],
-                    "first_air_date": f"{resolved.get('year')}-01-01" if resolved.get("year") else "",
-                    "anilist_id": entry.anilist_id,
-                    "anilist_title": entry.title,
-                })
+    if job.media_type is None:
+        matches = await _auto_type_matches(client, settings, job)
+    elif job.media_type == MediaType.anime:
+        matches = await _anime_matches(client, settings, job.title)
     else:
-        matches = await client.search(tmdb_type, job.title, job.year)
+        tmdb_type = "movie" if job.media_type == MediaType.movie else "tv"
+        matches = [
+            {**row, "media_type": tmdb_type}
+            for row in await client.search(tmdb_type, job.title, job.year)
+        ]
     job.metadata_candidates = json.dumps(matches[:10], ensure_ascii=False)
     if not matches:
         job.status = DirectedSearchJobStatus.failed

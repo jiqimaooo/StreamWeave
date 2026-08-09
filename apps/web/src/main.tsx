@@ -2,7 +2,10 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
+import { applyTheme, getThemeMode } from "./lib/theme";
 import "./index.css";
+
+applyTheme(getThemeMode());
 
 const qc = new QueryClient({
   defaultOptions: {

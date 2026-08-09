@@ -189,7 +189,8 @@ class DirectedSearchJob(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     title: Mapped[str] = mapped_column(String(512), nullable=False)
-    media_type: Mapped[MediaType] = mapped_column(Enum(MediaType), index=True)
+    # NULL 表示"自动识别"：由用户在确认媒体条目时定型（见 select-media）。
+    media_type: Mapped[Optional[MediaType]] = mapped_column(Enum(MediaType), index=True)
     year: Mapped[Optional[int]] = mapped_column(Integer)
     media_item_id: Mapped[Optional[str]] = mapped_column(
         String(64), ForeignKey("media_items.id", ondelete="SET NULL"), index=True

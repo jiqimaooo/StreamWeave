@@ -1,8 +1,30 @@
+import type React from "react";
 import { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import { Alert, Badge, Button, PageHeader } from "../components/ui";
+import {
+  Alert,
+  Badge,
+  Button,
+  fieldClassLg,
+  IconButton,
+  IconChip,
+  LoadingState,
+  Modal,
+  PageHeader,
+} from "../components/ui";
+import {
+  CloudIcon,
+  EyeIcon,
+  ExternalLinkIcon,
+  FilmIcon,
+  FolderIcon,
+  PencilIcon,
+  PlayCircleIcon,
+  ServerIcon,
+  ShieldIcon,
+  SlidersIcon,
+} from "../components/icons";
 
 type SettingValue = { value: unknown; configured: boolean; secret: boolean };
 type SettingsResponse = { groups: Record<string, Record<string, SettingValue>> };
@@ -162,13 +184,22 @@ export default function SettingsPage() {
   const query = useQuery({ queryKey: ["settings"], queryFn: () => api<SettingsResponse>("/api/v1/settings") });
   const [notice, setNotice] = useState<{ tone: "info" | "danger"; text: string } | null>(null);
 
-  if (query.isLoading) return <div className="text-sm text-slate-500">正在读取配置…</div>;
+  if (query.isLoading) return <LoadingState label="正在读取配置…" />;
   if (query.error || !query.data) return <Alert tone="danger">{(query.error as Error)?.message || "配置加载失败"}</Alert>;
 
   return (
     <div>
-      <PageHeader title="系统设置" desc="按功能分组查看配置，编辑后仅保存当前卡片" />
-      {notice && <div className="mb-4"><Alert tone={notice.tone}>{notice.text}</Alert></div>}
+      <PageHeader
+        title="系统设置"
+        desc="按功能分组查看配置，编辑后仅保存当前卡片"
+        action={
+          <span className="hidden items-center gap-1.5 rounded-full bg-fill px-2.5 py-1 text-2xs text-ink-faint sm:inline-flex">
+            <ShieldIcon className="size-3.5" />
+            凭据加密保存
+          </span>
+        }
+      />
+      {notice && <div className="mb-5"><Alert tone={notice.tone}>{notice.text}</Alert></div>}
       <div className="grid grid-cols-1 items-start gap-3 md:grid-cols-2 xl:grid-cols-3">
         {orderedSections.map((section) => (
           <SettingsCard
@@ -191,32 +222,35 @@ function SettingsCard({ section, group, onNotice }: {
   const [editing, setEditing] = useState(false);
 
   return (
-    <article className="flex h-[260px] flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-      <div className="flex items-start gap-3">
-        <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-slate-100 text-slate-600">
+    <article className="sw-card sw-card-interactive flex h-[17.5rem] flex-col overflow-hidden">
+      <div className="flex shrink-0 items-start gap-3 px-4 pb-3 pt-4">
+        <IconChip>
           <SectionIcon kind={section.key} />
-        </span>
+        </IconChip>
         <div className="min-w-0">
-          <h2 className="font-semibold tracking-tight text-slate-950">{section.title}</h2>
-          <p className="mt-0.5 line-clamp-2 text-xs leading-5 text-slate-500">{section.desc}</p>
+          <h2 className="text-sm font-semibold tracking-[-0.008em] text-ink">{section.title}</h2>
+          <p className="mt-0.5 line-clamp-2 text-xs leading-5 text-ink-faint">{section.desc}</p>
         </div>
       </div>
 
-      <dl className="mt-3 grid flex-1 content-start gap-1.5">
+      <dl className="min-h-0 flex-1 content-start space-y-1 overflow-y-auto px-4">
         {section.summaries.map((summary) => (
-          <div key={summary.label} className="flex min-h-7 items-center justify-between gap-3 rounded-lg bg-slate-50 px-2.5 py-1.5">
-            <dt className="shrink-0 text-2xs text-slate-400">{summary.label}</dt>
-            <dd className="min-w-0 truncate text-right text-xs font-medium text-slate-700" title={summaryTitle(summary, group)}>
+          <div
+            key={summary.label}
+            className="flex min-h-7 items-center justify-between gap-3 rounded-md px-2 py-1.5 transition-colors hover:bg-fill"
+          >
+            <dt className="shrink-0 text-2xs text-ink-faint">{summary.label}</dt>
+            <dd className="min-w-0 truncate text-right text-xs font-medium text-ink-soft" title={summaryTitle(summary, group)}>
               <SummaryValue summary={summary} group={group} />
             </dd>
           </div>
         ))}
       </dl>
 
-      <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-3">
-        <span className="text-2xs text-slate-400">{section.fields.length} 项配置</span>
-        <Button variant="secondary" onClick={() => setEditing(true)}>
-          <EditIcon />
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line bg-fill/50 px-4 py-3">
+        <span className="text-2xs text-ink-faint">{section.fields.length} 项配置</span>
+        <Button variant="secondary" size="sm" onClick={() => setEditing(true)}>
+          <PencilIcon className="size-3.5" />
           编辑
         </Button>
       </div>
@@ -254,19 +288,6 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
   ));
   const visibleKeys = new Set(visibleFields.map((field) => field.key));
   const savableDirty = [...dirty].filter((key) => visibleKeys.has(key));
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    window.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      window.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [onClose]);
 
   useEffect(() => {
     if (!configuredSecretKeys.length) return;
@@ -321,149 +342,169 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
     onError: (error) => setTestResult({ ok: false, message: (error as Error).message }),
   });
 
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/35 p-0 backdrop-blur-[2px] sm:items-center sm:p-6"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <section
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={`settings-dialog-title-${section.key}`}
-        className="max-h-[92vh] w-full overflow-y-auto rounded-t-2xl border border-white/70 bg-white shadow-2xl sm:max-w-2xl sm:rounded-2xl"
-      >
-        <div className="flex items-start justify-between border-b border-slate-100 px-5 py-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <span className="mt-0.5 grid size-9 shrink-0 place-items-center rounded-lg bg-slate-100 text-slate-600">
-              <SectionIcon kind={section.key} />
-            </span>
-            <div className="min-w-0">
-              <div className="text-2xs font-medium uppercase tracking-[0.16em] text-blue-600">系统设置</div>
-              <h2 id={`settings-dialog-title-${section.key}`} className="mt-0.5 text-lg font-semibold tracking-tight text-slate-950">
-                编辑「{section.title}」
-              </h2>
-              <p className="mt-1 text-xs leading-5 text-slate-500">{section.desc}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭编辑窗口"
-            onClick={onClose}
-            className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
-          >
-            <CloseIcon />
-          </button>
-        </div>
-
-        <div className="space-y-4 px-5 py-5">
-          {section.key === "quark" && (
-            <div className="rounded-xl border border-blue-100 bg-blue-50/60 px-3.5 py-3 text-xs leading-5 text-slate-600">
-              从浏览器获取夸克 Cookie：打开 <a href="https://pan.quark.cn" target="_blank" rel="noreferrer" className="font-medium text-blue-700 underline underline-offset-2">pan.quark.cn</a> 登录后，通过开发者工具 → Application → Cookies 复制。
-            </div>
-          )}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {visibleFields.map((field) => {
-              const meta = group[field.key];
-              const isSecret = Boolean(meta?.secret);
-              const secretVisible = visibleSecrets.has(field.key);
-              return (
-                <label key={field.key} htmlFor={`setting-${section.key}-${field.key}`} className={field.wide ? "sm:col-span-2" : ""}>
-                  <span className="mb-1.5 flex items-center gap-2 text-xs font-medium text-slate-700">
-                    {field.label}
-                    {meta?.secret && (
-                      <Badge tone={meta.configured ? "success" : "warning"}>{meta.configured ? "已配置" : "未配置"}</Badge>
-                    )}
-                  </span>
-                  {field.type === "select" ? (
-                    <select
-                      id={`setting-${section.key}-${field.key}`}
-                      value={values[field.key] || ""}
-                      onChange={(event) => change(field.key, event.target.value)}
-                      className={inputClass}
-                    >
-                      {field.options?.map((option) => (
-                        <option key={option} value={option}>
-                          {field.optionLabels?.[option] || option}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <div className={isSecret ? "relative" : ""}>
-                      <input
-                        id={`setting-${section.key}-${field.key}`}
-                        type={isSecret ? (secretVisible ? "text" : "password") : field.type === "number" ? "number" : "text"}
-                        step={field.key === "transfer_poll_interval" ? "0.1" : undefined}
-                        min={field.min}
-                        max={field.max}
-                        value={values[field.key] || ""}
-                        placeholder={isSecret && secretsLoading ? "正在读取已保存的凭据…" : ""}
-                        onChange={(event) => change(field.key, event.target.value)}
-                        className={`${inputClass}${isSecret ? " pr-11" : ""}`}
-                        autoComplete="off"
-                        spellCheck={isSecret ? false : undefined}
-                        disabled={isSecret && secretsLoading}
-                      />
-                      {isSecret && (
-                        <button
-                          type="button"
-                          aria-label={secretVisible ? `隐藏${field.label}` : `显示${field.label}`}
-                          aria-pressed={secretVisible}
-                          title={secretVisible ? "隐藏内容" : "显示内容"}
-                          disabled={secretsLoading || !values[field.key]}
-                          onClick={() => setVisibleSecrets((current) => toggleSetValue(current, field.key))}
-                          className="absolute inset-y-0 right-0 grid w-11 cursor-pointer place-items-center rounded-r-xl text-slate-400 transition hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-200 disabled:cursor-default disabled:opacity-35"
-                        >
-                          <EyeIcon visible={secretVisible} />
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {field.help && <span className="mt-1 block text-2xs leading-4 text-slate-400">{field.help}</span>}
-                </label>
-              );
-            })}
-          </div>
-          {section.key === "playback" && values.playback_proxy_chunk_mode === "auto" && (
-            <div role="note" className="rounded-xl border border-blue-100 bg-blue-50/60 px-3.5 py-3 text-xs leading-5 text-slate-600">
-              自动模式会根据影片体积和时长，在 64、128、256、512 MB 中选择至少覆盖约一分钟平均播放数据的分段；元数据不足时会把已保存的手动值限制在 64–512 MB 范围内作为兜底。此设置仅对“代理转发”生效。
-            </div>
-          )}
-          {secretsError && <Alert tone="danger">已保存的凭据读取失败：{secretsError}</Alert>}
-          {testResult && <Alert tone={testResult.ok ? "info" : "danger"}>{testResult.message}</Alert>}
-          {save.error && <Alert tone="danger">{(save.error as Error).message}</Alert>}
-        </div>
-
-        <div className="flex flex-col-reverse gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+  return (
+    <Modal
+      size="lg"
+      eyebrow="系统设置"
+      title={`编辑「${section.title}」`}
+      desc={section.desc}
+      icon={<SectionIcon kind={section.key} />}
+      onClose={onClose}
+      footer={
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div>
             {section.test && (
-              <Button variant="secondary" disabled={test.isPending} onClick={() => test.mutate()}>
+              <Button variant="outline" disabled={test.isPending} loading={test.isPending} onClick={() => test.mutate()}>
                 {test.isPending ? "检测中…" : "测试连接"}
               </Button>
             )}
           </div>
           <div className="flex items-center justify-end gap-2">
             <Button variant="secondary" onClick={onClose}>取消</Button>
-            <Button disabled={!savableDirty.length || save.isPending} onClick={() => save.mutate()}>
+            <Button disabled={!savableDirty.length || save.isPending} loading={save.isPending} onClick={() => save.mutate()}>
               {save.isPending ? "保存中…" : savableDirty.length ? `保存更改（${savableDirty.length}）` : "保存更改"}
             </Button>
           </div>
         </div>
-      </section>
-    </div>,
-    document.body,
+      }
+    >
+      <div className="space-y-4">
+        {section.key === "quark" && (
+          <div className="flex gap-2.5 rounded-card border border-accent-line bg-accent-soft/50 px-3.5 py-3 text-xs leading-5 text-ink-soft">
+            <ExternalLinkIcon className="mt-0.5 size-3.5 shrink-0 text-accent" />
+            <span>
+              从浏览器获取夸克 Cookie：打开{" "}
+              <a
+                href="https://pan.quark.cn"
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium text-accent-ink underline underline-offset-2"
+              >
+                pan.quark.cn
+              </a>{" "}
+              登录后，通过开发者工具 → Application → Cookies 复制。
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {visibleFields.map((field) => {
+            const meta = group[field.key];
+            const isSecret = Boolean(meta?.secret);
+            const secretVisible = visibleSecrets.has(field.key);
+            const inputId = `setting-${section.key}-${field.key}`;
+            return (
+              <FieldRow
+                key={field.key}
+                label={field.label}
+                htmlFor={inputId}
+                hint={field.help}
+                className={field.wide ? "sm:col-span-2" : ""}
+                aside={
+                  meta?.secret ? (
+                    <Badge tone={meta.configured ? "success" : "warning"} dot>
+                      {meta.configured ? "已配置" : "未配置"}
+                    </Badge>
+                  ) : undefined
+                }
+              >
+                {field.type === "select" ? (
+                  <select
+                    id={inputId}
+                    value={values[field.key] || ""}
+                    onChange={(event) => change(field.key, event.target.value)}
+                    className={fieldClassLg}
+                  >
+                    {field.options?.map((option) => (
+                      <option key={option} value={option}>
+                        {field.optionLabels?.[option] || option}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className={isSecret ? "relative" : ""}>
+                    <input
+                      id={inputId}
+                      type={isSecret ? (secretVisible ? "text" : "password") : field.type === "number" ? "number" : "text"}
+                      step={field.key === "transfer_poll_interval" ? "0.1" : undefined}
+                      min={field.min}
+                      max={field.max}
+                      value={values[field.key] || ""}
+                      placeholder={isSecret && secretsLoading ? "正在读取已保存的凭据…" : ""}
+                      onChange={(event) => change(field.key, event.target.value)}
+                      className={`${fieldClassLg}${field.type === "number" ? " sw-num" : ""}${isSecret ? " sw-field-mono pr-11" : ""}`}
+                      autoComplete="off"
+                      spellCheck={isSecret ? false : undefined}
+                      disabled={isSecret && secretsLoading}
+                    />
+                    {isSecret && (
+                      <span className="absolute inset-y-0 right-1 grid place-items-center">
+                        <IconButton
+                          label={secretVisible ? `隐藏${field.label}` : `显示${field.label}`}
+                          size="sm"
+                          disabled={secretsLoading || !values[field.key]}
+                          onClick={() => setVisibleSecrets((current) => toggleSetValue(current, field.key))}
+                        >
+                          <EyeIcon off={!secretVisible} className="size-4" />
+                        </IconButton>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </FieldRow>
+            );
+          })}
+        </div>
+
+        {section.key === "playback" && values.playback_proxy_chunk_mode === "auto" && (
+          <div role="note" className="rounded-card border border-accent-line bg-accent-soft/50 px-3.5 py-3 text-xs leading-5 text-ink-soft">
+            自动模式会根据影片体积和时长，在 64、128、256、512 MB 中选择至少覆盖约一分钟平均播放数据的分段；元数据不足时会把已保存的手动值限制在 64–512 MB 范围内作为兜底。此设置仅对“代理转发”生效。
+          </div>
+        )}
+        {secretsError && <Alert tone="danger">已保存的凭据读取失败：{secretsError}</Alert>}
+        {testResult && <Alert tone={testResult.ok ? "success" : "danger"}>{testResult.message}</Alert>}
+        {save.error && <Alert tone="danger">{(save.error as Error).message}</Alert>}
+      </div>
+    </Modal>
+  );
+}
+
+/** 本页的表单行包装，避免与本文件的 Field 配置类型同名。 */
+function FieldRow({
+  label,
+  htmlFor,
+  hint,
+  aside,
+  className,
+  children,
+}: {
+  label: React.ReactNode;
+  htmlFor?: string;
+  hint?: React.ReactNode;
+  aside?: React.ReactNode;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={className}>
+      <label htmlFor={htmlFor} className="mb-1.5 flex flex-wrap items-center gap-2 text-xs font-medium text-ink-soft">
+        <span className="min-w-0">{label}</span>
+        {aside}
+      </label>
+      {children}
+      {hint && <p className="mt-1.5 text-2xs leading-4 text-ink-faint">{hint}</p>}
+    </div>
   );
 }
 
 function SummaryValue({ summary, group }: { summary: Summary; group: Record<string, SettingValue> }) {
   if (summary.configured) {
     const configured = summary.keys.some((key) => group[key]?.configured);
-    return <Badge tone={configured ? "success" : "warning"}>{configured ? "已配置" : "未配置"}</Badge>;
+    return <Badge tone={configured ? "success" : "warning"} dot>{configured ? "已配置" : "未配置"}</Badge>;
   }
   const key = summary.keys[0];
   const value = group[key]?.value;
-  if (value === null || value === undefined || value === "") return <span className="font-normal text-slate-400">未设置</span>;
+  if (value === null || value === undefined || value === "") return <span className="font-normal text-ink-faint">未设置</span>;
   if (key === "trending_source") return <>{value === "douban" ? "豆瓣" : "TMDB"}</>;
   if (key === "playback_mode") return <>{value === "proxy" ? "代理转发" : "直连重定向"}</>;
   if (key === "playback_proxy_chunk_mode") return <>{playbackChunkSummary(group)}</>;
@@ -506,37 +547,13 @@ function toggleSetValue(current: Set<string>, key: string) {
 }
 
 function SectionIcon({ kind }: { kind: string }) {
-  const paths: Record<string, string> = {
-    quark: "M5 14.5 8.5 8l3 4 3.5-6.5 4 9H5Z",
-    tmdb: "m12 4 2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4L8 17.3l.9-5-3.6-3.5 5-.7L12 4Z",
-    emby: "M5 6.5h14v11H5z M10 9.5l5 2.5-5 2.5v-5Z",
-    openlist: "M4.5 7h6l1.5 2H19.5v8.5h-15V7Z",
-    playback: "M7 5.5v13l11-6.5L7 5.5Z",
-    tasks: "M6 5v14M12 5v14M18 5v14M4 9h4M10 15h4M16 11h4",
+  const icons: Record<string, React.ReactNode> = {
+    quark: <CloudIcon className="size-[1.05rem]" />,
+    tmdb: <FilmIcon className="size-[1.05rem]" />,
+    emby: <ServerIcon className="size-[1.05rem]" />,
+    openlist: <FolderIcon className="size-[1.05rem]" />,
+    playback: <PlayCircleIcon className="size-[1.05rem]" />,
+    tasks: <SlidersIcon className="size-[1.05rem]" />,
   };
-  return (
-    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="size-5">
-      <path d={paths[kind] || paths.tasks} stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
+  return <>{icons[kind] || <SlidersIcon className="size-[1.05rem]" />}</>;
 }
-
-function EditIcon() {
-  return <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="mr-1.5 size-4"><path d="M13.7 3.3a1.4 1.4 0 0 1 2 2L7.2 13.8l-3 .8.8-3 8.7-8.3Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" /><path d="m12.5 4.7 2.8 2.8" stroke="currentColor" strokeWidth="1.5" /></svg>;
-}
-
-function CloseIcon() {
-  return <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="size-4"><path d="m5 5 10 10M15 5 5 15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>;
-}
-
-function EyeIcon({ visible }: { visible: boolean }) {
-  return (
-    <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="size-4.5">
-      <path d="M2.4 10s2.6-4.2 7.6-4.2 7.6 4.2 7.6 4.2-2.6 4.2-7.6 4.2S2.4 10 2.4 10Z" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="10" cy="10" r="2.1" stroke="currentColor" strokeWidth="1.45" />
-      {!visible && <path d="m3.4 3.4 13.2 13.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />}
-    </svg>
-  );
-}
-
-const inputClass = "min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 outline-none transition placeholder:text-slate-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-100";

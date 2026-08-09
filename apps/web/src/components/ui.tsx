@@ -1,154 +1,837 @@
-import React from "react";
+/**
+ * StreamWeave 设计系统：全部为纯展示组件，不包含业务状态。
+ * 配色、间距、圆角、阴影均取自 index.css 中的令牌。
+ */
+import React, { useEffect, useId, useRef } from "react";
+import { createPortal } from "react-dom";
+import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  CheckCircleIcon,
+  CloseIcon,
+  InboxIcon,
+  InfoIcon,
+  SpinnerIcon,
+} from "./icons";
 
-export function Card({
+export type Tone = "default" | "success" | "warning" | "danger" | "info";
+
+/* ==========================================================================
+   排版 / 页头
+   ========================================================================== */
+
+export function PageHeader({
   title,
-  children,
+  desc,
   action,
+  eyebrow,
 }: {
-  title?: string;
-  children: React.ReactNode;
+  title: string;
+  desc?: string;
   action?: React.ReactNode;
+  eyebrow?: string;
 }) {
   return (
-    <section className="rounded-xl border border-border bg-card shadow-card">
-      {(title || action) && (
-        <div className="flex items-center justify-between px-4 py-3 border-b border-border">
-          <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
-          {action}
-        </div>
-      )}
-      <div className="p-4">{children}</div>
-    </section>
+    <header className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
+      <div className="min-w-0">
+        {eyebrow && (
+          <div className="mb-1.5 text-2xs font-medium uppercase tracking-eyebrow text-accent-ink">
+            {eyebrow}
+          </div>
+        )}
+        <h1 className="text-display font-semibold text-ink">{title}</h1>
+        {desc && <p className="mt-1.5 max-w-3xl text-sm leading-6 text-ink-soft">{desc}</p>}
+      </div>
+      {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
+    </header>
   );
 }
 
-export function Stat({
-  label,
-  value,
-  tone = "default",
+export function SectionHeader({
+  title,
+  desc,
+  action,
+  id,
 }: {
-  label: string;
-  value: React.ReactNode;
-  tone?: "default" | "success" | "warning" | "danger";
+  title: string;
+  desc?: string;
+  action?: React.ReactNode;
+  id?: string;
 }) {
-  const colors = {
-    default: "text-slate-900",
-    success: "text-success",
-    warning: "text-warning",
-    danger: "text-danger",
-  };
   return (
-    <div className="rounded-xl border border-border bg-card p-4 shadow-card">
-      <div className="text-2xs uppercase tracking-wide text-slate-400">{label}</div>
-      <div className={`mt-1 text-xl font-semibold tabular-nums ${colors[tone]}`}>{value}</div>
+    <div className="mb-3.5 flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
+      <div className="min-w-0">
+        <h2 id={id} className="text-[0.9375rem] font-semibold tracking-[-0.008em] text-ink">
+          {title}
+        </h2>
+        {desc && <p className="mt-1 text-xs leading-5 text-ink-faint">{desc}</p>}
+      </div>
+      {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
     </div>
   );
 }
 
-export function Badge({
+/* ==========================================================================
+   容器
+   ========================================================================== */
+
+export function Card({
+  title,
+  desc,
+  icon,
+  action,
+  footer,
+  children,
+  className = "",
+  bodyClassName = "p-4 sm:p-5",
+}: {
+  title?: string;
+  desc?: string;
+  icon?: React.ReactNode;
+  action?: React.ReactNode;
+  footer?: React.ReactNode;
+  children: React.ReactNode;
+  className?: string;
+  bodyClassName?: string;
+}) {
+  return (
+    <section className={`sw-card overflow-hidden ${className}`}>
+      {(title || action) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3.5 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            {icon && <IconChip>{icon}</IconChip>}
+            <div className="min-w-0">
+              <h2 className="truncate text-sm font-semibold text-ink">{title}</h2>
+              {desc && <p className="mt-0.5 truncate text-xs text-ink-faint">{desc}</p>}
+            </div>
+          </div>
+          {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
+        </div>
+      )}
+      <div className={bodyClassName}>{children}</div>
+      {footer && (
+        <div className="border-t border-line bg-fill/50 px-4 py-3 sm:px-5">{footer}</div>
+      )}
+    </section>
+  );
+}
+
+/** 图标底座：卡片与列表项左侧的方形色块。 */
+export function IconChip({
   children,
   tone = "default",
+  size = "md",
 }: {
   children: React.ReactNode;
-  tone?: "default" | "success" | "warning" | "danger" | "info";
+  tone?: Tone | "accent";
+  size?: "sm" | "md";
 }) {
-  const map = {
-    default: "bg-slate-100 text-slate-600",
-    success: "bg-green-50 text-green-700",
-    warning: "bg-amber-50 text-amber-700",
-    danger: "bg-red-50 text-red-700",
-    info: "bg-blue-50 text-blue-700",
+  const tones: Record<string, string> = {
+    default: "bg-fill text-ink-soft",
+    accent: "bg-accent-soft text-accent-ink",
+    info: "bg-accent-soft text-accent-ink",
+    success: "bg-positive-soft text-positive-ink",
+    warning: "bg-caution-soft text-caution-ink",
+    danger: "bg-critical-soft text-critical-ink",
   };
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded text-2xs font-medium ${map[tone]}`}>
+    <span
+      className={`grid shrink-0 place-items-center rounded-field ${
+        size === "sm" ? "size-7" : "size-9"
+      } ${tones[tone]}`}
+    >
       {children}
     </span>
   );
 }
 
+/* ==========================================================================
+   指标
+   ========================================================================== */
+
+export function Stat({
+  label,
+  value,
+  hint,
+  icon,
+  tone = "default",
+}: {
+  label: string;
+  value: React.ReactNode;
+  hint?: React.ReactNode;
+  icon?: React.ReactNode;
+  tone?: Tone;
+}) {
+  const colors: Record<Tone, string> = {
+    default: "text-ink",
+    info: "text-accent-ink",
+    success: "text-positive-ink",
+    warning: "text-caution-ink",
+    danger: "text-critical-ink",
+  };
+  return (
+    <div className="sw-card px-4 py-3.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="truncate text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">
+          {label}
+        </div>
+        {icon && <span className="shrink-0 text-ink-faint">{icon}</span>}
+      </div>
+      <div className={`sw-num mt-2 text-[1.375rem] font-semibold leading-7 ${colors[tone]}`}>
+        {value}
+      </div>
+      {hint && <div className="mt-1 truncate text-2xs text-ink-faint">{hint}</div>}
+    </div>
+  );
+}
+
+/* ==========================================================================
+   状态标记
+   ========================================================================== */
+
+export function Badge({
+  children,
+  tone = "default",
+  dot = false,
+  className = "",
+}: {
+  children: React.ReactNode;
+  tone?: Tone | "accent" | "outline";
+  dot?: boolean;
+  className?: string;
+}) {
+  const map: Record<string, string> = {
+    default: "bg-fill text-ink-soft ring-line",
+    outline: "bg-transparent text-ink-soft ring-line-strong",
+    accent: "bg-accent-soft text-accent-ink ring-accent-line",
+    info: "bg-accent-soft text-accent-ink ring-accent-line",
+    success: "bg-positive-soft text-positive-ink ring-positive-line",
+    warning: "bg-caution-soft text-caution-ink ring-caution-line",
+    danger: "bg-critical-soft text-critical-ink ring-critical-line",
+  };
+  const dotColor: Record<string, string> = {
+    default: "bg-ink-faint",
+    outline: "bg-ink-faint",
+    accent: "bg-accent",
+    info: "bg-accent",
+    success: "bg-positive",
+    warning: "bg-caution",
+    danger: "bg-critical",
+  };
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-2xs font-medium ring-1 ring-inset ${map[tone]} ${className}`}
+    >
+      {dot && <span className={`size-1.5 shrink-0 rounded-full ${dotColor[tone]}`} />}
+      {children}
+    </span>
+  );
+}
+
+export function StatusDot({
+  tone = "default",
+  pulse = false,
+  className = "",
+}: {
+  tone?: Tone;
+  pulse?: boolean;
+  className?: string;
+}) {
+  const colors: Record<Tone, string> = {
+    default: "bg-ink-faint",
+    info: "bg-accent",
+    success: "bg-positive",
+    warning: "bg-caution",
+    danger: "bg-critical",
+  };
+  return (
+    <span className={`relative grid size-2.5 shrink-0 place-items-center ${className}`}>
+      <span className={`size-2.5 rounded-full ${colors[tone]}`} />
+      {pulse && (
+        <span
+          className={`absolute size-2.5 animate-ping rounded-full opacity-40 motion-reduce:animate-none ${colors[tone]}`}
+        />
+      )}
+    </span>
+  );
+}
+
+/* ==========================================================================
+   按钮
+   ========================================================================== */
+
+type ButtonVariant = "primary" | "secondary" | "danger" | "ghost" | "outline" | "accent";
+
+const buttonStyles: Record<ButtonVariant, string> = {
+  primary: "bg-solid text-solid-ink hover:bg-solid-hover shadow-card",
+  accent: "bg-accent text-white hover:bg-accent-ink shadow-card",
+  secondary: "border border-line bg-surface text-ink hover:bg-fill hover:border-line-strong",
+  outline: "border border-line-strong bg-transparent text-ink-soft hover:bg-fill hover:text-ink",
+  danger: "bg-critical text-white hover:brightness-95 shadow-card",
+  ghost: "bg-transparent text-ink-soft hover:bg-fill hover:text-ink",
+};
+
 export function Button({
   children,
   onClick,
   variant = "primary",
+  size = "md",
   disabled,
+  loading = false,
   type = "button",
+  title,
   className = "",
 }: {
   children: React.ReactNode;
   onClick?: () => void;
-  variant?: "primary" | "secondary" | "danger";
+  variant?: ButtonVariant;
+  size?: "sm" | "md";
   disabled?: boolean;
+  loading?: boolean;
   type?: "button" | "submit";
+  title?: string;
   className?: string;
 }) {
-  const styles = {
-    primary: "bg-primary text-white hover:bg-blue-600",
-    secondary: "bg-white border border-border text-slate-700 hover:bg-slate-50",
-    danger: "bg-danger text-white hover:bg-red-500",
-  };
   return (
     <button
       type={type}
       disabled={disabled}
       onClick={onClick}
-      className={`inline-flex min-h-9 cursor-pointer items-center justify-center rounded-lg px-3 py-1.5 text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50 ${styles[variant]} ${className}`}
+      title={title}
+      className={`sw-focus inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-field font-medium transition duration-150
+        disabled:cursor-not-allowed disabled:opacity-45 disabled:shadow-none
+        ${size === "sm" ? "min-h-8 px-2.5 text-xs" : "min-h-9 px-3.5 text-sm"}
+        ${buttonStyles[variant]} ${className}`}
+    >
+      {loading && <SpinnerIcon className="size-3.5" />}
+      {children}
+    </button>
+  );
+}
+
+export function IconButton({
+  children,
+  label,
+  onClick,
+  variant = "ghost",
+  size = "md",
+  disabled,
+  className = "",
+}: {
+  children: React.ReactNode;
+  label: string;
+  onClick?: () => void;
+  variant?: "ghost" | "secondary";
+  size?: "sm" | "md";
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      disabled={disabled}
+      onClick={onClick}
+      className={`sw-focus grid shrink-0 place-items-center rounded-field text-ink-soft transition duration-150
+        hover:bg-fill hover:text-ink disabled:cursor-not-allowed disabled:opacity-45
+        ${size === "sm" ? "size-7" : "size-9"}
+        ${variant === "secondary" ? "border border-line bg-surface" : ""} ${className}`}
     >
       {children}
     </button>
   );
 }
 
-export function PageHeader({ title, desc, action }: { title: string; desc?: string; action?: React.ReactNode }) {
+/* ==========================================================================
+   提示
+   ========================================================================== */
+
+export function Alert({
+  children,
+  tone = "info",
+  title,
+}: {
+  children: React.ReactNode;
+  tone?: "info" | "warning" | "danger" | "success";
+  title?: string;
+}) {
+  const map = {
+    info: { box: "border-accent-line bg-accent-soft/60 text-accent-ink", icon: <InfoIcon className="size-4" /> },
+    success: { box: "border-positive-line bg-positive-soft/70 text-positive-ink", icon: <CheckCircleIcon className="size-4" /> },
+    warning: { box: "border-caution-line bg-caution-soft/70 text-caution-ink", icon: <AlertTriangleIcon className="size-4" /> },
+    danger: { box: "border-critical-line bg-critical-soft/70 text-critical-ink", icon: <AlertCircleIcon className="size-4" /> },
+  }[tone];
+
   return (
-    <div className="mb-5">
-      <div className="flex items-center gap-1">
-        <h1 className="text-lg font-semibold text-slate-900">{title}</h1>
-        {action}
+    <div className={`flex gap-2.5 rounded-field border px-3 py-2.5 text-sm leading-6 ${map.box}`}>
+      <span className="mt-[0.2rem] shrink-0">{map.icon}</span>
+      <div className="min-w-0 flex-1">
+        {title && <div className="font-semibold">{title}</div>}
+        <div className={title ? "mt-0.5 text-ink-soft" : ""}>{children}</div>
       </div>
-      {desc && <p className="text-sm text-slate-500 mt-1">{desc}</p>}
     </div>
   );
 }
 
-export function Alert({ children, tone = "info" }: { children: React.ReactNode; tone?: "info" | "warning" | "danger" }) {
-  const map = {
-    info: "bg-blue-50 border-blue-100 text-blue-800",
-    warning: "bg-amber-50 border-amber-100 text-amber-800",
-    danger: "bg-red-50 border-red-100 text-red-800",
+/* ==========================================================================
+   表单元件
+   ========================================================================== */
+
+export const fieldClass = "sw-field";
+export const fieldClassLg = "sw-field sw-field-lg";
+
+export function Field({
+  label,
+  hint,
+  htmlFor,
+  aside,
+  className = "",
+  children,
+}: {
+  label: React.ReactNode;
+  hint?: React.ReactNode;
+  htmlFor?: string;
+  aside?: React.ReactNode;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={className}>
+      <label
+        htmlFor={htmlFor}
+        className="mb-1.5 flex items-center gap-2 text-xs font-medium text-ink-soft"
+      >
+        <span className="min-w-0">{label}</span>
+        {aside}
+      </label>
+      {children}
+      {hint && <p className="mt-1.5 text-2xs leading-4 text-ink-faint">{hint}</p>}
+    </div>
+  );
+}
+
+export function Switch({
+  checked,
+  onChange,
+  label,
+  disabled,
+  className = "",
+}: {
+  checked: boolean;
+  onChange: () => void;
+  label: string;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onChange}
+      className={`sw-switch ${checked ? "is-on" : ""} ${className}`}
+    >
+      <span aria-hidden="true" />
+    </button>
+  );
+}
+
+/** 分段控件：用于少量互斥选项。 */
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+  label,
+  size = "md",
+  className = "",
+}: {
+  value: T;
+  options: Array<{ value: T; label: React.ReactNode; title?: string }>;
+  onChange: (value: T) => void;
+  label?: string;
+  size?: "sm" | "md";
+  className?: string;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      className={`inline-flex items-center gap-0.5 rounded-field border border-line bg-fill p-0.5 ${className}`}
+    >
+      {options.map((option) => {
+        const active = option.value === value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            title={option.title}
+            onClick={() => onChange(option.value)}
+            className={`sw-focus inline-flex items-center justify-center gap-1.5 rounded-[7px] font-medium transition duration-150
+              ${size === "sm" ? "min-h-7 px-2 text-2xs" : "min-h-8 px-3 text-xs"}
+              ${active ? "bg-surface text-ink shadow-card" : "text-ink-faint hover:text-ink-soft"}`}
+          >
+            {option.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ==========================================================================
+   进度
+   ========================================================================== */
+
+export function Progress({
+  label,
+  completed,
+  total,
+  tone = "accent",
+  active = false,
+}: {
+  label: string;
+  completed: number;
+  total: number;
+  tone?: "accent" | "positive" | "caution";
+  active?: boolean;
+}) {
+  const progress = total > 0 ? Math.min(100, Math.round((completed * 100) / total)) : 0;
+  const bar = {
+    accent: "bg-accent",
+    positive: "bg-positive",
+    caution: "bg-caution",
+  }[tone];
+  return (
+    <div>
+      <div className="mb-1.5 flex items-baseline justify-between gap-3 text-2xs">
+        <span className="truncate text-ink-faint">{label}</span>
+        <span className="sw-num shrink-0 font-medium text-ink-soft">
+          {completed.toLocaleString()} / {total.toLocaleString()}
+          <span className="ml-1.5 text-ink-faint">{progress}%</span>
+        </span>
+      </div>
+      <div
+        className="h-1.5 overflow-hidden rounded-full bg-fill-strong"
+        role="progressbar"
+        aria-label={label}
+        aria-valuenow={progress}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div
+          className={`h-full rounded-full transition-[width] duration-500 ease-emphasis ${bar} ${
+            active ? "sw-progress-active" : ""
+          }`}
+          style={{ width: `${progress}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/** 小型指标胶囊，用于成功/失败等成组数字。 */
+export function MetricPill({
+  label,
+  value,
+  tone = "default",
+}: {
+  label: string;
+  value: React.ReactNode;
+  tone?: Tone;
+}) {
+  const colors: Record<Tone, string> = {
+    default: "text-ink-soft",
+    info: "text-accent-ink",
+    success: "text-positive-ink",
+    warning: "text-caution-ink",
+    danger: "text-critical-ink",
   };
   return (
-    <div className={`border rounded-md px-3 py-2 text-sm ${map[tone]}`}>{children}</div>
+    <span className="inline-flex items-baseline gap-1.5 rounded-md bg-fill px-2 py-1 text-2xs">
+      <span className="text-ink-faint">{label}</span>
+      <span className={`sw-num font-semibold ${colors[tone]}`}>{value}</span>
+    </span>
   );
 }
 
-export function Table({ headers, rows }: { headers: string[]; rows: React.ReactNode[][] }) {
+/* ==========================================================================
+   空态 / 载入态
+   ========================================================================== */
+
+export function EmptyState({
+  title,
+  desc,
+  icon,
+  action,
+  className = "",
+}: {
+  title: string;
+  desc?: string;
+  icon?: React.ReactNode;
+  action?: React.ReactNode;
+  className?: string;
+}) {
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="text-left text-2xs uppercase tracking-wide text-slate-400 border-b border-border">
-            {headers.map((h) => (
-              <th key={h} className="py-2 pr-3 font-medium">
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row, i) => (
-            <tr key={i} className="border-b border-border/70 last:border-0">
-              {row.map((cell, j) => (
-                <td key={j} className="py-2.5 pr-3 align-top text-slate-700">
-                  {cell}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {rows.length === 0 && (
-        <div className="text-sm text-slate-400 py-8 text-center">暂无数据</div>
-      )}
+    <div className={`grid place-items-center px-6 py-14 text-center ${className}`}>
+      <span className="grid size-11 place-items-center rounded-panel bg-fill text-ink-faint">
+        {icon || <InboxIcon className="size-5" />}
+      </span>
+      <p className="mt-3.5 text-sm font-medium text-ink">{title}</p>
+      {desc && <p className="mt-1 max-w-sm text-xs leading-5 text-ink-faint">{desc}</p>}
+      {action && <div className="mt-4">{action}</div>}
     </div>
+  );
+}
+
+export function LoadingState({ label = "正在载入…" }: { label?: string }) {
+  return (
+    <div className="flex items-center gap-2.5 py-10 text-sm text-ink-faint">
+      <SpinnerIcon className="size-4" />
+      {label}
+    </div>
+  );
+}
+
+/* ==========================================================================
+   悬浮面板（沿用原有 hover / focus-within 显隐方式）
+   ========================================================================== */
+
+export function HoverPanel({
+  trigger,
+  panelId,
+  label,
+  align = "left",
+  width = "w-80",
+  children,
+}: {
+  trigger: React.ReactNode;
+  panelId: string;
+  label: string;
+  align?: "left" | "right";
+  width?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <span className="group relative inline-flex align-middle">
+      <button
+        type="button"
+        aria-label={label}
+        aria-describedby={panelId}
+        className="sw-focus inline-flex cursor-help items-center rounded-full"
+      >
+        {trigger}
+      </button>
+      <span
+        id={panelId}
+        role="tooltip"
+        className={`pointer-events-none absolute top-full z-40 mt-2 max-w-[calc(100vw-2rem)] translate-y-1 rounded-card border border-line bg-raised p-3 text-left opacity-0 shadow-pop transition duration-200 ease-emphasis
+          group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:translate-y-0 group-focus-within:opacity-100
+          ${align === "right" ? "right-0" : "left-0"} ${width}`}
+      >
+        {children}
+      </span>
+    </span>
+  );
+}
+
+/* ==========================================================================
+   弹窗
+   ========================================================================== */
+
+/**
+ * 弹层通用行为：锁定背景滚动、初始聚焦面板、Esc 关闭、Tab 焦点圈禁、
+ * 关闭后把焦点还给触发元素。纯交互行为，不涉及业务状态。
+ */
+function useOverlayBehavior(
+  onClose: () => void,
+  panelRef: React.RefObject<HTMLElement | null>,
+) {
+  useEffect(() => {
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    panelRef.current?.focus({ preventScroll: true });
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      previousFocus?.focus?.({ preventScroll: true });
+    };
+    // 仅在挂载/卸载时执行，避免轮询触发的重渲染反复抢焦点
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const handleKeydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const focusables = panel.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      if (!focusables.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || active === panel) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", handleKeydown);
+    return () => window.removeEventListener("keydown", handleKeydown);
+  }, [onClose, panelRef]);
+}
+
+export function Modal({
+  title,
+  eyebrow,
+  desc,
+  icon,
+  onClose,
+  footer,
+  children,
+  size = "md",
+  role = "dialog",
+  tone = "default",
+}: {
+  title: string;
+  eyebrow?: string;
+  desc?: string;
+  icon?: React.ReactNode;
+  onClose: () => void;
+  footer?: React.ReactNode;
+  children: React.ReactNode;
+  size?: "sm" | "md" | "lg";
+  role?: "dialog" | "alertdialog";
+  tone?: Tone;
+}) {
+  const titleId = useId();
+  const panelRef = useRef<HTMLElement>(null);
+  useOverlayBehavior(onClose, panelRef);
+
+  const widths = { sm: "sm:max-w-md", md: "sm:max-w-lg", lg: "sm:max-w-2xl" }[size];
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex animate-fade items-end justify-center bg-overlay/50 p-0 backdrop-blur-[3px] sm:items-center sm:p-6"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section
+        ref={panelRef}
+        tabIndex={-1}
+        role={role}
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className={`flex max-h-[92vh] w-full animate-sheet flex-col overflow-hidden rounded-t-panel border border-line bg-raised shadow-modal outline-none sm:rounded-panel ${widths}`}
+      >
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-5 py-4">
+          <div className="flex min-w-0 items-start gap-3">
+            {icon && (
+              <span className="mt-0.5">
+                <IconChip tone={tone === "default" ? "default" : tone}>{icon}</IconChip>
+              </span>
+            )}
+            <div className="min-w-0">
+              {eyebrow && (
+                <div className="text-2xs font-medium uppercase tracking-eyebrow text-accent-ink">
+                  {eyebrow}
+                </div>
+              )}
+              <h2 id={titleId} className="mt-0.5 text-base font-semibold tracking-[-0.01em] text-ink">
+                {title}
+              </h2>
+              {desc && <p className="mt-1 text-xs leading-5 text-ink-faint">{desc}</p>}
+            </div>
+          </div>
+          <IconButton label="关闭窗口" onClick={onClose} className="-mr-1.5 rounded-full">
+            <CloseIcon className="size-4" />
+          </IconButton>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">{children}</div>
+
+        {footer && (
+          <div className="shrink-0 border-t border-line bg-fill/60 px-5 py-4">{footer}</div>
+        )}
+      </section>
+    </div>,
+    document.body,
+  );
+}
+
+/** 右侧抽屉，用于详情查看。 */
+export function Drawer({
+  title,
+  desc,
+  onClose,
+  footer,
+  headerExtra,
+  children,
+}: {
+  title: string;
+  desc?: string;
+  onClose: () => void;
+  footer?: React.ReactNode;
+  headerExtra?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const titleId = useId();
+  const panelRef = useRef<HTMLElement>(null);
+  useOverlayBehavior(onClose, panelRef);
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex animate-fade justify-end bg-overlay/45 backdrop-blur-[2px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <aside
+        ref={panelRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="flex h-full w-full max-w-xl animate-slide-left flex-col border-l border-line bg-raised shadow-modal outline-none"
+      >
+        <div className="shrink-0 border-b border-line px-5 py-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 id={titleId} className="text-base font-semibold tracking-[-0.01em] text-ink">
+                {title}
+              </h2>
+              {desc && <p className="mt-0.5 text-xs text-ink-faint">{desc}</p>}
+            </div>
+            <IconButton label="关闭详情" onClick={onClose} className="-mr-1.5 rounded-full">
+              <CloseIcon className="size-4" />
+            </IconButton>
+          </div>
+          {headerExtra && <div className="mt-3">{headerExtra}</div>}
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">{children}</div>
+        {footer && (
+          <div className="shrink-0 border-t border-line bg-fill/60 px-5 py-3.5">{footer}</div>
+        )}
+      </aside>
+    </div>,
+    document.body,
   );
 }

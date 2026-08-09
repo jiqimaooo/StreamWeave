@@ -1,80 +1,365 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Badge, Button, Card, PageHeader } from "../components/ui";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Field,
+  fieldClass,
+  Modal,
+  PageHeader,
+  Progress,
+  StatusDot,
+  type Tone,
+} from "../components/ui";
+import {
+  ArrowDownIcon,
+  CheckCircleIcon,
+  CheckIcon,
+  CrosshairIcon,
+  InfoIcon,
+  SearchIcon,
+  SparkleIcon,
+} from "../components/icons";
 import { api } from "../lib/api";
 
 type MediaType = "movie" | "tv" | "anime";
 type Specs = { resolution?: string; hdr?: string; codec?: string; source?: string; confidence?: string; audio?: string[]; subtitles?: string[] };
-type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string }; semantic_score: number; episode_map: Record<string, string>; coverage_status: string; status: string; last_error: string | null };
-type Job = { id: string; title: string; media_type: MediaType; year: number | null; mode: "new" | "upgrade"; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[] };
-type CatalogItem = { id: string; title: string; year: number | null; media_type: MediaType; current_file: { filename: string; file_size: number | null; resolution: string | null; hdr: string | null; codec: string | null; source_count: number } | null };
+type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string; width?: number | null; height?: number | null; codec?: string | null; duration?: number | null }; semantic_score: number; episode_map: Record<string, string>; coverage_status: string; status: string; last_error: string | null };
+type Job = { id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[] };
 type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; old_source_retained: boolean; personal_copy_invalidated: boolean; emby_refresh: string; coverage_status: string };
 
 const formatSize = (value: number | null) => value ? `${(value / 1024 ** 3).toFixed(value >= 10 * 1024 ** 3 ? 1 : 2)} GB` : "未知";
 const labels: Record<MediaType, string> = { movie: "电影", tv: "电视剧", anime: "动漫" };
+const isMediaType = (value: unknown): value is MediaType => value === "movie" || value === "tv" || value === "anime";
+
+/* 探测结果的展示映射；probe_status 为 not_requested 时不渲染徽标 */
+const probeBadges: Record<string, { label: string; tone: Tone }> = {
+  verified: { label: "已实测", tone: "success" },
+  unconfirmed: { label: "未能确认", tone: "warning" },
+  failed: { label: "探测失败", tone: "danger" },
+};
+
+/* 夸克接口的时长单位没有约定；影视文件不会超过 8 小时，超过 30000 的值按毫秒处理 */
+function normalizeDurationSeconds(value?: number | null) {
+  if (!value || value <= 0) return 0;
+  return value > 30000 ? Math.round(value / 1000) : value;
+}
+
+function probeSummary(data: Result["probe_data"]) {
+  const parts: string[] = [];
+  if (data.width && data.height) parts.push(`${data.width}×${data.height}`);
+  else if (data.height) parts.push(`${data.height}p`);
+  if (data.codec) parts.push(data.codec.toUpperCase());
+  const seconds = normalizeDurationSeconds(data.duration);
+  if (seconds) {
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.round((seconds % 3600) / 60);
+    parts.push(hours ? `时长 ${hours} 小时 ${minutes} 分` : `时长 ${minutes} 分钟`);
+  }
+  return parts.join(" · ");
+}
 
 export default function DirectedSearchPage() {
   const client = useQueryClient();
   const [jobId, setJobId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [year, setYear] = useState("");
-  const [mediaType, setMediaType] = useState<MediaType>("movie");
-  const [mode, setMode] = useState<"new" | "upgrade">("new");
-  const [mediaItemId, setMediaItemId] = useState("");
-  const [catalogSearch, setCatalogSearch] = useState("");
-  const [selectedItem, setSelectedItem] = useState<CatalogItem | null>(null);
   const [preview, setPreview] = useState<{ data: Preview; resultId: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const catalog = useQuery({
-    queryKey: ["directed-search-catalog", catalogSearch],
-    enabled: mode === "upgrade" && catalogSearch.trim().length > 0,
-    queryFn: () => api<CatalogItem[]>(`/api/v1/catalog/items?query=${encodeURIComponent(catalogSearch.trim())}&limit=50`),
-  });
   const job = useQuery({ queryKey: ["directed-search-job", jobId], enabled: Boolean(jobId), queryFn: () => api<Job>(`/api/v1/directed-search/jobs/${jobId}`), refetchInterval: (q) => ["queued", "running"].includes((q.state.data as Job | undefined)?.status || "") ? 1500 : false });
 
-  useEffect(() => {
-    if (mode === "upgrade" && mediaItemId) {
-      const item = selectedItem || catalog.data?.find((row) => row.id === mediaItemId);
-      if (item) { setTitle(item.title); setYear(item.year ? String(item.year) : ""); setMediaType(item.media_type); }
-    }
-  }, [mode, mediaItemId, selectedItem, catalog.data]);
-
   const create = useMutation({
-    mutationFn: () => api<Job>("/api/v1/directed-search/jobs", { method: "POST", body: JSON.stringify({ title, media_type: mediaType, year: year ? Number(year) : null, media_item_id: mode === "upgrade" ? mediaItemId : null, mode }) }),
+    /* 类型与新增/升级都不再由表单指定：类型在确认候选时定型，
+       媒体库已有同一 TMDB 条目时后端自动按升级处理 */
+    mutationFn: () => api<Job>("/api/v1/directed-search/jobs", { method: "POST", body: JSON.stringify({ title, media_type: null, year: year ? Number(year) : null }) }),
     onSuccess: (data) => { setJobId(data.id); setNotice(null); },
     onError: (error) => setNotice((error as Error).message),
   });
-  const selectMedia = useMutation({ mutationFn: (tmdbId: string) => api(`/api/v1/directed-search/jobs/${jobId}/select-media`, { method: "POST", body: JSON.stringify({ tmdb_id: tmdbId }) }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }) });
-  const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }) });
+  const selectMedia = useMutation({ mutationFn: (candidate: Record<string, unknown>) => api(`/api/v1/directed-search/jobs/${jobId}/select-media`, { method: "POST", body: JSON.stringify({ tmdb_id: String(candidate.id), media_type: isMediaType(candidate.media_type) ? candidate.media_type : null }) }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }) });
+  const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => setNotice((error as Error).message) });
   const loadPreview = useMutation({ mutationFn: (resultId: string) => api<Preview>(`/api/v1/directed-search/jobs/${jobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_id: resultId }) }).then((data) => ({ data, resultId })), onSuccess: setPreview, onError: (error) => setNotice((error as Error).message) });
   const apply = useMutation({ mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_id: preview?.resultId, confirmation_token: preview?.data.confirmation_token }) }), onSuccess: () => { setPreview(null); setNotice("资源已应用，旧来源仍保留为备用，Emby 已收到增量刷新通知。"); client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); }, onError: (error) => setNotice((error as Error).message) });
 
   const submit = (event: FormEvent) => { event.preventDefault(); if (!title.trim()) return; create.mutate(); };
-  const current = mode === "upgrade" ? selectedItem?.current_file : null;
 
-  return <div>
-    <PageHeader title="定向搜索" desc="手动查找缺失影片或更高清的替代资源。搜索和精确探测不会转存文件，也不会直接修改媒体库。" />
-    {notice && <div className="mb-4"><Alert tone={notice.includes("已应用") ? "info" : "danger"}>{notice}</Alert></div>}
-    <Card title="搜索条件">
-      <form onSubmit={submit} className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-        <label className="text-sm text-slate-600">搜索模式<select className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3 text-slate-900" value={mode} onChange={(e) => { setMode(e.target.value as typeof mode); setMediaItemId(""); setSelectedItem(null); setCatalogSearch(""); }}><option value="new">新增资源</option><option value="upgrade">升级现有资源</option></select></label>
-        {mode === "upgrade" && <div className="relative xl:col-span-2"><label className="text-sm text-slate-600">搜索媒体库条目<input className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3" placeholder="输入片名后选择要升级的条目" value={catalogSearch} onChange={(e) => { setCatalogSearch(e.target.value); if (mediaItemId) { setMediaItemId(""); setSelectedItem(null); } }} required={!mediaItemId} /> </label>{catalog.isFetching && <div className="mt-1 text-xs text-slate-400">正在读取匹配条目…</div>}{catalog.data && !mediaItemId && <div className="absolute z-10 mt-1 max-h-64 w-full overflow-y-auto rounded-lg border border-border bg-white p-1 shadow-lg">{catalog.data.length ? catalog.data.map((item) => <button type="button" key={item.id} className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-blue-50" onClick={() => { setMediaItemId(item.id); setSelectedItem(item); setCatalogSearch(`${item.title}${item.year ? ` (${item.year})` : ""}`); }}><span className="font-medium text-slate-800">{item.title}</span><span className="ml-2 text-xs text-slate-400">{item.year || "年份未知"} · {labels[item.media_type]}</span></button>) : <div className="px-3 py-2 text-sm text-slate-400">没有匹配的媒体条目</div>}</div>}{mediaItemId && selectedItem && <div className="mt-1 flex items-center justify-between text-xs text-emerald-700">已选择：{selectedItem.title}<button type="button" className="text-slate-400 hover:text-slate-700" onClick={() => { setMediaItemId(""); setSelectedItem(null); setCatalogSearch(""); }}>清除</button></div>}</div>}
-        <label className="text-sm text-slate-600">标题<input className="mt-1 h-10 w-full rounded-lg border border-border px-3" value={title} onChange={(e) => setTitle(e.target.value)} readOnly={mode === "upgrade"} required /></label>
-        <label className="text-sm text-slate-600">类型<select className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3" value={mediaType} onChange={(e) => setMediaType(e.target.value as MediaType)} disabled={mode === "upgrade"}><option value="movie">电影</option><option value="tv">电视剧</option><option value="anime">动漫</option></select></label>
-        <label className="text-sm text-slate-600">年份（可选）<input type="number" min="1888" max="2200" className="mt-1 h-10 w-full rounded-lg border border-border px-3" value={year} onChange={(e) => setYear(e.target.value)} readOnly={mode === "upgrade"} /></label>
-        <div className="flex items-end"><Button type="submit" disabled={create.isPending || (mode === "upgrade" && !mediaItemId)} className="w-full">{create.isPending ? "正在创建…" : "开始搜索"}</Button></div>
-      </form>
-      {current && <div className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-600">当前主资源：{current.filename} · {current.resolution || "分辨率未知"} · {current.hdr || "HDR 未知"} · {current.codec || "编码未知"} · {formatSize(current.file_size)} · {current.source_count} 个来源</div>}
-    </Card>
+  return (
+    <div>
+      <PageHeader
+        title="定向搜索"
+        desc="手动查找缺失影片或更高清的替代资源。搜索和精确探测不会转存文件，也不会直接修改媒体库。"
+      />
+      {notice && (
+        <div className="mb-5">
+          <Alert tone={notice.includes("已应用") ? "success" : "danger"}>{notice}</Alert>
+        </div>
+      )}
 
-    {job.data && <section className="mt-5 space-y-4">
-      <div className="rounded-xl border border-border bg-white p-4 shadow-card"><div className="flex flex-wrap items-center justify-between gap-2"><div><span className="font-medium text-slate-900">{job.data.title}</span><span className="ml-2 text-sm text-slate-500">{job.data.phase}</span></div><Badge tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : "info"}>{job.data.status === "running" ? "搜索中" : job.data.status === "queued" ? "等待中" : job.data.status === "success" ? "已完成" : job.data.status}</Badge></div>{job.data.total > 0 && <div className="mt-3"><div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-blue-500" style={{ width: `${Math.min(100, job.data.completed / job.data.total * 100)}%` }} /></div><div className="mt-1 text-xs text-slate-400">{job.data.completed} / {job.data.total}</div></div>}{job.data.error && <div className="mt-3"><Alert tone="danger">{job.data.error}</Alert></div>}</div>
-      {job.data.metadata_candidates.length > 0 && !job.data.tmdb_id && <Card title="确认媒体条目"><div className="grid gap-3 md:grid-cols-2">{job.data.metadata_candidates.map((row) => <button key={String(row.id)} className="rounded-lg border border-border p-3 text-left hover:border-blue-300 hover:bg-blue-50" onClick={() => selectMedia.mutate(String(row.id))}><div className="font-medium text-slate-900">{String(row.title || row.name || "未命名")}</div><div className="mt-1 text-xs text-slate-500">{String(row.release_date || row.first_air_date || "年份未知")} · TMDB {String(row.id)}</div></button>)}</div></Card>}
-      {job.data.results.length > 0 && <div className="grid gap-4 lg:grid-cols-2">{job.data.results.map((row) => <article key={row.id} className="rounded-xl border border-border bg-white p-4 shadow-card"><div className="flex items-start justify-between gap-3"><div className="min-w-0"><div className="truncate font-medium text-slate-900">{row.filename}</div><div className="mt-1 truncate text-xs text-slate-400">{row.source_channel || "本地索引"} · 分享 {row.share_label} · {row.relative_path || "根目录"}</div></div><Badge tone={row.coverage_status === "complete" ? "success" : "warning"}>{row.coverage_status === "complete" ? "完整" : "缺集"}</Badge></div><div className="mt-3 flex flex-wrap gap-1.5">{[row.parsed_specs.resolution, row.parsed_specs.hdr, row.parsed_specs.codec, row.parsed_specs.source].filter(Boolean).map((tag) => <Badge key={tag}>{tag}</Badge>)}<Badge tone="info">{formatSize(row.file_size)}</Badge><Badge>{row.parsed_specs.confidence || "未确认"}</Badge></div><div className="mt-3 text-xs text-slate-500">语义匹配 {Math.round(row.semantic_score)} 分{Object.keys(row.episode_map).length ? ` · 已识别 ${Object.keys(row.episode_map).length} 集` : ""}</div>{row.probe_data.message && <p className="mt-2 text-xs text-amber-700">{row.probe_data.message}</p>}<div className="mt-4 flex justify-end gap-2"><Button variant="secondary" onClick={() => probe.mutate(row.id)} disabled={probe.isPending}>精确探测</Button><Button onClick={() => loadPreview.mutate(row.id)} disabled={row.status !== "verified" || row.coverage_status !== "complete"}>查看变更</Button></div></article>)}</div>}
-      {job.data.status === "success" && job.data.tmdb_id && job.data.results.length === 0 && <Alert tone="warning">没有找到通过语义和可用性验证的资源。系统不会用书评、解说、预告或不完整剧集凑数。</Alert>}
-    </section>}
+      <Card title="搜索条件" icon={<CrosshairIcon className="size-[1.05rem]" />} desc="只需输入标题：影片类型自动识别；媒体库已有的影片自动按升级处理，没有的按新增入库">
+        <form onSubmit={submit} className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+          <Field label="标题" htmlFor="ds-title" className="xl:col-span-2">
+            <input
+              id="ds-title"
+              className={fieldClass}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="影片或剧集名称"
+              required
+            />
+          </Field>
 
-    {preview && <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/40 p-4" role="dialog" aria-modal="true"><div className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-2xl"><h2 className="text-lg font-semibold text-slate-950">确认应用资源</h2><div className="mt-4 space-y-3 text-sm"><div className="rounded-lg bg-slate-50 p-3"><div className="text-xs text-slate-400">当前主资源</div><div className="mt-1 text-slate-700">{preview.data.current ? String(preview.data.current.filename || "已有资源") : "媒体库中暂无此影片"}</div></div><div className="rounded-lg border border-blue-100 bg-blue-50 p-3"><div className="text-xs text-blue-500">新主资源</div><div className="mt-1 font-medium text-blue-950">{preview.data.selected.filename}</div><div className="mt-1 text-blue-700">{preview.data.selected.specs.resolution || "未知"} · {preview.data.selected.specs.hdr || "未知"} · {preview.data.selected.specs.codec || "未知"} · {formatSize(preview.data.selected.file_size)}</div></div><ul className="space-y-1 text-slate-600"><li>旧资源与旧来源会保留，可在新来源失败时回退。</li><li>下一次播放会按新主源重新建立个人副本。</li><li>仅更新受影响的 STRM、NFO 和 Emby 条目。</li></ul></div><div className="mt-5 flex justify-end gap-2"><Button variant="secondary" onClick={() => setPreview(null)}>取消</Button><Button onClick={() => apply.mutate()} disabled={apply.isPending}>{apply.isPending ? "正在应用…" : "确认应用"}</Button></div></div></div>}
-  </div>;
+          <Field label="年份（可选）" htmlFor="ds-year">
+            <input
+              id="ds-year"
+              type="number"
+              min="1888"
+              max="2200"
+              className={`${fieldClass} sw-num`}
+              value={year}
+              onChange={(e) => setYear(e.target.value)}
+            />
+          </Field>
+
+          <div className="flex items-end">
+            <Button
+              type="submit"
+              disabled={create.isPending}
+              loading={create.isPending}
+              className="w-full"
+            >
+              {!create.isPending && <SearchIcon className="size-3.5" />}
+              {create.isPending ? "正在创建…" : "开始搜索"}
+            </Button>
+          </div>
+        </form>
+      </Card>
+
+      {job.data && (
+        <section className="mt-5 space-y-4">
+          <div className="sw-card px-4 py-4 sm:px-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <StatusDot
+                  tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : "info"}
+                  pulse={["queued", "running"].includes(job.data.status)}
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-sm font-semibold text-ink">{job.data.title}</span>
+                    {job.data.media_type && <Badge tone="accent">{labels[job.data.media_type]}</Badge>}
+                    {job.data.tmdb_id && (
+                      <Badge tone={job.data.mode === "upgrade" ? "info" : "success"} dot>
+                        {job.data.mode === "upgrade" ? "升级现有资源" : "新增入库"}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="mt-0.5 truncate text-xs text-ink-faint">
+                    {job.data.tmdb_id
+                      ? `${job.data.mode === "upgrade" ? "媒体库已有此条目，应用后将替换主资源（旧来源保留备用）" : "媒体库中还没有此条目，应用后将新建入库"} · ${job.data.phase}`
+                      : job.data.phase}
+                  </div>
+                </div>
+              </div>
+              <Badge tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : "info"} dot>
+                {job.data.status === "running" ? "搜索中" : job.data.status === "queued" ? "等待中" : job.data.status === "success" ? "已完成" : job.data.status}
+              </Badge>
+            </div>
+            {job.data.total > 0 && (
+              <div className="mt-4">
+                <Progress
+                  label="候选校验进度"
+                  completed={job.data.completed}
+                  total={job.data.total}
+                  active={["queued", "running"].includes(job.data.status)}
+                />
+              </div>
+            )}
+            {job.data.error && <div className="mt-4"><Alert tone="danger">{job.data.error}</Alert></div>}
+          </div>
+
+          {job.data.metadata_candidates.length > 0 && !job.data.tmdb_id && (
+            <Card title="确认媒体条目" icon={<InfoIcon className="size-[1.05rem]" />} desc="点选正确的条目，影片类型将按所选候选确定">
+              <div className="grid gap-3 md:grid-cols-2">
+                {job.data.metadata_candidates.map((row) => (
+                  <button
+                    key={`${String(row.media_type ?? "unknown")}-${String(row.id)}`}
+                    className="sw-choice p-3.5"
+                    onClick={() => selectMedia.mutate(row)}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="min-w-0 truncate text-sm font-medium text-ink">{String(row.title || row.name || "未命名")}</span>
+                      {isMediaType(row.media_type) && <Badge tone="accent">{labels[row.media_type]}</Badge>}
+                    </div>
+                    <div className="mt-1 text-2xs text-ink-faint">
+                      {String(row.release_date || row.first_air_date || "年份未知")} · TMDB {String(row.id)}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </Card>
+          )}
+
+          {job.data.results.length > 0 && (
+            <div className="grid gap-3 lg:grid-cols-2">
+              {job.data.results.map((row) => {
+                const probing = probe.isPending && probe.variables === row.id;
+                const probeBadge = probeBadges[row.probe_status];
+                const probedParams = row.probe_status === "verified" ? probeSummary(row.probe_data) : "";
+                return (
+                <article key={row.id} className="sw-card sw-card-interactive flex flex-col overflow-hidden">
+                  <div className="flex items-start justify-between gap-3 px-4 pb-3 pt-4">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-medium text-ink" title={row.filename}>{row.filename}</div>
+                      <div className="mt-1 truncate text-2xs text-ink-faint">
+                        {row.source_channel || "本地索引"} · 分享 {row.share_label} · {row.relative_path || "根目录"}
+                      </div>
+                    </div>
+                    <Badge tone={row.coverage_status === "complete" ? "success" : "warning"} dot>
+                      {row.coverage_status === "complete" ? "完整" : "缺集"}
+                    </Badge>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5 px-4">
+                    {job.data!.media_type && <Badge tone="accent">{labels[job.data!.media_type]}</Badge>}
+                    <Badge tone={job.data!.mode === "upgrade" ? "info" : "success"}>
+                      {job.data!.mode === "upgrade" ? "更新" : "新增"}
+                    </Badge>
+                    {[row.parsed_specs.resolution, row.parsed_specs.hdr, row.parsed_specs.codec, row.parsed_specs.source]
+                      .filter(Boolean)
+                      .map((tag) => <Badge key={tag}>{tag}</Badge>)}
+                    <Badge tone="outline">{formatSize(row.file_size)}</Badge>
+                    <Badge tone="outline">{row.parsed_specs.confidence || "未确认"}</Badge>
+                    {probeBadge && <Badge tone={probeBadge.tone} dot>{probeBadge.label}</Badge>}
+                  </div>
+
+                  <div className="mt-3.5 flex items-center gap-3 px-4">
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-1 flex items-baseline justify-between text-2xs">
+                        <span className="text-ink-faint">语义匹配</span>
+                        <span className="sw-num font-semibold text-ink-soft">{Math.round(row.semantic_score)} 分</span>
+                      </div>
+                      <div className="h-1 overflow-hidden rounded-full bg-fill-strong">
+                        <div
+                          className="h-full rounded-full bg-accent transition-[width] duration-500 ease-emphasis"
+                          style={{ width: `${Math.min(100, Math.max(0, row.semantic_score))}%` }}
+                        />
+                      </div>
+                    </div>
+                    {Object.keys(row.episode_map).length > 0 && (
+                      <span className="shrink-0 self-end text-2xs text-ink-faint">
+                        已识别 {Object.keys(row.episode_map).length} 集
+                      </span>
+                    )}
+                  </div>
+
+                  {probedParams && (
+                    <p className="mx-4 mt-3 flex gap-2 rounded-field bg-positive-soft/60 px-2.5 py-2 text-2xs leading-4 text-positive-ink">
+                      <CheckCircleIcon className="mt-px size-3.5 shrink-0" />
+                      <span className="min-w-0">实测参数：{probedParams}</span>
+                    </p>
+                  )}
+                  {row.probe_data.message && (
+                    <p className="mx-4 mt-3 flex gap-2 rounded-field bg-caution-soft/60 px-2.5 py-2 text-2xs leading-4 text-caution-ink">
+                      <InfoIcon className="mt-px size-3.5 shrink-0" />
+                      <span className="min-w-0">{row.probe_data.message}</span>
+                    </p>
+                  )}
+
+                  <div className="mt-4 flex justify-end gap-2 border-t border-line bg-fill/50 px-4 py-3">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => probe.mutate(row.id)}
+                      disabled={probe.isPending}
+                      loading={probing}
+                      title="读取夸克真实媒体参数，不转存文件"
+                    >
+                      {!probing && <SparkleIcon className="size-3.5" />}
+                      {probing ? "探测中…" : "精确探测"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      onClick={() => loadPreview.mutate(row.id)}
+                      disabled={row.status !== "verified" || row.coverage_status !== "complete"}
+                    >
+                      查看变更
+                    </Button>
+                  </div>
+                </article>
+                );
+              })}
+            </div>
+          )}
+
+          {job.data.status === "success" && job.data.tmdb_id && job.data.results.length === 0 && (
+            <Card>
+              <EmptyState
+                icon={<CrosshairIcon className="size-5" />}
+                title="没有找到通过验证的资源"
+                desc="没有找到通过语义和可用性验证的资源。系统不会用书评、解说、预告或不完整剧集凑数。"
+              />
+            </Card>
+          )}
+        </section>
+      )}
+
+      {preview && (
+        <Modal
+          size="md"
+          title="确认应用资源"
+          eyebrow="定向搜索"
+          icon={<CrosshairIcon className="size-[1.05rem]" />}
+          onClose={() => setPreview(null)}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setPreview(null)}>取消</Button>
+              <Button onClick={() => apply.mutate()} disabled={apply.isPending} loading={apply.isPending}>
+                {apply.isPending ? "正在应用…" : "确认应用"}
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-3">
+            <div className="rounded-card border border-line bg-fill/70 p-3.5">
+              <div className="text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">当前主资源</div>
+              <div className="mt-1.5 break-all text-sm text-ink-soft">
+                {preview.data.current ? String(preview.data.current.filename || "已有资源") : "媒体库中暂无此影片"}
+              </div>
+            </div>
+
+            <div className="flex justify-center text-ink-faint">
+              <ArrowDownIcon className="size-4" />
+            </div>
+
+            <div className="rounded-card border border-accent-line bg-accent-soft/60 p-3.5">
+              <div className="text-2xs font-medium uppercase tracking-eyebrow text-accent-ink">新主资源</div>
+              <div className="mt-1.5 break-all text-sm font-medium text-ink">{preview.data.selected.filename}</div>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                <Badge tone="accent">{preview.data.selected.specs.resolution || "未知"}</Badge>
+                <Badge tone="accent">{preview.data.selected.specs.hdr || "未知"}</Badge>
+                <Badge tone="accent">{preview.data.selected.specs.codec || "未知"}</Badge>
+                <Badge tone="accent">{formatSize(preview.data.selected.file_size)}</Badge>
+              </div>
+            </div>
+
+            <ul className="space-y-2 pt-1 text-xs leading-5 text-ink-soft">
+              {[
+                "旧资源与旧来源会保留，可在新来源失败时回退。",
+                "下一次播放会按新主源重新建立个人副本。",
+                "仅更新受影响的 STRM、NFO 和 Emby 条目。",
+              ].map((line) => (
+                <li key={line} className="flex gap-2">
+                  <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-positive" />
+                  <span className="min-w-0">{line}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
 }

@@ -26,14 +26,18 @@ router = APIRouter(prefix="/directed-search", tags=["directed-search"])
 
 class CreateJob(BaseModel):
     title: str = Field(min_length=1, max_length=512)
-    media_type: MediaType
+    # 省略时自动识别：并行检索电影/剧集/动漫候选，由用户确认条目时定型。
+    media_type: MediaType | None = None
     year: int | None = Field(default=None, ge=1888, le=2200)
     media_item_id: str | None = None
-    mode: str = Field(pattern="^(new|upgrade)$")
+    # 省略时自动判定：确认候选后命中媒体库现有条目即按升级处理，否则新增。
+    mode: str = Field(default="new", pattern="^(new|upgrade)$")
 
 
 class SelectMedia(BaseModel):
     tmdb_id: str = Field(min_length=1, max_length=64)
+    # TMDB 电影与剧集 ID 是两套命名空间，自动识别的候选需按类型消歧。
+    media_type: MediaType | None = None
 
 
 class ResultRequest(BaseModel):
@@ -56,7 +60,7 @@ def _job_payload(job: DirectedSearchJob) -> dict:
     return {
         "id": job.id,
         "title": job.title,
-        "media_type": job.media_type.value,
+        "media_type": job.media_type.value if job.media_type else None,
         "year": job.year,
         "media_item_id": job.media_item_id,
         "mode": job.mode,
@@ -94,7 +98,7 @@ def _job_payload(job: DirectedSearchJob) -> dict:
 
 @router.post("/jobs")
 async def create_job(payload: CreateJob, db: DbSession, admin: CurrentAdmin):
-    if payload.media_type not in {MediaType.movie, MediaType.tv, MediaType.anime}:
+    if payload.media_type is not None and payload.media_type not in {MediaType.movie, MediaType.tv, MediaType.anime}:
         raise HTTPException(status_code=422, detail="定向搜索仅支持电影、电视剧和动漫")
     if payload.mode == "upgrade" and not payload.media_item_id:
         raise HTTPException(status_code=422, detail="升级现有资源必须选择媒体条目")
@@ -127,12 +131,53 @@ async def select_media(job_id: str, payload: SelectMedia, db: DbSession, admin: 
     job = await db.get(DirectedSearchJob, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="定向搜索任务不存在")
-    if not any(str(row.get("id")) == payload.tmdb_id for row in _json(job.metadata_candidates, [])):
+    candidates = _json(job.metadata_candidates, [])
+    selected = next(
+        (
+            row
+            for row in candidates
+            if str(row.get("id")) == payload.tmdb_id
+            and (
+                payload.media_type is None
+                or row.get("media_type") in {None, payload.media_type.value}
+            )
+        ),
+        None,
+    )
+    if selected is None:
         raise HTTPException(status_code=422, detail="请选择任务返回的媒体条目")
+    if job.media_type is None:
+        candidate_type = selected.get("media_type")
+        if candidate_type not in {MediaType.movie.value, MediaType.tv.value, MediaType.anime.value}:
+            raise HTTPException(status_code=422, detail="候选缺少类型信息，请重新发起搜索")
+        job.media_type = MediaType(candidate_type)
     job.tmdb_id = payload.tmdb_id
-    selected = next(row for row in _json(job.metadata_candidates, []) if str(row.get("id")) == payload.tmdb_id)
     if selected.get("anilist_id"):
         job.anilist_id = str(selected["anilist_id"])
+    if not job.media_item_id:
+        # 自动判定新增/升级：媒体库已有同一 TMDB 条目则绑定为升级。
+        # TMDB 电影与剧集 ID 是两套命名空间，只在同"档"内匹配
+        # （电影对电影；剧集/动漫互通，以媒体库现有分类为准）。
+        rows = (
+            await db.execute(select(MediaItem).where(MediaItem.tmdb_id == payload.tmdb_id))
+        ).scalars().all()
+        candidate_is_movie = job.media_type == MediaType.movie
+        existing = next(
+            (
+                row
+                for row in rows
+                if (row.media_type == MediaType.movie) == candidate_is_movie
+            ),
+            None,
+        )
+        if existing:
+            job.media_item_id = existing.id
+            # 纪录片分类无法区分电影/剧集命名空间，保持候选类型以免详情拉取走错接口
+            if existing.media_type in {MediaType.movie, MediaType.tv, MediaType.anime}:
+                job.media_type = existing.media_type
+            job.mode = "upgrade"
+            if existing.year and not job.year:
+                job.year = existing.year
     job.status = DirectedSearchJobStatus.queued
     job.phase = "排队等待搜索"
     job.completed = 0

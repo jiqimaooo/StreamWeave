@@ -1284,7 +1284,9 @@ async def control_loop() -> None:
         for key in keys:
             if key in OPERATIONS:
                 asyncio.create_task(execute_task(key, allow_disabled=True))
-        await asyncio.sleep(5)
+        # 手动运行/停止的领取延迟直接决定控制台的响应体感；
+        # 查询只扫 6 行 TaskState，1 秒轮询开销可忽略。
+        await asyncio.sleep(1)
 
 
 def task_schedule_fingerprint(state: TaskState) -> tuple:

@@ -1,13 +1,21 @@
 import { FormEvent, useState } from "react";
 import { api, setToken } from "../lib/api";
 import { navigate } from "../lib/router";
-import { Button, Card } from "../components/ui";
+import { Alert, Button, Field, fieldClassLg, IconButton } from "../components/ui";
+import { BrandMark, EyeIcon, KeyIcon, RadarIcon, ShieldIcon } from "../components/icons";
+
+const highlights = [
+  { icon: RadarIcon, title: "多源发现", desc: "频道目录与健康度评估自动排序可用来源" },
+  { icon: ShieldIcon, title: "受控入库", desc: "语义校验与可用性探测通过后才写入媒体库" },
+  { icon: KeyIcon, title: "凭据隔离", desc: "敏感配置加密保存，按分组独立读取与保存" },
+];
 
 export default function LoginPage() {
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("admin123");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [revealed, setRevealed] = useState(false);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -28,43 +36,124 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-page px-4">
-      <div className="w-full max-w-sm">
-        <div className="text-center mb-6">
-          <div className="text-lg font-semibold text-slate-900">StreamWeave</div>
-          <div className="text-sm text-slate-500 mt-1">管理后台</div>
+    <div className="grid min-h-screen bg-canvas lg:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)]">
+      {/* 品牌面：小屏折叠为顶部条 */}
+      <section className="relative hidden overflow-hidden bg-brand px-12 py-14 text-brand-ink lg:flex lg:flex-col lg:justify-between">
+        <div className="sw-grid-pattern absolute inset-0 opacity-60" aria-hidden="true" />
+        <div
+          className="absolute -left-24 top-1/3 size-[26rem] rounded-full bg-accent/25 blur-[110px]"
+          aria-hidden="true"
+        />
+        <div
+          className="absolute -bottom-32 right-0 size-[22rem] rounded-full bg-accent/15 blur-[120px]"
+          aria-hidden="true"
+        />
+
+        <div className="relative flex items-center gap-3">
+          <span className="grid size-9 place-items-center rounded-field bg-brand-ink/10 ring-1 ring-inset ring-brand-ink/20">
+            <BrandMark className="size-5" />
+          </span>
+          <div>
+            <div className="text-sm font-semibold tracking-[-0.01em]">StreamWeave</div>
+            <div className="text-3xs uppercase tracking-eyebrow opacity-55">媒体资源控制台</div>
+          </div>
         </div>
-        <Card>
-          <form onSubmit={onSubmit} className="space-y-3">
-            <div>
-              <label className="block text-2xs text-slate-500 mb-1">用户名</label>
+
+        <div className="relative max-w-md">
+          <h2 className="text-[1.75rem] font-semibold leading-[1.3] tracking-[-0.02em]">
+            把分散的资源，
+            <br />
+            编织成一座可靠媒体库。
+          </h2>
+          <ul className="mt-9 space-y-5">
+            {highlights.map((item) => {
+              const Icon = item.icon;
+              return (
+                <li key={item.title} className="flex gap-3.5">
+                  <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-field bg-brand-ink/10 ring-1 ring-inset ring-brand-ink/15">
+                    <Icon className="size-4" />
+                  </span>
+                  <div>
+                    <div className="text-sm font-medium">{item.title}</div>
+                    <div className="mt-0.5 text-xs leading-5 opacity-60">{item.desc}</div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+
+        <p className="relative text-2xs opacity-45">仅处理你有权访问的资源</p>
+      </section>
+
+      {/* 表单面 */}
+      <section className="flex items-center justify-center px-5 py-12 sm:px-10">
+        <div className="w-full max-w-sm">
+          <div className="mb-8 flex flex-col items-center text-center lg:hidden">
+            <span className="grid size-11 place-items-center rounded-panel bg-solid text-solid-ink">
+              <BrandMark className="size-6" />
+            </span>
+            <div className="mt-3 text-base font-semibold tracking-[-0.01em] text-ink">StreamWeave</div>
+            <div className="mt-0.5 text-2xs uppercase tracking-eyebrow text-ink-faint">
+              媒体资源控制台
+            </div>
+          </div>
+
+          <div className="hidden lg:block">
+            <h1 className="text-display font-semibold text-ink">登录管理后台</h1>
+            <p className="mt-1.5 text-sm text-ink-soft">使用管理员账号继续</p>
+          </div>
+
+          <form onSubmit={onSubmit} className="mt-7 space-y-4">
+            <Field label="用户名" htmlFor="login-username">
               <input
-                className="w-full border border-border rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-100"
+                id="login-username"
+                className={fieldClassLg}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 autoComplete="username"
+                autoFocus
+                required
               />
-            </div>
-            <div>
-              <label className="block text-2xs text-slate-500 mb-1">密码</label>
-              <input
-                type="password"
-                className="w-full border border-border rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-100"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
-              />
-            </div>
-            {error && <div className="text-sm text-danger">{error}</div>}
-            <Button type="submit" disabled={loading} className="w-full">
+            </Field>
+
+            <Field label="密码" htmlFor="login-password">
+              <div className="relative">
+                <input
+                  id="login-password"
+                  type={revealed ? "text" : "password"}
+                  className={`${fieldClassLg} pr-11`}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  required
+                />
+                <span className="absolute inset-y-0 right-1 grid place-items-center">
+                  <IconButton
+                    label={revealed ? "隐藏密码" : "显示密码"}
+                    onClick={() => setRevealed((value) => !value)}
+                    size="sm"
+                  >
+                    <EyeIcon off={!revealed} className="size-4" />
+                  </IconButton>
+                </span>
+              </div>
+            </Field>
+
+            {error && <Alert tone="danger">{error}</Alert>}
+
+            <Button type="submit" disabled={loading} loading={loading} className="w-full">
               {loading ? "登录中…" : "登录"}
             </Button>
           </form>
-        </Card>
-        <p className="text-2xs text-slate-400 text-center mt-4">
-          默认账号见 .env · 仅处理你有权访问的资源
-        </p>
-      </div>
+
+          <p className="mt-6 text-center text-2xs leading-5 text-ink-faint">
+            默认账号见 <code className="rounded bg-fill px-1 py-0.5 font-mono text-3xs">.env</code>
+            {" · "}
+            仅处理你有权访问的资源
+          </p>
+        </div>
+      </section>
     </div>
   );
 }
