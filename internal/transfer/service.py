@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from adapters.quark.base import QuarkTransferAdapter, Source
+from adapters.quark.base import MediaValidation, QuarkTransferAdapter, Source
 from adapters.quark.factory import get_quark_adapter
 from internal.common.logging import get_logger
 from internal.config.settings import Settings, get_settings
@@ -72,6 +72,37 @@ class TransferService:
             copy.status = CopyStatus.missing
             await self.session.flush()
             return None
+        media_file = await self.session.get(MediaFile, media_file_id)
+        try:
+            validation = await self.adapter.validate_personal_file(
+                None,
+                copy.quark_file_id,
+                filename=media_file.filename if media_file else personal.name,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # A validator/API failure is not proof that the source is bad.
+            validation = MediaValidation("unknown", f"文件头校验异常：{type(exc).__name__}")
+        if validation.status == "invalid":
+            copy.status = CopyStatus.missing
+            source = (
+                await self.session.get(MediaSource, copy.source_id)
+                if copy.source_id
+                else None
+            )
+            if source is not None:
+                await self._mark_source_invalid(source, validation.message)
+            await self.session.flush()
+            logger.warning(
+                "Rejected invalid personal media file media_file_id=%s reason=%s",
+                media_file_id,
+                validation.message,
+            )
+            return None
+        # This is deliberately an in-memory annotation rather than persisted
+        # media metadata.  It describes how the proxy must serve one known,
+        # recoverable container prefix for this request; the original Quark
+        # object is never changed.
+        copy._streamweave_prefix_bytes = validation.prefix_bytes
         copy.last_verified_at = datetime.now(timezone.utc)
         self.failures.resolve("resource", f"media_file:{media_file_id}")
         await self.session.flush()
@@ -228,6 +259,34 @@ class TransferService:
                         continue
 
                 if status == "success" and target_file_id:
+                    validation = await self._validate_personal_file(
+                        target_file_id,
+                        media_file.filename,
+                    )
+                    if validation.status == "invalid":
+                        last_error = (
+                            "invalid_media_header: "
+                            f"{validation.message or '视频文件头校验失败'}"
+                        )
+                        await self._mark_source_invalid(source, last_error)
+                        logger.warning(
+                            "Rejected transferred media file media_file_id=%s source_id=%s reason=%s",
+                            media_file_id,
+                            source.id,
+                            validation.message,
+                        )
+                        # This is a personal cache copy created by this
+                        # transfer, not the user's original share.  Remove it
+                        # when the provider supports deletion; a failure here
+                        # must not hide the source diagnosis or block failover.
+                        try:
+                            await self.adapter.delete_personal_file(None, target_file_id)
+                        except Exception:  # noqa: BLE001
+                            logger.warning(
+                                "Could not remove rejected personal copy file_id=%s",
+                                target_file_id,
+                            )
+                        continue
                     job.status = JobStatus.success
                     job.target_file_id = target_file_id
                     job.target_path = target_path
@@ -296,18 +355,33 @@ class TransferService:
             return False
         if checked.available or not is_permanent_source_error(checked.message):
             return False
-        source.status = SourceStatus.invalid
-        if source.share_url:
-            await mark_index_invalid(
-                self.session, {source.share_url}, str(checked.message or error)
-            )
-        await self.session.flush()
+        await self._mark_source_invalid(source, str(checked.message or error))
         logger.warning(
             "Confirmed expired source media_file_id=%s source_id=%s",
             source.media_file_id,
             source.id,
         )
         return True
+
+    async def _mark_source_invalid(self, source: MediaSource, reason: str) -> None:
+        source.status = SourceStatus.invalid
+        if source.share_url:
+            await mark_index_invalid(self.session, {source.share_url}, reason)
+        await self.session.flush()
+
+    async def _validate_personal_file(
+        self,
+        file_id: str,
+        filename: str | None,
+    ) -> MediaValidation:
+        try:
+            return await self.adapter.validate_personal_file(
+                None,
+                file_id,
+                filename=filename,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return MediaValidation("unknown", f"文件头校验异常：{type(exc).__name__}")
 
     async def _queue_catalog_repair(self, media_file: MediaFile) -> None:
         item = media_file.media_item

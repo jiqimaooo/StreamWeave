@@ -112,6 +112,30 @@ def _suffix_range_length(value: str | None) -> int | None:
     return length if length > 0 else None
 
 
+def _shift_range_for_prefix(value: str | None, prefix_bytes: int) -> str | None:
+    """Translate a logical player range to the physical upstream file."""
+    if prefix_bytes <= 0 or not value or _suffix_range_length(value) is not None:
+        return value
+    match = re.fullmatch(r"bytes=(\d+)-(\d*)", value.strip(), re.IGNORECASE)
+    if not match:
+        return value
+    start = int(match.group(1)) + prefix_bytes
+    end = int(match.group(2)) + prefix_bytes if match.group(2) else None
+    return f"bytes={start}-{end}" if end is not None else f"bytes={start}-"
+
+
+def _logical_content_range(
+    start: int,
+    end: int,
+    total_size: int,
+    prefix_bytes: int,
+) -> tuple[int, int, int]:
+    """Map a physical upstream range back to bytes exposed to the player."""
+    if prefix_bytes <= 0:
+        return start, end, total_size
+    return start - prefix_bytes, end - prefix_bytes, total_size - prefix_bytes
+
+
 def _is_supported_proxy_range(value: str | None) -> bool:
     if not value:
         return True
@@ -234,6 +258,11 @@ async def play(
         # Load the profile before commit. Streaming responses can stay open for
         # minutes, so no database transaction should be created afterwards.
         media_profile = await _playback_media_profile(db, media_file_id)
+        if result.prefix_bytes and media_profile.file_size:
+            media_profile = _PlaybackMediaProfile(
+                file_size=max(0, media_profile.file_size - result.prefix_bytes),
+                runtime_seconds=media_profile.runtime_seconds,
+            )
         if settings.playback_proxy_chunk_mode == "auto":
             proxy_chunk_size = _auto_proxy_chunk_size_mb(
                 media_profile,
@@ -296,8 +325,8 @@ async def play(
                     media_profile.file_size,
                 )
             )
-            upstream_range = response_range
-            parallel_target_range = _byte_range(response_range)
+            upstream_range = _shift_range_for_prefix(response_range, result.prefix_bytes)
+            parallel_target_range = _byte_range(upstream_range)
             if (
                 request.method == "GET"
                 and parallel_target_range
@@ -431,6 +460,13 @@ async def play(
                     for key, value in upstream.headers.items()
                     if key.lower() in {"accept-ranges", "content-range"}
                 }
+                content_range = response_headers.get("content-range")
+                if result.prefix_bytes and content_range:
+                    match = re.fullmatch(r"bytes \*/(\d+)", content_range.strip(), re.IGNORECASE)
+                    if match:
+                        response_headers["content-range"] = (
+                            f"bytes */{max(0, int(match.group(1)) - result.prefix_bytes)}"
+                        )
                 await upstream.aclose()
                 return Response(status_code=416, headers=response_headers)
 
@@ -497,9 +533,12 @@ async def play(
                         },
                     )
                 first_start, first_end, total_size = first_content_range
+                logical_start, logical_end, logical_total_size = _logical_content_range(
+                    first_start, first_end, total_size, result.prefix_bytes
+                )
                 response_headers["accept-ranges"] = "bytes"
                 response_headers["content-range"] = (
-                    f"bytes {first_start}-{first_end}/{total_size}"
+                    f"bytes {logical_start}-{logical_end}/{logical_total_size}"
                 )
                 response_headers["content-length"] = str(
                     first_end - first_start + 1
@@ -530,8 +569,11 @@ async def play(
                         },
                     )
                 response_headers["accept-ranges"] = "bytes"
+                logical_start, logical_end, logical_total_size = _logical_content_range(
+                    first_start, first_end, total_size, result.prefix_bytes
+                )
                 response_headers["content-range"] = (
-                    f"bytes {first_start}-{first_end}/{total_size}"
+                    f"bytes {logical_start}-{logical_end}/{logical_total_size}"
                 )
                 response_headers["content-length"] = str(
                     first_end - first_start + 1
@@ -585,10 +627,13 @@ async def play(
                     )
             if stitch_chunks and first_content_range:
                 first_start, _, total_size = first_content_range
-                response_headers["content-length"] = str(total_size - first_start)
+                logical_start, _, logical_total_size = _logical_content_range(
+                    first_start, first_start, total_size, result.prefix_bytes
+                )
+                response_headers["content-length"] = str(logical_total_size - logical_start)
                 if request_range:
                     response_headers["content-range"] = (
-                        f"bytes {first_start}-{total_size - 1}/{total_size}"
+                        f"bytes {logical_start}-{logical_total_size - 1}/{logical_total_size}"
                     )
                     upstream_status = 206
                 else:
@@ -598,18 +643,21 @@ async def play(
                 response_start, response_end, total_size = (
                     parallel_response_range
                 )
+                logical_start, logical_end, logical_total_size = _logical_content_range(
+                    response_start, response_end, total_size, result.prefix_bytes
+                )
                 response_headers["content-range"] = (
-                    f"bytes {response_start}-{response_end}/{total_size}"
+                    f"bytes {logical_start}-{logical_end}/{logical_total_size}"
                 )
                 response_headers["content-length"] = str(
-                    response_end - response_start + 1
+                    logical_end - logical_start + 1
                 )
                 upstream_status = 206
 
             if request.method == "HEAD":
                 if not request_range and first_content_range:
                     response_headers["content-length"] = str(
-                        first_content_range[2]
+                        max(0, first_content_range[2] - result.prefix_bytes)
                     )
                     response_headers.pop("content-range", None)
                     upstream_status = 200
@@ -709,6 +757,7 @@ async def play(
                     return False
                 result.location = refreshed.location
                 result.upstream_headers = refreshed.upstream_headers
+                result.prefix_bytes = refreshed.prefix_bytes
                 return True
 
             async def stream_parallel_proxy(
@@ -898,6 +947,7 @@ async def play(
                                 return
                             result.location = refreshed.location
                             result.upstream_headers = refreshed.upstream_headers
+                            result.prefix_bytes = refreshed.prefix_bytes
                             current = await open_upstream(result, next_range)
                         if current.status_code != 206:
                             await current.aclose()

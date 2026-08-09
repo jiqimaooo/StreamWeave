@@ -232,7 +232,7 @@ async def prewarm_next_episode(
         copy, _, error = await service.ensure_transferred(
             episode.media_file_id,
             wait=True,
-            verify_existing=False,
+            verify_existing=True,
         )
         await session.commit()
         if copy is None:

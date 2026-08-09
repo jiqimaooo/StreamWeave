@@ -81,6 +81,20 @@ class PlaybackURL:
     headers: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class MediaValidation:
+    """Result of a bounded media-container probe.
+
+    ``unknown`` is intentionally different from ``invalid``: a transient
+    network/API failure must not make a good source disappear, while a
+    confirmed wrong container must never be exposed to a player.
+    """
+
+    status: str  # valid | invalid | unknown
+    message: str = ""
+    prefix_bytes: int = 0
+
+
 class QuarkTransferAdapter(ABC):
     @abstractmethod
     async def test_account(self, ctx: Any = None) -> None: ...
@@ -110,6 +124,21 @@ class QuarkTransferAdapter(ABC):
 
     @abstractmethod
     async def get_playback_url(self, ctx: Any, file_id: str) -> PlaybackURL: ...
+
+    async def validate_personal_file(
+        self,
+        ctx: Any,
+        file_id: str,
+        filename: str | None = None,
+    ) -> MediaValidation:
+        """Optionally validate a small prefix of a personal media file.
+
+        External adapters may not expose a byte-range probe.  They remain
+        usable, but report ``unknown`` so callers never mistake an unverified
+        file for a confirmed-valid one.
+        """
+
+        return MediaValidation("unknown", "适配器未提供文件头校验")
 
     @abstractmethod
     async def delete_personal_file(self, ctx: Any, file_id: str) -> None: ...

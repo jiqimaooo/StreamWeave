@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 
 from adapters.quark.factory import get_quark_adapter, reset_quark_adapter
 from adapters.quark.mock import MockQuarkAdapter
+from adapters.quark.base import MediaValidation
 from internal.catalog.importer import DemoCatalogImporter
 from internal.config.settings import get_settings
 from internal.db.models import (
@@ -31,6 +32,7 @@ from apps.api.routes.playback import (
     _auto_proxy_chunk_size_mb,
     _bounded_proxy_range,
     _is_supported_proxy_range,
+    _shift_range_for_prefix,
 )
 
 
@@ -63,6 +65,37 @@ async def test_mock_transfer_and_reuse(session):
     assert copy2 is not None
     assert copy2.quark_file_id == copy1.quark_file_id
     assert job2 is None
+
+
+@pytest.mark.asyncio
+async def test_transfer_rejects_invalid_media_header_and_invalidates_source(session):
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+
+    service = TransferService(session, redis=None, settings=settings)
+
+    async def invalid_header(ctx, file_id, filename=None):
+        return MediaValidation("invalid", "视频文件实际以 PNG 图片头开始")
+
+    service.adapter.validate_personal_file = invalid_header
+    copy, job, error = await service.ensure_transferred("mf_test_001", wait=True)
+    await session.commit()
+
+    source = await session.get(MediaSource, "ms_demo_001_primary")
+    assert copy is None
+    assert job is not None and job.status == JobStatus.failed
+    assert error is not None and error.startswith("invalid_media_header:")
+    assert source is not None and source.status == SourceStatus.invalid
+    ready_count = await session.scalar(
+        select(func.count())
+        .select_from(PersonalCopy)
+        .where(
+            PersonalCopy.media_file_id == "mf_test_001",
+            PersonalCopy.status == CopyStatus.ready,
+        )
+    )
+    assert ready_count == 0
 
 
 @pytest.mark.asyncio
@@ -319,6 +352,60 @@ async def test_proxy_reuses_client_and_forwards_range(client, monkeypatch):
     assert all(stream for _, stream in fake_client.requests)
     assert all(request.headers["range"] == "bytes=8-11" for request, _ in fake_client.requests)
     assert all(request.headers["cookie"] == "private-cookie" for request, _ in fake_client.requests)
+
+
+@pytest.mark.asyncio
+async def test_proxy_skips_a_recoverable_prefix_without_exposing_it(client, monkeypatch):
+    class FakeUpstream:
+        status_code = 206
+        headers = {
+            "accept-ranges": "bytes",
+            "content-length": "4",
+            "content-range": "bytes 8-11/108",
+            "content-type": "video/x-matroska",
+        }
+
+        async def aiter_raw(self):
+            yield b"\x1a\x45\xdf\xa3"
+
+        async def aclose(self):
+            return None
+
+    class FakePlaybackClient:
+        def __init__(self):
+            self.requests = []
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers)
+
+        async def send(self, request, stream=False):
+            self.requests.append((request, stream))
+            return FakeUpstream()
+
+    async def fake_resolve(self, media_file_id, token, client_ip=None):
+        return ResolveResult(
+            status_code=302,
+            location="https://download.example/video",
+            mode="proxy",
+            prefix_bytes=8,
+        )
+
+    fake_client = FakePlaybackClient()
+    from apps.api.main import app
+
+    monkeypatch.setattr(app.state, "playback_http_client", fake_client, raising=False)
+    monkeypatch.setattr(PlaybackResolver, "resolve", fake_resolve)
+
+    response = await client.get(
+        "/api/v1/play/mf-range",
+        params={"token": "TEST_PLAY_TOKEN"},
+        headers={"Range": "bytes=0-3"},
+    )
+
+    assert response.status_code == 206
+    assert response.content == b"\x1a\x45\xdf\xa3"
+    assert response.headers["content-range"] == "bytes 0-3/100"
+    assert fake_client.requests[0][0].headers["range"] == "bytes=8-11"
 
 
 @pytest.mark.asyncio
@@ -1357,6 +1444,12 @@ def test_proxy_bounds_unbounded_ranges():
     )
     assert _bounded_proxy_range(None, chunk_size, 100) == "bytes=0-99"
     assert _bounded_proxy_range("bytes=90-", chunk_size, 100) == "bytes=90-99"
+
+
+def test_proxy_prefix_range_translation_keeps_suffix_ranges_at_the_end():
+    assert _shift_range_for_prefix("bytes=0-63", 8) == "bytes=8-71"
+    assert _shift_range_for_prefix("bytes=10-", 8) == "bytes=18-"
+    assert _shift_range_for_prefix("bytes=-1024", 8) == "bytes=-1024"
 
 
 @pytest.mark.parametrize(

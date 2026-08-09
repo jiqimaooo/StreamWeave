@@ -11,6 +11,7 @@ from typing import Any
 
 from adapters.quark.base import (
     AccountInfo,
+    MediaValidation,
     PersonalFile,
     PlaybackURL,
     QuarkTransferAdapter,
@@ -22,6 +23,7 @@ from adapters.quark.base import (
 )
 from internal.common.logging import get_logger
 from internal.config.settings import Settings, get_settings
+from internal.media_validation import validate_video_header
 
 logger = get_logger(__name__)
 
@@ -275,6 +277,32 @@ class MockQuarkAdapter(QuarkTransferAdapter):
         # Serve through our API mock stream endpoint (stable, no secrets in STRM)
         url = f"{self.public_api_base}/api/v1/mock-quark/stream/{file_id}"
         return PlaybackURL(url=url, expires_in=300, content_type="video/mp4")
+
+    async def validate_personal_file(
+        self,
+        ctx: Any,
+        file_id: str,
+        filename: str | None = None,
+    ) -> MediaValidation:
+        path = self.resolve_local_path(file_id)
+        if path is None or not path.exists():
+            return MediaValidation("invalid", "模拟个人文件不存在")
+        try:
+            with path.open("rb") as stream:
+                prefix = stream.read(64)
+        except OSError as exc:
+            return MediaValidation("unknown", f"读取模拟文件失败：{type(exc).__name__}")
+        # The mock generator may write a tiny MP4 while keeping the catalog's
+        # requested extension (for example a synthetic .mkv fixture). Infer
+        # the container from the bytes so tests model playback rather than
+        # reject the fixture for its synthetic name.
+        probe_name = filename or path.name
+        if prefix.startswith(b"\x1a\x45\xdf\xa3"):
+            probe_name = "mock.mkv"
+        elif b"ftyp" in prefix[:64]:
+            probe_name = "mock.mp4"
+        status, message = validate_video_header(probe_name, prefix)
+        return MediaValidation(status, message)
 
     async def delete_personal_file(self, ctx: Any, file_id: str) -> None:
         f = self._files.get(file_id)

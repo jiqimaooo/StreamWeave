@@ -17,6 +17,7 @@ import httpx
 
 from adapters.quark.base import (
     AccountInfo,
+    MediaValidation,
     PersonalFile,
     PlaybackURL,
     QuarkTransferAdapter,
@@ -28,6 +29,10 @@ from adapters.quark.base import (
 )
 from internal.config.settings import Settings, get_settings
 from internal.discovery.resource_matching import contains_excluded_marker
+from internal.media_validation import (
+    recoverable_video_prefix_bytes,
+    validate_video_header,
+)
 
 
 class DirectQuarkAdapter(QuarkTransferAdapter):
@@ -452,6 +457,56 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 "User-Agent": self.USER_AGENT,
             },
         )
+
+    async def validate_personal_file(
+        self,
+        ctx: Any,
+        file_id: str,
+        filename: str | None = None,
+    ) -> MediaValidation:
+        """Validate only the first bytes of a transferred Quark file.
+
+        This deliberately uses a bounded Range request.  It does not download
+        the video or create another transfer, and it lets transient HTTP
+        failures remain retryable instead of invalidating a source.
+        """
+
+        try:
+            play = await self.get_playback_url(ctx, file_id)
+            client = await self._get_client()
+            headers = dict(play.headers or {})
+            headers["Range"] = "bytes=0-63"
+            async with client.stream("GET", play.url, headers=headers) as response:
+                if response.status_code in {401, 403, 404, 410}:
+                    return MediaValidation(
+                        "invalid",
+                        f"个人文件播放地址返回 HTTP {response.status_code}",
+                    )
+                if response.status_code not in {200, 206}:
+                    return MediaValidation(
+                        "unknown",
+                        f"文件头探测暂时失败（HTTP {response.status_code}）",
+                    )
+                prefix = bytearray()
+                async for chunk in response.aiter_bytes():
+                    prefix.extend(chunk)
+                    if len(prefix) >= 64:
+                        break
+            prefix_bytes = recoverable_video_prefix_bytes(filename, bytes(prefix[:64]))
+            if prefix_bytes:
+                return MediaValidation(
+                    "valid",
+                    "检测到 PNG 前缀，播放代理将安全跳过前 8 字节",
+                    prefix_bytes=prefix_bytes,
+                )
+            status, message = validate_video_header(filename, bytes(prefix[:64]))
+            return MediaValidation(status, message)
+        except (httpx.TimeoutException, httpx.NetworkError, OSError) as exc:
+            return MediaValidation("unknown", f"文件头探测网络异常：{type(exc).__name__}")
+        except Exception as exc:  # noqa: BLE001
+            # A malformed response is diagnostically useful, but an adapter
+            # contract/API change should not automatically invalidate a source.
+            return MediaValidation("unknown", f"文件头探测未完成：{type(exc).__name__}")
 
     async def delete_personal_file(self, ctx: Any, file_id: str) -> None:
         await self._request(

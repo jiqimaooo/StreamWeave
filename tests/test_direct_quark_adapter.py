@@ -7,6 +7,10 @@ import pytest
 
 from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
+from internal.media_validation import (
+    recoverable_video_prefix_bytes,
+    validate_video_header,
+)
 from internal.config.settings import get_settings
 
 
@@ -166,3 +170,97 @@ def test_video_quality_score_prefers_4k_then_hdr_then_size():
     assert score({"file_name": "Movie.4K.HDR.mkv", "size": 100}) > score(
         {"file_name": "Movie.4K.mkv", "size": 1000}
     )
+
+
+def test_video_header_rejects_image_prefix_before_matroska_header():
+    status, reason = validate_video_header(
+        "Episode.mkv",
+        b"\x89PNG\r\n\x1a\n\x1a\x45\xdf\xa3\x42\x86\x81\x01",
+    )
+    assert status == "invalid"
+    assert "PNG" in reason
+
+
+def test_png_prefix_immediately_before_matroska_is_recoverable_by_proxy():
+    header = b"\x89PNG\r\n\x1a\n\x1a\x45\xdf\xa3\x42\x86\x81\x01"
+    assert recoverable_video_prefix_bytes("Episode.mkv", header) == 8
+    assert recoverable_video_prefix_bytes("Episode.mp4", header) == 0
+
+
+def test_video_header_accepts_normal_matroska_header():
+    status, reason = validate_video_header(
+        "Episode.mkv", b"\x1a\x45\xdf\xa3\x42\x86\x81\x01"
+    )
+    assert status == "valid"
+    assert "Matroska" in reason
+
+
+@pytest.mark.asyncio
+async def test_direct_personal_file_probe_reads_only_a_bounded_prefix():
+    seen_ranges: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/file/download"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {
+                            "file_name": "Example.mkv",
+                            "size": 64,
+                            "download_url": "https://download.example/video",
+                        }
+                    ],
+                },
+            )
+        if request.url.host == "download.example":
+            seen_ranges.append(request.headers.get("range"))
+            return httpx.Response(
+                206,
+                content=b"\x1a\x45\xdf\xa3" + b"\x00" * 60,
+                headers={
+                    "Content-Range": "bytes 0-63/64",
+                    "Content-Length": "64",
+                    "Content-Type": "video/x-matroska",
+                },
+            )
+        return httpx.Response(404)
+
+    settings = get_settings().model_copy(update={"quark_cookie": "test-cookie"})
+    adapter = DirectQuarkAdapter(settings, transport=httpx.MockTransport(handler))
+    result = await adapter.validate_personal_file(None, "personal-1", "Example.mkv")
+    assert result.status == "valid"
+    assert seen_ranges == ["bytes=0-63"]
+
+
+@pytest.mark.asyncio
+async def test_direct_personal_file_probe_marks_png_prefixed_matroska_recoverable():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/file/download"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {
+                            "file_name": "Example.mkv",
+                            "size": 72,
+                            "download_url": "https://download.example/video",
+                        }
+                    ],
+                },
+            )
+        if request.url.host == "download.example":
+            return httpx.Response(
+                206,
+                content=b"\x89PNG\r\n\x1a\n\x1a\x45\xdf\xa3" + b"\x00" * 52,
+                headers={"Content-Range": "bytes 0-63/72"},
+            )
+        return httpx.Response(404)
+
+    settings = get_settings().model_copy(update={"quark_cookie": "test-cookie"})
+    adapter = DirectQuarkAdapter(settings, transport=httpx.MockTransport(handler))
+    result = await adapter.validate_personal_file(None, "personal-1", "Example.mkv")
+    assert result.status == "valid"
+    assert result.prefix_bytes == 8

@@ -17,7 +17,6 @@ from internal.db.models import (
     CopyStatus,
     ItemStatus,
     MediaFile,
-    PersonalCopy,
     PlaybackLog,
     PlaybackStatus,
 )
@@ -38,6 +37,7 @@ class ResolveResult:
     transfer_job_id: str | None = None
     mode: str = "redirect"
     upstream_headers: dict[str, str] | None = None
+    prefix_bytes: int = 0
 
 
 @dataclass
@@ -45,6 +45,7 @@ class _CachedPlaybackSession:
     location: str
     headers: dict[str, str]
     expires_at: float
+    prefix_bytes: int = 0
 
 
 class PlaybackResolver:
@@ -66,18 +67,11 @@ class PlaybackResolver:
         if self.playback_cache is not None:
             self.playback_cache.pop(media_file_id, None)
 
-    async def _touch_ready_copy(self, media_file_id: str) -> bool:
-        copy = (
-            await self.session.execute(
-                select(PersonalCopy)
-                .where(
-                    PersonalCopy.media_file_id == media_file_id,
-                    PersonalCopy.status == CopyStatus.ready,
-                )
-                .order_by(PersonalCopy.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
+    async def _touch_ready_copy(self, media_file_id: str) -> int | None:
+        # Validate cached proxy sessions too.  A cache entry can outlive a
+        # source audit, and must not bypass the same container-header check as
+        # a fresh playback request.
+        copy = await self.transfer.get_ready_copy(media_file_id, verify=True)
         if copy is None:
             self.invalidate_playback_cache(media_file_id)
             if self.redis is not None:
@@ -85,10 +79,10 @@ class PlaybackResolver:
                     await self.redis.delete(f"playurl:{media_file_id}")
                 except Exception:  # noqa: BLE001
                     pass
-            return False
+            return None
         copy.last_played_at = datetime.now(timezone.utc)
         await self.session.flush()
-        return True
+        return max(0, int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0))
 
     async def resolve(
         self,
@@ -110,12 +104,14 @@ class PlaybackResolver:
             for key in expired_keys:
                 self.playback_cache.pop(key, None)
             cached = self.playback_cache.get(media_file_id)
-            if cached and await self._touch_ready_copy(media_file_id):
+            cached_prefix_bytes = await self._touch_ready_copy(media_file_id) if cached else None
+            if cached and cached_prefix_bytes is not None:
                 return ResolveResult(
                     status_code=302,
                     location=cached.location,
                     mode="proxy",
                     upstream_headers=dict(cached.headers),
+                    prefix_bytes=cached_prefix_bytes,
                 )
 
         result = await self.session.execute(
@@ -149,7 +145,7 @@ class PlaybackResolver:
         copy, job, err = await self.transfer.ensure_transferred(
             media_file_id,
             wait=True,
-            verify_existing=False,
+            verify_existing=True,
         )
         job_id = job.id if job else None
 
@@ -170,6 +166,9 @@ class PlaybackResolver:
                 detail=err or "Transfer failed for all sources",
             )
 
+        prefix_bytes = max(0, int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0))
+        effective_mode = "proxy" if prefix_bytes else self.settings.playback_mode
+
         try:
             play = await self.adapter.get_playback_url(None, copy.quark_file_id)
         except Exception as exc:  # noqa: BLE001
@@ -179,7 +178,7 @@ class PlaybackResolver:
                 replacement, retry_job, retry_error = await self.transfer.ensure_transferred(
                     media_file_id,
                     wait=True,
-                    verify_existing=False,
+                    verify_existing=True,
                 )
                 if replacement:
                     try:
@@ -187,6 +186,13 @@ class PlaybackResolver:
                             None, replacement.quark_file_id
                         )
                         copy = replacement
+                        prefix_bytes = max(
+                            0,
+                            int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0),
+                        )
+                        effective_mode = (
+                            "proxy" if prefix_bytes else self.settings.playback_mode
+                        )
                         job_id = retry_job.id if retry_job else job_id
                     except Exception as retry_exc:  # noqa: BLE001
                         exc = retry_exc
@@ -202,14 +208,14 @@ class PlaybackResolver:
         copy.last_played_at = datetime.now(timezone.utc)
         await self.session.flush()
 
-        if self.redis is not None and self.settings.playback_mode == "redirect":
+        if self.redis is not None and effective_mode == "redirect":
             try:
                 await self.redis.setex(
                     cache_key, self.settings.play_url_cache_ttl, play.url
                 )
             except Exception:  # noqa: BLE001
                 pass
-        elif self.playback_cache is not None and self.settings.playback_mode == "proxy":
+        elif self.playback_cache is not None and effective_mode == "proxy":
             cache_ttl = min(
                 self.settings.play_url_cache_ttl,
                 max(play.expires_in - 30, 1),
@@ -218,6 +224,7 @@ class PlaybackResolver:
                 location=play.url,
                 headers=dict(play.headers),
                 expires_at=monotonic() + cache_ttl,
+                prefix_bytes=prefix_bytes,
             )
 
         await self._log(media_file_id, job_id, PlaybackStatus.redirect, client_ip, "ok")
@@ -230,8 +237,9 @@ class PlaybackResolver:
             status_code=302,
             location=play.url,
             transfer_job_id=job_id,
-            mode=self.settings.playback_mode,
+            mode=effective_mode,
             upstream_headers=play.headers,
+            prefix_bytes=prefix_bytes,
         )
 
     async def _log(
