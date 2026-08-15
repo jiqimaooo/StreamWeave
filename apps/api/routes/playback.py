@@ -27,11 +27,16 @@ _MIB = 1024 * 1024
 _AUTO_CHUNK_BUCKETS_MB = (64, 128, 256, 512)
 _AUTO_BUFFER_SECONDS = 60
 _PARALLEL_SEGMENT_SIZE = 8 * _MIB
-_PARALLEL_CONNECTIONS = 4
-_PARALLEL_BACKGROUND_CONNECTIONS = 16
+# Large REMUX files can have an average bitrate close to the throughput of
+# four Quark range requests.  Keep a wider ordered prefetch window so the
+# proxy can build a real buffer instead of merely keeping pace with playback.
+_PARALLEL_CONNECTIONS = 32
+_PARALLEL_BACKGROUND_CONNECTIONS = 64
 _PARALLEL_SEGMENT_ATTEMPTS = 3
 _PARALLEL_SEGMENT_TIMEOUT_SECONDS = 30
 _PROXY_YIELD_SIZE = 256 * 1024
+_UPSTREAM_OPEN_ATTEMPTS = 2
+_RETRYABLE_UPSTREAM_STATUS_CODES = {403, 412, 429, 500, 502, 503, 504}
 
 
 @dataclass(frozen=True)
@@ -366,32 +371,49 @@ async def play(
                     return await client.send(upstream_request, stream=True)
 
             async def open_with_auth_refresh(resolve_result, requested_range):
-                opened = await open_upstream(resolve_result, requested_range)
-                if opened.status_code not in {403, 412}:
-                    return resolve_result, opened, None
-                await opened.aclose()
-                resolver.invalidate_playback_cache(media_file_id)
-                refreshed = await resolver.resolve(
-                    media_file_id, token, client_ip=client_ip
-                )
-                await db.commit()
-                if (
-                    refreshed.status_code != 302
-                    or not refreshed.location
-                    or refreshed.mode != "proxy"
-                ):
-                    return refreshed, None, JSONResponse(
-                        status_code=refreshed.status_code,
-                        content={
-                            "detail": refreshed.detail or "Failed to refresh playback URL",
-                            "media_file_id": media_file_id,
-                        },
+                current_result = resolve_result
+                last_error = ""
+                for attempt in range(_UPSTREAM_OPEN_ATTEMPTS):
+                    try:
+                        opened = await open_upstream(current_result, requested_range)
+                    except (TimeoutError, httpx.HTTPError, OSError) as exc:
+                        last_error = type(exc).__name__
+                    else:
+                        if opened.status_code not in _RETRYABLE_UPSTREAM_STATUS_CODES:
+                            return current_result, opened, None
+                        last_error = f"HTTP {opened.status_code}"
+                        await opened.aclose()
+
+                    if attempt + 1 >= _UPSTREAM_OPEN_ATTEMPTS:
+                        return current_result, None, JSONResponse(
+                            status_code=502,
+                            content={
+                                "detail": "上游视频源暂时不可用，请稍后重试",
+                                "media_file_id": media_file_id,
+                            },
+                        )
+
+                    resolver.invalidate_playback_cache(media_file_id)
+                    refreshed = await resolver.resolve(
+                        media_file_id, token, client_ip=client_ip
                     )
-                return (
-                    refreshed,
-                    await open_upstream(refreshed, requested_range),
-                    None,
-                )
+                    await db.commit()
+                    if (
+                        refreshed.status_code != 302
+                        or not refreshed.location
+                        or refreshed.mode != "proxy"
+                    ):
+                        return refreshed, None, JSONResponse(
+                            status_code=refreshed.status_code,
+                            content={
+                                "detail": refreshed.detail
+                                or "刷新上游播放地址失败",
+                                "media_file_id": media_file_id,
+                            },
+                        )
+                    current_result = refreshed
+
+                raise RuntimeError(f"unreachable upstream retry state: {last_error}")
 
             try:
                 result, upstream, refresh_error = await open_with_auth_refresh(

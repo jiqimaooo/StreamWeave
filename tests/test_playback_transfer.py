@@ -355,6 +355,69 @@ async def test_proxy_reuses_client_and_forwards_range(client, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_proxy_refreshes_url_after_initial_upstream_timeout(client, monkeypatch):
+    resolve_calls = 0
+
+    class FakeUpstream:
+        status_code = 206
+        headers = {
+            "accept-ranges": "bytes",
+            "content-length": "4",
+            "content-range": "bytes 0-3/100",
+            "content-type": "video/mp4",
+        }
+
+        async def aiter_raw(self):
+            yield b"data"
+
+        async def aclose(self):
+            return None
+
+    class FakePlaybackClient:
+        def __init__(self):
+            self.requests = []
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers)
+
+        async def send(self, request, stream=False):
+            self.requests.append(str(request.url))
+            if str(request.url).endswith("/old"):
+                raise httpx.ReadTimeout("upstream timed out", request=request)
+            return FakeUpstream()
+
+    async def fake_resolve(self, media_file_id, token, client_ip=None):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        suffix = "old" if resolve_calls == 1 else "new"
+        return ResolveResult(
+            status_code=302,
+            location=f"https://download.example/{suffix}",
+            mode="proxy",
+        )
+
+    fake_client = FakePlaybackClient()
+    from apps.api.main import app
+
+    monkeypatch.setattr(app.state, "playback_http_client", fake_client, raising=False)
+    monkeypatch.setattr(PlaybackResolver, "resolve", fake_resolve)
+
+    response = await client.get(
+        "/api/v1/play/mf-timeout-refresh",
+        params={"token": "TEST_PLAY_TOKEN"},
+        headers={"Range": "bytes=0-3"},
+    )
+
+    assert response.status_code == 206
+    assert response.content == b"data"
+    assert resolve_calls == 2
+    assert fake_client.requests == [
+        "https://download.example/old",
+        "https://download.example/new",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_proxy_skips_a_recoverable_prefix_without_exposing_it(client, monkeypatch):
     class FakeUpstream:
         status_code = 206
@@ -1094,7 +1157,7 @@ async def test_proxy_times_out_waiting_for_initial_upstream_headers(
     )
 
     assert response.status_code == 502
-    assert response.json()["detail"] == "连接上游视频源超时"
+    assert response.json()["detail"] == "上游视频源暂时不可用，请稍后重试"
 
 
 @pytest.mark.asyncio
