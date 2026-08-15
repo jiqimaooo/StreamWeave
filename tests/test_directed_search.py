@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -10,10 +12,14 @@ from internal.db.models import (
     DirectedSearchJobStatus,
     DirectedSearchResult,
     DirectedSearchResultStatus,
+    ItemStatus,
     MediaFile,
+    MediaEpisode,
     MediaItem,
     MediaSource,
     MediaType,
+    PersonalCopy,
+    TransferJob,
 )
 from internal.discovery.directed_search import parse_specs
 from internal.discovery.search_index import SearchCandidate
@@ -140,3 +146,174 @@ async def test_directed_search_uses_local_index_without_remote_lookup(
     assert len(rows) == 4
     assert max(len(row.candidate_title) for row in rows) <= 512
     assert remote_called is False
+
+
+@pytest.mark.asyncio
+async def test_upgrade_replaces_old_catalog_rows_and_republishes_complete_series(
+    session, monkeypatch: pytest.MonkeyPatch
+):
+    from adapters.quark.direct import DirectQuarkAdapter
+    from internal.config.settings import get_settings
+    from internal.db.base import get_session_factory
+    from internal.discovery import directed_search
+
+    item = MediaItem(
+        id="replace-item",
+        media_type=MediaType.tv,
+        title="替换测试剧",
+        tmdb_id="42",
+        extra_meta=json.dumps(
+            {
+                "metadata_hydrated": True,
+                "expected_episode_count": 2,
+                "publishable": False,
+                "episode_metadata_schema_version": 2,
+            }
+        ),
+    )
+    old_episode = MediaEpisode(
+        id="replace-old-episode",
+        media_item_id=item.id,
+        season_number=1,
+        episode_number=1,
+    )
+    old_file = MediaFile(
+        id="replace-old-file",
+        media_item_id=item.id,
+        episode_id=old_episode.id,
+        filename="旧资源.S01E01.mkv",
+        logical_path="STRM/电视剧/中国/替换测试剧 (2026)/Season 1/旧资源.S01E01.strm",
+        status=ItemStatus.active,
+    )
+    old_source = MediaSource(
+        id="replace-old-source",
+        media_file_id=old_file.id,
+        provider="quark",
+        share_url="https://pan.quark.cn/s/old",
+        share_file_id="old-file",
+    )
+    old_copy = PersonalCopy(
+        id="replace-old-copy",
+        media_file_id=old_file.id,
+        source_id=old_source.id,
+        quark_file_id="old-copy",
+    )
+    old_transfer = TransferJob(
+        id="replace-old-transfer",
+        media_file_id=old_file.id,
+        source_id=old_source.id,
+    )
+    job = DirectedSearchJob(
+        id="replace-job",
+        title=item.title,
+        media_type=MediaType.tv,
+        tmdb_id=item.tmdb_id,
+        media_item_id=item.id,
+        mode="upgrade",
+        status=DirectedSearchJobStatus.success,
+        phase="已完成",
+        confirmation_token="replace-token",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    result = DirectedSearchResult(
+        id="replace-result",
+        job_id=job.id,
+        share_url="https://pan.quark.cn/s/new",
+        share_id="new-share",
+        share_file_id="new-first",
+        share_parent_id="new-parent",
+        candidate_title=item.title,
+        filename="替换测试剧.S01E01.2160p.mkv",
+        parsed_specs=json.dumps({"resolution": "2160p / 4K"}),
+        episode_map=json.dumps(
+            {
+                "1x1": {
+                    "fid": "new-first",
+                    "parent_id": "new-parent",
+                    "filename": "替换测试剧.S01E01.2160p.mkv",
+                    "relative_path": "替换测试剧.S01E01.2160p.mkv",
+                    "size": 1,
+                },
+                "1x2": {
+                    "fid": "new-second",
+                    "parent_id": "new-parent",
+                    "filename": "替换测试剧.S01E02.2160p.mkv",
+                    "relative_path": "替换测试剧.S01E02.2160p.mkv",
+                    "size": 1,
+                },
+            }
+        ),
+        coverage_status="complete",
+        status=DirectedSearchResultStatus.verified,
+    )
+    session.add_all(
+        [
+            item,
+            old_episode,
+            old_file,
+            old_source,
+            old_copy,
+            old_transfer,
+            job,
+            result,
+        ]
+    )
+    await session.commit()
+
+    class FakeAdapter(DirectQuarkAdapter):
+        def __init__(self):
+            super().__init__(get_settings(), authenticated=False)
+
+    class FakeGenerator:
+        def __init__(self, *_args):
+            pass
+
+        async def generate_all(self, **_kwargs):
+            return SimpleNamespace(paths=[], strm_files=2)
+
+    async def fake_metadata(*_args, **_kwargs):
+        return {}
+
+    async def fake_hydrate(*_args, **_kwargs):
+        return []
+
+    monkeypatch.setattr(directed_search, "get_quark_adapter", lambda _settings: FakeAdapter())
+    monkeypatch.setattr(directed_search, "_metadata", fake_metadata)
+    import internal.discovery.tmdb as tmdb
+    import internal.generator.catalog_generator as catalog_generator
+
+    monkeypatch.setattr(tmdb, "apply_tmdb_details", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tmdb, "hydrate_tmdb_metadata", fake_hydrate)
+    monkeypatch.setattr(catalog_generator, "CatalogGenerator", FakeGenerator)
+
+    applied = await directed_search.apply_directed_search(
+        job.id, result.id, "replace-token", get_settings()
+    )
+    assert applied["generated"] == 2
+
+    factory = get_session_factory()
+    async with factory() as verify:
+        files = list(
+            (
+                await verify.execute(
+                    select(MediaFile).where(MediaFile.media_item_id == item.id)
+                )
+            ).scalars()
+        )
+        assert len(files) == 2
+        assert {row.status for row in files} == {ItemStatus.active}
+        assert {row.filename for row in files} == {
+            "替换测试剧.S01E01.2160p.mkv",
+            "替换测试剧.S01E02.2160p.mkv",
+        }
+        assert (
+            await verify.execute(
+                select(MediaSource).where(MediaSource.media_file_id == old_file.id)
+            )
+        ).scalars().all() == []
+        assert await verify.get(PersonalCopy, old_copy.id) is None
+        assert await verify.get(TransferJob, old_transfer.id) is None
+        refreshed_item = await verify.get(MediaItem, item.id)
+        assert refreshed_item is not None
+        assert json.loads(refreshed_item.extra_meta)["publishable"] is True
+        assert (await verify.get(DirectedSearchResult, result.id)).status == DirectedSearchResultStatus.applied

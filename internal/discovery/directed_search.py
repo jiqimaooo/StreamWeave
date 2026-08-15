@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from adapters.quark.base import Source
@@ -25,17 +25,18 @@ from adapters.quark.factory import get_quark_adapter
 from internal.config.settings import Settings
 from internal.common.logging import get_logger
 from internal.db.models import (
-    CopyStatus,
     DirectedSearchJob,
     DirectedSearchJobStatus,
     DirectedSearchResult,
     DirectedSearchResultStatus,
+    ItemStatus,
     MediaFile,
     MediaItem,
     MediaSource,
     MediaType,
     PersonalCopy,
     SourceStatus,
+    TransferJob,
 )
 from internal.catalog.quark_expand import episode_numbers
 from internal.discovery.resource_matching import (
@@ -305,8 +306,69 @@ async def expire_directed_jobs(session: AsyncSession) -> int:
     return len(rows)
 
 
+async def _prepare_upgrade_replacement(
+    session: AsyncSession, item: MediaItem
+) -> list[str]:
+    """Remove old catalog data while leaving the original Quark files untouched."""
+    old_files = list(
+        (
+            await session.execute(
+                select(MediaFile).where(MediaFile.media_item_id == item.id)
+            )
+        ).scalars()
+    )
+    old_file_ids = [media_file.id for media_file in old_files]
+    if not old_file_ids:
+        return []
+
+    # Keep the rows until the generator has removed their owned STRM/NFO paths.
+    # The database deletes below remove only StreamWeave's catalog and transfer
+    # records; they never issue a deletion against the user's Quark drive.
+    for media_file in old_files:
+        media_file.status = ItemStatus.invalid
+    await session.execute(
+        delete(PersonalCopy).where(PersonalCopy.media_file_id.in_(old_file_ids))
+    )
+    await session.execute(
+        delete(TransferJob).where(TransferJob.media_file_id.in_(old_file_ids))
+    )
+    await session.execute(
+        delete(MediaSource).where(MediaSource.media_file_id.in_(old_file_ids))
+    )
+    await session.flush()
+    return old_file_ids
+
+
+async def _refresh_publishable_state(
+    session: AsyncSession, item: MediaItem
+) -> None:
+    """Re-evaluate series completeness after a directed-search replacement."""
+    metadata = _json_object(item.extra_meta)
+    if item.media_type in {MediaType.tv, MediaType.anime}:
+        try:
+            expected = int(metadata.get("expected_episode_count") or 0)
+        except (TypeError, ValueError):
+            expected = 0
+        available = await session.scalar(
+            select(func.count(func.distinct(MediaFile.episode_id)))
+            .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
+            .where(
+                MediaFile.media_item_id == item.id,
+                MediaFile.status.in_((ItemStatus.active, ItemStatus.unmatched)),
+                MediaFile.episode_id.is_not(None),
+                MediaSource.status == SourceStatus.available,
+                MediaSource.share_file_id.is_not(None),
+            )
+        )
+        metadata["publishable"] = expected <= 0 or int(available or 0) >= expected
+    else:
+        metadata["publishable"] = True
+    item.extra_meta = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
+    await session.flush()
+
+
 async def apply_directed_search(job_id: str, result_id: str, token: str, settings: Settings) -> dict[str, Any]:
-    """Apply one verified result, keeping existing sources as fallbacks."""
+    """Apply one verified result, replacing old catalog sources on upgrades."""
     from internal.catalog.quark_expand import ExpandResult, materialize_verified_share
     from internal.db.base import get_session_factory
     from internal.discovery.tmdb import apply_tmdb_details, hydrate_tmdb_metadata
@@ -336,10 +398,30 @@ async def apply_directed_search(job_id: str, result_id: str, token: str, setting
             await session.flush()
         apply_tmdb_details(item, details)
         await hydrate_tmdb_metadata(session, TMDBClient(settings), item)
-        old_sources = (await session.execute(select(MediaSource).join(MediaFile).where(MediaFile.media_item_id == item.id))).scalars().all()
-        existing_source = next((row for row in old_sources if row.share_url == result.share_url and row.share_file_id == result.share_file_id), None)
-        for old_source in old_sources:
-            old_source.priority = max(100, old_source.priority)
+        replacing = job.mode == "upgrade" and job.media_item_id == item.id
+        replaced_file_ids = (
+            await _prepare_upgrade_replacement(session, item) if replacing else []
+        )
+        old_sources = []
+        if not replacing:
+            old_sources = (
+                await session.execute(
+                    select(MediaSource)
+                    .join(MediaFile)
+                    .where(MediaFile.media_item_id == item.id)
+                )
+            ).scalars().all()
+            for old_source in old_sources:
+                old_source.priority = max(100, old_source.priority)
+        existing_source = next(
+            (
+                row
+                for row in old_sources
+                if row.share_url == result.share_url
+                and row.share_file_id == result.share_file_id
+            ),
+            None,
+        )
         specs = _json_object(result.parsed_specs)
         if existing_source:
             existing_source.priority = 0
@@ -368,16 +450,19 @@ async def apply_directed_search(job_id: str, result_id: str, token: str, setting
             ]
         if not existing_source:
             await materialize_verified_share(session, adapter, item, placeholder, source, videos, ExpandResult())
-        # Force a new transfer on the next play while preserving old copies.
-        copies = (await session.execute(select(PersonalCopy).join(MediaFile).where(MediaFile.media_item_id == item.id, PersonalCopy.status == CopyStatus.ready))).scalars().all()
-        for copy in copies:
-            copy.status = CopyStatus.missing
+        await _refresh_publishable_state(session, item)
         result.status = DirectedSearchResultStatus.applied
         job.status = DirectedSearchJobStatus.success
         job.phase = "已应用"
         job.confirmation_token = None
         await session.commit()
         generated = await CatalogGenerator(session, settings).generate_all(item_ids={item.id})
+        if replaced_file_ids:
+            await session.execute(
+                delete(MediaFile)
+                .where(MediaFile.id.in_(replaced_file_ids))
+                .execution_options(synchronize_session=False)
+            )
         await session.commit()
         refresh = await EmbyClient(settings).notify_media_updated(generated.paths) if generated.paths else {"ok": True, "updated": 0}
         return {"media_item_id": item.id, "generated": generated.strm_files, "emby_refresh": refresh}

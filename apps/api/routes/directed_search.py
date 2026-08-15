@@ -237,7 +237,20 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
     token = secrets.token_urlsafe(24)
     job.confirmation_token = token
     job.selected_result_id = result.id
-    return {"confirmation_token": token, "current": current, "selected": {"filename": result.filename, "file_size": result.file_size, "specs": _json(result.parsed_specs, {})}, "old_source_retained": True, "personal_copy_invalidated": bool(job.media_item_id), "emby_refresh": "仅刷新受影响条目", "coverage_status": result.coverage_status}
+    replacing = job.mode == "upgrade" and bool(job.media_item_id)
+    return {
+        "confirmation_token": token,
+        "current": current,
+        "selected": {
+            "filename": result.filename,
+            "file_size": result.file_size,
+            "specs": _json(result.parsed_specs, {}),
+        },
+        "old_resources_replaced": replacing,
+        "personal_copy_removed": replacing,
+        "emby_refresh": "仅刷新受影响条目",
+        "coverage_status": result.coverage_status,
+    }
 
 
 @router.post("/jobs/{job_id}/apply")

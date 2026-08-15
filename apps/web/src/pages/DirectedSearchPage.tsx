@@ -29,7 +29,7 @@ type MediaType = "movie" | "tv" | "anime";
 type Specs = { resolution?: string; hdr?: string; codec?: string; source?: string; confidence?: string; audio?: string[]; subtitles?: string[] };
 type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string; width?: number | null; height?: number | null; codec?: string | null; duration?: number | null }; semantic_score: number; episode_map: Record<string, string>; coverage_status: string; status: string; last_error: string | null };
 type Job = { id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[] };
-type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; old_source_retained: boolean; personal_copy_invalidated: boolean; emby_refresh: string; coverage_status: string };
+type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string };
 
 const formatSize = (value: number | null) => value ? `${(value / 1024 ** 3).toFixed(value >= 10 * 1024 ** 3 ? 1 : 2)} GB` : "未知";
 const labels: Record<MediaType, string> = { movie: "电影", tv: "电视剧", anime: "动漫" };
@@ -82,7 +82,7 @@ export default function DirectedSearchPage() {
   const selectMedia = useMutation({ mutationFn: (candidate: Record<string, unknown>) => api(`/api/v1/directed-search/jobs/${jobId}/select-media`, { method: "POST", body: JSON.stringify({ tmdb_id: String(candidate.id), media_type: isMediaType(candidate.media_type) ? candidate.media_type : null }) }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }) });
   const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => setNotice((error as Error).message) });
   const loadPreview = useMutation({ mutationFn: (resultId: string) => api<Preview>(`/api/v1/directed-search/jobs/${jobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_id: resultId }) }).then((data) => ({ data, resultId })), onSuccess: setPreview, onError: (error) => setNotice((error as Error).message) });
-  const apply = useMutation({ mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_id: preview?.resultId, confirmation_token: preview?.data.confirmation_token }) }), onSuccess: () => { setPreview(null); setNotice("资源已应用，旧来源仍保留为备用，Emby 已收到增量刷新通知。"); client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); }, onError: (error) => setNotice((error as Error).message) });
+  const apply = useMutation({ mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_id: preview?.resultId, confirmation_token: preview?.data.confirmation_token }) }), onSuccess: () => { setPreview(null); setNotice("资源已应用，媒体库已按当前结果增量刷新。"); client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); }, onError: (error) => setNotice((error as Error).message) });
 
   const submit = (event: FormEvent) => { event.preventDefault(); if (!title.trim()) return; create.mutate(); };
 
@@ -158,7 +158,7 @@ export default function DirectedSearchPage() {
                   </div>
                   <div className="mt-0.5 truncate text-xs text-ink-faint">
                     {job.data.tmdb_id
-                      ? `${job.data.mode === "upgrade" ? "媒体库已有此条目，应用后将替换主资源（旧来源保留备用）" : "媒体库中还没有此条目，应用后将新建入库"} · ${job.data.phase}`
+                      ? `${job.data.mode === "upgrade" ? "媒体库已有此条目，应用后会替换旧资源" : "媒体库中还没有此条目，应用后将新建入库"} · ${job.data.phase}`
                       : job.data.phase}
                   </div>
                 </div>
@@ -347,8 +347,9 @@ export default function DirectedSearchPage() {
 
             <ul className="space-y-2 pt-1 text-xs leading-5 text-ink-soft">
               {[
-                "旧资源与旧来源会保留，可在新来源失败时回退。",
-                "下一次播放会按新主源重新建立个人副本。",
+                preview.data.old_resources_replaced
+                  ? "旧资源、旧来源和库内副本记录会移除；不会删除夸克原始分享或网盘文件。"
+                  : "将创建新的媒体资源记录。",
                 "仅更新受影响的 STRM、NFO 和 Emby 条目。",
               ].map((line) => (
                 <li key={line} className="flex gap-2">
