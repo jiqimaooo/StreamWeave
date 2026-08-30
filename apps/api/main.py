@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,8 +14,6 @@ if str(ROOT) not in sys.path:
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-import httpx
-
 from internal.common.logging import setup_logging
 from internal.config.settings import get_settings
 from internal.db.base import get_session_factory, init_db
@@ -65,16 +64,22 @@ async def lifespan(app: FastAPI):
     await init_db()
     await ensure_admin()
     app.state.playback_session_cache = {}
-    app.state.playback_http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(60, read=None),
-        # Quark CDN range responses are not reliably reusable: a completed
-        # request can leave the pooled connection stalled for the next range.
-        limits=httpx.Limits(max_connections=100, max_keepalive_connections=0),
-    )
+    app.state.playback_http_client_lock = asyncio.Lock()
+    app.state.playback_http_client_responses = {}
+    app.state.playback_http_client_inflight = []
+    app.state.playback_http_client_retired = []
+    app.state.playback_http_client = playback.create_playback_http_client()
     try:
         yield
     finally:
-        await app.state.playback_http_client.aclose()
+        clients = [app.state.playback_http_client]
+        clients.extend(app.state.playback_http_client_retired)
+        seen = set()
+        for client in clients:
+            if id(client) in seen:
+                continue
+            seen.add(id(client))
+            await playback._close_client(client)
 
 
 app = FastAPI(

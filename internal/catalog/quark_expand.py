@@ -31,6 +31,58 @@ from internal.failures.registry import FailureRegistry
 EPISODE_RE = re.compile(r"S(\d{1,2})E(\d{1,3})", re.I)
 CHINESE_EPISODE_RE = re.compile(r"第\s*(\d{1,3})\s*[集话期]")
 NUMBER_EPISODE_RE = re.compile(r"^(\d{1,3})(?:\D|$)")
+SEASON_NUMBER_RE = re.compile(
+    r"(?:season|s)\s*0*(\d{1,2})(?:\b|[^a-z0-9])", re.I
+)
+CHINESE_SEASON_RE = re.compile(
+    r"(?:第\s*)?([0-9]{1,2}|[〇零一二两三四五六七八九十百]+)\s*季"
+)
+_CHINESE_DIGITS = {
+    "〇": 0,
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+
+def _chinese_number(value: str) -> int | None:
+    if value.isdigit():
+        return int(value)
+    if not value:
+        return None
+    total = 0
+    section = 0
+    number = 0
+    units = {"十": 10, "百": 100}
+    for char in value:
+        if char in _CHINESE_DIGITS:
+            number = _CHINESE_DIGITS[char]
+        elif char in units:
+            unit = units[char]
+            section += (number or 1) * unit
+            number = 0
+        else:
+            return None
+    result = total + section + number
+    return result if result > 0 else None
+
+
+def _season_from_path(path: str) -> int:
+    match = SEASON_NUMBER_RE.search(path)
+    if match:
+        return int(match.group(1))
+    match = CHINESE_SEASON_RE.search(path)
+    if match:
+        return _chinese_number(match.group(1)) or 1
+    return 1
 
 
 @dataclass
@@ -53,13 +105,12 @@ def episode_numbers(path: str, fallback: int) -> tuple[int, int]:
         return int(match.group(1)), int(match.group(2))
     match = CHINESE_EPISODE_RE.search(path)
     if match:
-        return 1, int(match.group(1))
+        return _season_from_path(path), int(match.group(1))
     match = NUMBER_EPISODE_RE.search(PurePosixPath(path).name)
     if match:
         episode = int(match.group(1))
-        season_match = re.search(r"(?:Season|S|第)\s*(\d{1,2})\s*季?", path, re.I)
-        return int(season_match.group(1)) if season_match else 1, episode
-    return 1, fallback
+        return _season_from_path(path), episode
+    return _season_from_path(path), fallback
 
 
 def _is_short_drama(item: MediaItem) -> bool:

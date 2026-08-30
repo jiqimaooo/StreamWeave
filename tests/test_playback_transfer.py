@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -16,7 +17,9 @@ from internal.catalog.importer import DemoCatalogImporter
 from internal.config.settings import get_settings
 from internal.db.models import (
     CopyStatus,
+    ItemStatus,
     JobStatus,
+    MediaFile,
     MediaSource,
     PersonalCopy,
     SourceStatus,
@@ -32,6 +35,7 @@ from apps.api.routes.playback import (
     _auto_proxy_chunk_size_mb,
     _bounded_proxy_range,
     _is_supported_proxy_range,
+    _parallel_segment_size,
     _shift_range_for_prefix,
 )
 
@@ -201,9 +205,31 @@ async def test_proxy_resolver_reuses_and_invalidates_playback_session(session):
         return await original_get_playback_url(ctx, file_id)
 
     resolver.adapter.get_playback_url = counted_get_playback_url
+    original_get_personal_file = resolver.adapter.get_personal_file
+    original_validate_personal_file = resolver.adapter.validate_personal_file
+    personal_file_calls = 0
+    validation_calls = 0
+
+    async def counted_get_personal_file(ctx, file_id):
+        nonlocal personal_file_calls
+        personal_file_calls += 1
+        return await original_get_personal_file(ctx, file_id)
+
+    async def counted_validate_personal_file(ctx, file_id, filename=None):
+        nonlocal validation_calls
+        validation_calls += 1
+        return await original_validate_personal_file(
+            ctx,
+            file_id,
+            filename=filename,
+        )
+
+    resolver.adapter.get_personal_file = counted_get_personal_file
+    resolver.adapter.validate_personal_file = counted_validate_personal_file
 
     first = await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
     await session.commit()
+    remote_calls_after_first = (personal_file_calls, validation_calls)
     ready_copy = (
         await session.execute(
             select(PersonalCopy).where(
@@ -220,12 +246,43 @@ async def test_proxy_resolver_reuses_and_invalidates_playback_session(session):
     assert first.location == second.location
     assert second.mode == "proxy"
     assert playback_url_calls == 1
+    assert (personal_file_calls, validation_calls) == remote_calls_after_first
     assert ready_copy.last_played_at > datetime.now(timezone.utc) - timedelta(minutes=1)
 
     resolver.invalidate_playback_cache("mf_test_001")
     await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
     await session.commit()
     assert playback_url_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_proxy_cache_does_not_bypass_invalid_media_file(session):
+    settings = get_settings().model_copy(
+        update={"playback_mode": "proxy", "play_url_cache_ttl": 240}
+    )
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+
+    playback_cache = {}
+    resolver = PlaybackResolver(
+        session,
+        redis=None,
+        settings=settings,
+        playback_cache=playback_cache,
+    )
+    first = await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
+    await session.commit()
+    assert first.status_code == 302
+    assert "mf_test_001" in playback_cache
+
+    media_file = await session.get(MediaFile, "mf_test_001")
+    media_file.status = ItemStatus.invalid
+    await session.commit()
+
+    second = await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")
+
+    assert second.status_code == 410
+    assert "mf_test_001" not in playback_cache
 
 
 @pytest.mark.asyncio
@@ -418,6 +475,223 @@ async def test_proxy_refreshes_url_after_initial_upstream_timeout(client, monkey
 
 
 @pytest.mark.asyncio
+async def test_proxy_rebuilds_poisoned_client_after_pool_timeout(client, monkeypatch):
+    class FakeUpstream:
+        status_code = 206
+        headers = {
+            "accept-ranges": "bytes",
+            "content-length": "4",
+            "content-range": "bytes 0-3/100",
+            "content-type": "video/mp4",
+        }
+
+        async def aiter_raw(self):
+            yield b"data"
+
+        async def aclose(self):
+            return None
+
+    class FakePlaybackClient:
+        def __init__(self, *, poison=False):
+            self.poison = poison
+            self.closed = False
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers)
+
+        async def send(self, request, stream=False):
+            if self.poison:
+                raise httpx.PoolTimeout("playback pool exhausted", request=request)
+            return FakeUpstream()
+
+        async def aclose(self):
+            self.closed = True
+
+    async def fake_resolve(self, media_file_id, token, client_ip=None):
+        return ResolveResult(
+            status_code=302,
+            location="https://download.example/video",
+            mode="proxy",
+        )
+
+    poisoned = FakePlaybackClient(poison=True)
+    replacement = FakePlaybackClient()
+    from apps.api.main import app
+    from apps.api.routes import playback
+
+    monkeypatch.setattr(app.state, "playback_http_client", poisoned, raising=False)
+    monkeypatch.setattr(playback, "create_playback_http_client", lambda: replacement)
+    monkeypatch.setattr(PlaybackResolver, "resolve", fake_resolve)
+
+    response = await client.get(
+        "/api/v1/play/mf-pool-recovery",
+        params={"token": "TEST_PLAY_TOKEN"},
+        headers={"Range": "bytes=0-3"},
+    )
+
+    assert response.status_code == 206
+    assert response.content == b"data"
+    assert poisoned.closed is True
+    assert app.state.playback_http_client is replacement
+
+
+@pytest.mark.asyncio
+async def test_pool_reset_drains_active_response_before_closing_old_client(monkeypatch):
+    class FakeClient:
+        def __init__(self):
+            self.closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    class FakeResponse:
+        async def aclose(self):
+            return None
+
+    from apps.api.routes import playback
+
+    old = FakeClient()
+    replacement = FakeClient()
+    state = SimpleNamespace(
+        playback_http_client=old,
+        playback_http_client_lock=asyncio.Lock(),
+        playback_http_client_responses={},
+        playback_http_client_inflight=[],
+        playback_http_client_retired=[],
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    response = FakeResponse()
+    playback._track_playback_response(request, response, old)
+    monkeypatch.setattr(playback, "create_playback_http_client", lambda: replacement)
+
+    await playback._reset_playback_http_client(request, old)
+
+    assert state.playback_http_client is replacement
+    assert old.closed is False
+    assert old in state.playback_http_client_retired
+
+    await playback._close_upstream(response)
+
+    assert old.closed is True
+    assert state.playback_http_client_retired == []
+
+
+@pytest.mark.asyncio
+async def test_parallel_pool_reset_keeps_delayed_old_response_on_old_generation(
+    client,
+    monkeypatch,
+):
+    payload = b"0123456789ab"
+    replacement_started = asyncio.Event()
+    first_closed = asyncio.Event()
+
+    class FakeUpstream:
+        status_code = 206
+
+        def __init__(self, start, end, *, wait_for_first_close=False):
+            self.start = start
+            self.end = end
+            self.wait_for_first_close = wait_for_first_close
+            self.saw_client_closed = False
+            self.owner = None
+            self.headers = {
+                "content-length": str(end - start + 1),
+                "content-range": f"bytes {start}-{end}/{len(payload)}",
+                "content-type": "video/mp4",
+            }
+
+        async def aiter_raw(self):
+            if self.start == 0:
+                await replacement_started.wait()
+            if self.wait_for_first_close:
+                await first_closed.wait()
+                self.saw_client_closed = self.owner.closed
+            yield payload[self.start : self.end + 1]
+
+        async def aclose(self):
+            if self.start == 0:
+                first_closed.set()
+
+    delayed_response = FakeUpstream(8, 11, wait_for_first_close=True)
+
+    class OldPlaybackClient:
+        def __init__(self):
+            self.closed = False
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers)
+
+        async def send(self, request, stream=False):
+            value = request.headers["range"]
+            if value == "bytes=0-3":
+                response = FakeUpstream(0, 3)
+                response.owner = self
+                return response
+            if value == "bytes=4-7":
+                raise httpx.PoolTimeout(
+                    "playback pool exhausted",
+                    request=request,
+                )
+            await replacement_started.wait()
+            delayed_response.owner = self
+            return delayed_response
+
+        async def aclose(self):
+            self.closed = True
+
+    class ReplacementPlaybackClient:
+        def __init__(self):
+            self.closed = False
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers)
+
+        async def send(self, request, stream=False):
+            start, end = (
+                int(part)
+                for part in request.headers["range"].removeprefix("bytes=").split("-")
+            )
+            replacement_started.set()
+            response = FakeUpstream(start, end)
+            response.owner = self
+            return response
+
+        async def aclose(self):
+            self.closed = True
+
+    async def fake_resolve(self, media_file_id, token, client_ip=None):
+        return ResolveResult(
+            status_code=302,
+            location="https://download.example/video",
+            mode="proxy",
+            upstream_headers={},
+        )
+
+    old = OldPlaybackClient()
+    replacement = ReplacementPlaybackClient()
+    from apps.api.main import app
+    from apps.api.routes import playback
+
+    monkeypatch.setattr(app.state, "playback_http_client", old, raising=False)
+    monkeypatch.setattr(playback, "create_playback_http_client", lambda: replacement)
+    monkeypatch.setattr(PlaybackResolver, "resolve", fake_resolve)
+    monkeypatch.setattr(playback, "_PARALLEL_SEGMENT_SIZE", 4)
+    monkeypatch.setattr(playback, "_PARALLEL_CONNECTIONS", 3)
+
+    response = await client.get(
+        "/api/v1/play/mf-pool-generation",
+        params={"token": "TEST_PLAY_TOKEN"},
+        headers={"Range": "bytes=0-11"},
+    )
+
+    assert response.status_code == 206
+    assert response.content == payload
+    assert delayed_response.saw_client_closed is False
+    assert old.closed is True
+    assert app.state.playback_http_client is replacement
+
+
+@pytest.mark.asyncio
 async def test_proxy_skips_a_recoverable_prefix_without_exposing_it(client, monkeypatch):
     class FakeUpstream:
         status_code = 206
@@ -472,7 +746,47 @@ async def test_proxy_skips_a_recoverable_prefix_without_exposing_it(client, monk
 
 
 @pytest.mark.asyncio
-async def test_proxy_stitches_bounded_ranges_for_ffmpeg(client, monkeypatch):
+@pytest.mark.parametrize(
+    (
+        "request_headers",
+        "expected_status",
+        "expected_content_range",
+        "expected_content",
+        "expected_ranges",
+    ),
+    [
+        (
+            {"User-Agent": "Lavf/61.7.100"},
+            200,
+            None,
+            b"abcdefghijkl",
+            ["bytes=0-8388607", "bytes=4-11"],
+        ),
+        (
+            {"User-Agent": "Emby/4.9", "Range": "bytes=0-"},
+            206,
+            "bytes 0-11/12",
+            b"abcdefghijkl",
+            ["bytes=0-8388607", "bytes=4-11"],
+        ),
+        (
+            {"User-Agent": "Lavf/61.7.100", "Range": "bytes=0-3"},
+            206,
+            "bytes 0-3/12",
+            b"abcd",
+            ["bytes=0-3"],
+        ),
+    ],
+)
+async def test_proxy_stitches_open_ended_ranges(
+    client,
+    monkeypatch,
+    request_headers,
+    expected_status,
+    expected_content_range,
+    expected_content,
+    expected_ranges,
+):
     class FakeUpstream:
         status_code = 206
 
@@ -521,16 +835,19 @@ async def test_proxy_stitches_bounded_ranges_for_ffmpeg(client, monkeypatch):
     response = await client.get(
         "/api/v1/play/mf-ffmpeg",
         params={"token": "TEST_PLAY_TOKEN"},
-        headers={"User-Agent": "Lavf/61.7.100"},
+        headers=request_headers,
     )
 
-    assert response.status_code == 200
-    assert response.content == b"abcdefghijkl"
-    assert response.headers["content-length"] == "12"
-    assert "content-range" not in response.headers
+    assert response.status_code == expected_status
+    assert response.content == expected_content
+    assert response.headers["content-length"] == str(len(expected_content))
+    if expected_content_range is None:
+        assert "content-range" not in response.headers
+    else:
+        assert response.headers["content-range"] == expected_content_range
     assert [
         request.headers["range"] for request, _ in fake_client.requests
-    ] == ["bytes=0-8388607", "bytes=4-11"]
+    ] == expected_ranges
 
 
 @pytest.mark.asyncio
@@ -728,6 +1045,14 @@ async def test_proxy_auto_mode_changes_actual_upstream_range(client, monkeypatch
     assert fake_client.request.headers["range"] == "bytes=0-268435455"
 
 
+def test_small_player_ranges_use_smaller_parallel_segments():
+    mib = 1024 * 1024
+
+    assert _parallel_segment_size(4 * mib) == 1 * mib
+    assert _parallel_segment_size(16 * mib) == 1 * mib
+    assert _parallel_segment_size(16 * mib + 1) == 8 * mib
+
+
 @pytest.mark.asyncio
 async def test_proxy_downloads_large_range_in_order_with_four_connections(
     client, monkeypatch
@@ -876,6 +1201,80 @@ async def test_proxy_retries_short_parallel_segment(client, monkeypatch):
     assert response.status_code == 206
     assert response.content == payload
     assert fake_client.attempts["bytes=4-7"] == 2
+
+
+@pytest.mark.asyncio
+async def test_proxy_allows_slow_parallel_segment_that_keeps_making_progress(
+    client,
+    monkeypatch,
+):
+    payload = b"01234567"
+
+    class FakeUpstream:
+        status_code = 206
+
+        def __init__(self, start, end):
+            self.start = start
+            self.end = end
+            self.headers = {
+                "content-length": str(end - start + 1),
+                "content-range": f"bytes {start}-{end}/{len(payload)}",
+                "content-type": "video/mp4",
+            }
+
+        async def aiter_raw(self):
+            body = payload[self.start : self.end + 1]
+            if self.start == 0:
+                yield body
+                return
+            for value in body:
+                await asyncio.sleep(0.01)
+                yield bytes([value])
+
+        async def aclose(self):
+            return None
+
+    class FakePlaybackClient:
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers)
+
+        async def send(self, request, stream=False):
+            start, end = (
+                int(part)
+                for part in request.headers["range"].removeprefix("bytes=").split("-")
+            )
+            return FakeUpstream(start, end)
+
+    async def fake_resolve(self, media_file_id, token, client_ip=None):
+        return ResolveResult(
+            status_code=302,
+            location="https://download.example/video",
+            mode="proxy",
+            upstream_headers={},
+        )
+
+    from apps.api.main import app
+    from apps.api.routes import playback
+
+    monkeypatch.setattr(
+        app.state,
+        "playback_http_client",
+        FakePlaybackClient(),
+        raising=False,
+    )
+    monkeypatch.setattr(PlaybackResolver, "resolve", fake_resolve)
+    monkeypatch.setattr(playback, "_PARALLEL_SEGMENT_SIZE", 4)
+    monkeypatch.setattr(playback, "_PARALLEL_CONNECTIONS", 2)
+    monkeypatch.setattr(playback, "_PARALLEL_SEGMENT_TIMEOUT_SECONDS", 0.02)
+
+    response = await client.get(
+        "/api/v1/play/mf-slow-progress",
+        params={"token": "TEST_PLAY_TOKEN"},
+        headers={"Range": "bytes=0-7"},
+    )
+
+    assert response.status_code == 206
+    assert response.content == payload
 
 
 @pytest.mark.asyncio

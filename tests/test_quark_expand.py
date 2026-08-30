@@ -3,9 +3,14 @@ from __future__ import annotations
 import json
 import pytest
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from internal.catalog.dedup import deduplicate_media_item_files
-from internal.catalog.quark_expand import expand_quark_shares, materialize_verified_share
+from internal.catalog.quark_expand import (
+    episode_numbers,
+    expand_quark_shares,
+    materialize_verified_share,
+)
 from internal.db.models import (
     ItemStatus,
     MediaFile,
@@ -45,6 +50,75 @@ class MovieListingAdapter:
     @staticmethod
     def video_quality_score(item):
         return 0, 0, int(item.get("size") or 0)
+
+
+def test_generic_episode_filename_uses_chinese_parent_season():
+    assert episode_numbers(
+        "全集/【第二季 (2026) 周更中】/01.mp4", 1
+    ) == (2, 1)
+    assert episode_numbers(
+        "全集/【第一季 (2024)】/第2集.mp4", 2
+    ) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_materialize_keeps_same_episode_number_in_separate_seasons(session):
+    item = MediaItem(
+        id="season-aware-show",
+        media_type=MediaType.tv,
+        title="季数识别测试",
+    )
+    placeholder = MediaFile(
+        id="season-aware-placeholder",
+        media_item_id=item.id,
+        filename="placeholder",
+        status=ItemStatus.active,
+    )
+    source = MediaSource(
+        id="season-aware-source",
+        media_file_id=placeholder.id,
+        provider="quark",
+        share_url="https://pan.quark.cn/s/season-aware",
+        status=SourceStatus.available,
+    )
+    session.add_all([item, placeholder, source])
+    await session.flush()
+
+    videos = [
+        {
+            "fid": "s01e01",
+            "parent_id": "season-1",
+            "file_name": "A.Show.S01E01.mkv",
+            "relative_path": "【第一季 (2024)】/A.Show.S01E01.mkv",
+            "size": 200,
+        },
+        {
+            "fid": "s02e01",
+            "parent_id": "season-2",
+            "file_name": "01.mp4",
+            "relative_path": "【第二季 (2026)】/01.mp4",
+            "size": 100,
+        },
+    ]
+
+    await materialize_verified_share(
+        session, MovieListingAdapter(), item, placeholder, source, videos
+    )
+    await session.flush()
+
+    rows = (
+        await session.execute(
+            select(MediaFile)
+            .where(MediaFile.media_item_id == item.id)
+            .options(selectinload(MediaFile.episode))
+        )
+    ).scalars().all()
+    keys = {
+        (row.episode.season_number, row.episode.episode_number)
+        for row in rows
+        if row.episode is not None and row.status == ItemStatus.active
+    }
+    assert keys == {(1, 1), (2, 1)}
 
 
 @pytest.mark.asyncio

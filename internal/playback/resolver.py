@@ -67,11 +67,21 @@ class PlaybackResolver:
         if self.playback_cache is not None:
             self.playback_cache.pop(media_file_id, None)
 
-    async def _touch_ready_copy(self, media_file_id: str) -> int | None:
-        # Validate cached proxy sessions too.  A cache entry can outlive a
-        # source audit, and must not bypass the same container-header check as
-        # a fresh playback request.
-        copy = await self.transfer.get_ready_copy(media_file_id, verify=True)
+    async def _touch_ready_copy(
+        self,
+        media_file_id: str,
+        *,
+        verify_remote: bool = True,
+        cached_prefix_bytes: int = 0,
+    ) -> int | None:
+        # A fresh session validates the remote file and stores any recoverable
+        # prefix in the short-lived playback cache. Cache hits only re-check
+        # local publication state: asking Quark for another download URL would
+        # rotate its playback cookie and make the cached URL/header pair stale.
+        copy = await self.transfer.get_ready_copy(
+            media_file_id,
+            verify=verify_remote,
+        )
         if copy is None:
             self.invalidate_playback_cache(media_file_id)
             if self.redis is not None:
@@ -80,9 +90,16 @@ class PlaybackResolver:
                 except Exception:  # noqa: BLE001
                     pass
             return None
+        if not verify_remote:
+            media_file = await self.session.get(MediaFile, media_file_id)
+            if media_file is None or media_file.status == ItemStatus.invalid:
+                self.invalidate_playback_cache(media_file_id)
+                return None
         copy.last_played_at = datetime.now(timezone.utc)
         await self.session.flush()
-        return max(0, int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0))
+        if verify_remote:
+            return max(0, int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0))
+        return max(0, int(cached_prefix_bytes or 0))
 
     async def resolve(
         self,
@@ -104,7 +121,15 @@ class PlaybackResolver:
             for key in expired_keys:
                 self.playback_cache.pop(key, None)
             cached = self.playback_cache.get(media_file_id)
-            cached_prefix_bytes = await self._touch_ready_copy(media_file_id) if cached else None
+            cached_prefix_bytes = (
+                await self._touch_ready_copy(
+                    media_file_id,
+                    verify_remote=False,
+                    cached_prefix_bytes=cached.prefix_bytes,
+                )
+                if cached
+                else None
+            )
             if cached and cached_prefix_bytes is not None:
                 return ResolveResult(
                     status_code=302,

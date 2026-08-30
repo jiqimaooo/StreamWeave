@@ -142,11 +142,11 @@ const sections: Section[] = [
       },
       {
         key: "playback_proxy_chunk_size_mb",
-        label: "手动分段大小（MB）",
+        label: "手动有界分段大小（MB）",
         type: "number",
         min: 8,
         max: 512,
-        help: "可设置 8–512 MB；数值越大，请求次数越少，但单次失败后的重试成本也越高。",
+        help: "可设置 8–512 MB；用于普通或有明确结束位置的请求。Emby/SenPlayer 的开放 Range 会保持连续传输，避免按固定大小反复断线。",
         visibleWhen: { key: "playback_proxy_chunk_mode", value: "manual" },
       },
       { key: "transfer_wait_timeout", label: "播放准备超时（秒）", type: "number" },
@@ -458,7 +458,7 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
 
         {section.key === "playback" && values.playback_proxy_chunk_mode === "auto" && (
           <div role="note" className="rounded-card border border-accent-line bg-accent-soft/50 px-3.5 py-3 text-xs leading-5 text-ink-soft">
-            自动模式会根据影片体积和时长，在 64、128、256、512 MB 中选择至少覆盖约一分钟平均播放数据的分段；元数据不足时会把已保存的手动值限制在 64–512 MB 范围内作为兜底。此设置仅对“代理转发”生效。
+            自动模式会根据影片体积和时长，在 64、128、256、512 MB 中选择有界请求大小；Emby/SenPlayer 的开放 Range 始终连续传输，不会按该大小反复断线。元数据不足时会把已保存的手动值限制在 64–512 MB 范围内作为兜底。此设置仅对“代理转发”生效。
           </div>
         )}
         {secretsError && <Alert tone="danger">已保存的凭据读取失败：{secretsError}</Alert>}
@@ -521,8 +521,8 @@ function summaryTitle(summary: Summary, group: Record<string, SettingValue>) {
 function playbackChunkSummary(group: Record<string, SettingValue>) {
   const mode = group.playback_proxy_chunk_mode?.value;
   const size = group.playback_proxy_chunk_size_mb?.value;
-  if (mode === "auto") return "自动 · 64–512 MB";
-  return `手动 · ${size ?? 256} MB`;
+  if (mode === "auto") return "自动 · 有界 64–512 MB";
+  return `手动 · 有界 ${size ?? 256} MB`;
 }
 
 function summaryUnit(key: string) {
