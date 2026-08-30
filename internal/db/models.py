@@ -207,6 +207,7 @@ class DirectedSearchJob(Base):
     error: Mapped[Optional[str]] = mapped_column(Text)
     metadata_candidates: Mapped[Optional[str]] = mapped_column(Text)
     selected_result_id: Mapped[Optional[str]] = mapped_column(String(64))
+    selected_result_ids: Mapped[Optional[str]] = mapped_column(Text)
     confirmation_token: Mapped[Optional[str]] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
@@ -245,6 +246,7 @@ class DirectedSearchResult(Base):
     semantic_score: Mapped[float] = mapped_column(Float, default=0)
     episode_map: Mapped[Optional[str]] = mapped_column(Text)
     coverage_status: Mapped[str] = mapped_column(String(32), default="unknown")
+    coverage_detail: Mapped[Optional[str]] = mapped_column(Text)
     status: Mapped[DirectedSearchResultStatus] = mapped_column(
         Enum(DirectedSearchResultStatus), default=DirectedSearchResultStatus.unconfirmed, index=True
     )

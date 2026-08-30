@@ -20,6 +20,10 @@ from internal.db.models import (
     MediaItem,
     MediaType,
 )
+from internal.discovery.directed_search import (
+    combine_result_coverage,
+    recommend_result_combination,
+)
 
 router = APIRouter(prefix="/directed-search", tags=["directed-search"])
 
@@ -41,11 +45,13 @@ class SelectMedia(BaseModel):
 
 
 class ResultRequest(BaseModel):
-    result_id: str
+    result_id: str | None = None
+    result_ids: list[str] = Field(default_factory=list, max_length=16)
 
 
 class ApplyRequest(BaseModel):
-    result_id: str
+    result_id: str | None = None
+    result_ids: list[str] = Field(default_factory=list, max_length=16)
     confirmation_token: str
 
 
@@ -57,6 +63,19 @@ def _json(value: str | None, fallback):
 
 
 def _job_payload(job: DirectedSearchJob) -> dict:
+    results = sorted(
+        job.results,
+        key=lambda value: (
+            value.coverage_status == "complete",
+            float(_json(value.coverage_detail, {}).get("coverage_percent") or 0),
+            int(_json(value.coverage_detail, {}).get("found_total") or 0),
+            value.status == DirectedSearchResultStatus.verified,
+            value.semantic_score,
+            int(_json(value.parsed_specs, {}).get("sort_score") or 0),
+            value.file_size or 0,
+        ),
+        reverse=True,
+    )[:20]
     return {
         "id": job.id,
         "title": job.title,
@@ -88,12 +107,41 @@ def _job_payload(job: DirectedSearchJob) -> dict:
                 "semantic_score": row.semantic_score,
                 "episode_map": _json(row.episode_map, {}),
                 "coverage_status": row.coverage_status,
+                "coverage_detail": _json(row.coverage_detail, {}),
                 "status": row.status.value,
                 "last_error": row.last_error,
             }
-            for row in sorted(job.results, key=lambda value: (value.status == DirectedSearchResultStatus.verified, value.semantic_score, value.coverage_status == "complete", int(_json(value.parsed_specs, {}).get("sort_score") or 0), value.file_size or 0), reverse=True)[:20]
+            for row in results
         ],
+        "recommended_combination": recommend_result_combination(job.results),
     }
+
+
+def _selection_ids(payload: ResultRequest | ApplyRequest) -> list[str]:
+    values = [*(payload.result_ids or []), *([payload.result_id] if payload.result_id else [])]
+    result_ids = list(dict.fromkeys(values))
+    if not result_ids:
+        raise HTTPException(status_code=422, detail="请选择至少一个搜索结果")
+    return result_ids
+
+
+async def _selected_results(
+    db: DbSession, job_id: str, result_ids: list[str]
+) -> list[DirectedSearchResult]:
+    rows = list(
+        (
+            await db.execute(
+                select(DirectedSearchResult).where(
+                    DirectedSearchResult.job_id == job_id,
+                    DirectedSearchResult.id.in_(result_ids),
+                )
+            )
+        ).scalars()
+    )
+    by_id = {row.id: row for row in rows}
+    if len(by_id) != len(result_ids):
+        raise HTTPException(status_code=404, detail="搜索结果不存在")
+    return [by_id[result_id] for result_id in result_ids]
 
 
 @router.post("/jobs")
@@ -224,11 +272,49 @@ async def probe_result(job_id: str, result_id: str, db: DbSession, settings: App
 @router.post("/jobs/{job_id}/apply-preview")
 async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admin: CurrentAdmin):
     job = await db.get(DirectedSearchJob, job_id)
-    result = await db.get(DirectedSearchResult, payload.result_id)
-    if not job or not result or result.job_id != job_id:
-        raise HTTPException(status_code=404, detail="搜索结果不存在")
-    if result.status not in {DirectedSearchResultStatus.verified, DirectedSearchResultStatus.applied} or result.coverage_status != "complete":
+    if not job:
+        raise HTTPException(status_code=404, detail="定向搜索任务不存在")
+    result_ids = _selection_ids(payload)
+    results = await _selected_results(db, job_id, result_ids)
+    if any(result.status == DirectedSearchResultStatus.invalid for result in results):
         raise HTTPException(status_code=409, detail="候选未通过完整性校验，不能应用")
+    if len(results) == 1:
+        result = results[0]
+        coverage = _json(result.coverage_detail, {})
+        complete = (
+            result.status
+            in {DirectedSearchResultStatus.verified, DirectedSearchResultStatus.applied}
+            and result.coverage_status == "complete"
+        )
+        selected_filename = result.filename
+        selected_size = result.file_size
+        selected_specs = _json(result.parsed_specs, {})
+        contributions = {result.id: len(_json(result.episode_map, {}))}
+    else:
+        if job.media_type == MediaType.movie:
+            raise HTTPException(status_code=409, detail="电影资源不能组合多个候选")
+        coverage, assignments = combine_result_coverage(results)
+        complete = bool(coverage.get("expected_total")) and not coverage.get(
+            "missing_total"
+        )
+        selected_filename = f"组合资源（{len(results)} 个分享，{coverage.get('found_total', 0)} 集）"
+        selected_size = sum(
+            int(video.get("size") or 0) for _result, video in assignments.values()
+        )
+        selected_specs = {"resolution": "混合规格", "confidence": "按集择优"}
+        contributions = {
+            result.id: sum(
+                1
+                for assigned_result, _video in assignments.values()
+                if assigned_result.id == result.id
+            )
+            for result in results
+        }
+    if not complete:
+        raise HTTPException(
+            status_code=409,
+            detail="候选组合后仍有缺集，未通过完整性校验",
+        )
     current = None
     if job.media_item_id:
         row = (await db.execute(select(MediaFile).where(MediaFile.media_item_id == job.media_item_id).order_by(MediaFile.created_at).limit(1))).scalar_one_or_none()
@@ -236,29 +322,42 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
             current = {"filename": row.filename, "file_size": row.file_size, "resolution": row.resolution, "hdr": row.hdr_type, "codec": row.codec}
     token = secrets.token_urlsafe(24)
     job.confirmation_token = token
-    job.selected_result_id = result.id
+    job.selected_result_id = result_ids[0] if len(result_ids) == 1 else None
+    job.selected_result_ids = json.dumps(result_ids)
     replacing = job.mode == "upgrade" and bool(job.media_item_id)
     return {
         "confirmation_token": token,
         "current": current,
         "selected": {
-            "filename": result.filename,
-            "file_size": result.file_size,
-            "specs": _json(result.parsed_specs, {}),
+            "filename": selected_filename,
+            "file_size": selected_size,
+            "specs": selected_specs,
         },
+        "source_count": len(results),
+        "sources": [
+            {
+                "id": result.id,
+                "candidate_title": result.candidate_title,
+                "source_channel": result.source_channel,
+                "contributed_episodes": contributions.get(result.id, 0),
+            }
+            for result in results
+        ],
         "old_resources_replaced": replacing,
         "personal_copy_removed": replacing,
         "emby_refresh": "仅刷新受影响条目",
-        "coverage_status": result.coverage_status,
+        "coverage_status": "complete",
+        "coverage_detail": coverage,
     }
 
 
 @router.post("/jobs/{job_id}/apply")
 async def apply_result(job_id: str, payload: ApplyRequest, db: DbSession, settings: AppSettings, admin: CurrentAdmin):
     from internal.discovery.directed_search import apply_directed_search
+    result_ids = _selection_ids(payload)
     await db.commit()
     try:
-        return await apply_directed_search(job_id, payload.result_id, payload.confirmation_token, settings)
+        return await apply_directed_search(job_id, result_ids, payload.confirmation_token, settings)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

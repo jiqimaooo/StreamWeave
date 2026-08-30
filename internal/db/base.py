@@ -155,6 +155,16 @@ async def init_db() -> None:
             )
             await _ensure_columns(
                 conn,
+                "directed_search_jobs",
+                {"selected_result_ids": "TEXT"},
+            )
+            await _ensure_columns(
+                conn,
+                "directed_search_results",
+                {"coverage_detail": "TEXT"},
+            )
+            await _ensure_columns(
+                conn,
                 "media_items",
                 {
                     "tagline": "TEXT",

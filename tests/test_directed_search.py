@@ -21,7 +21,11 @@ from internal.db.models import (
     PersonalCopy,
     TransferJob,
 )
-from internal.discovery.directed_search import parse_specs
+from internal.discovery.directed_search import (
+    build_episode_coverage,
+    parse_specs,
+    recommend_result_combination,
+)
 from internal.discovery.search_index import SearchCandidate
 
 
@@ -32,6 +36,68 @@ def test_filename_specs_are_inference_not_exact_probe():
     assert specs["codec"] == "H.265/HEVC"
     assert specs["source"] == "REMUX"
     assert specs["confidence"] == "文件名推断"
+
+
+def _episode_rows(*episodes: int) -> dict[str, dict]:
+    return {
+        f"1x{episode}": {
+            "fid": f"file-{episode}",
+            "parent_id": "root",
+            "filename": f"测试剧.S01E{episode:02d}.mkv",
+            "relative_path": f"测试剧.S01E{episode:02d}.mkv",
+            "size": episode * 1024,
+        }
+        for episode in episodes
+    }
+
+
+def test_episode_coverage_reports_exact_missing_ranges():
+    episodes = _episode_rows(*(episode for episode in range(1, 239) if episode not in {204, 237, 238}))
+
+    coverage = build_episode_coverage(episodes, {1: 238}, series_status="Returning Series")
+
+    assert coverage["found_total"] == 235
+    assert coverage["expected_total"] == 238
+    assert coverage["missing_total"] == 3
+    assert coverage["missing_ranges"] == ["S01E204", "S01E237–E238"]
+    assert coverage["coverage_percent"] == 98.7
+
+
+def test_partial_results_can_recommend_a_complete_minimal_combination():
+    expected = {1: 5}
+    first_episodes = _episode_rows(1, 2, 4)
+    second_episodes = _episode_rows(3, 5)
+    first = DirectedSearchResult(
+        id="coverage-first",
+        job_id="coverage-job",
+        share_url="https://pan.quark.cn/s/first",
+        candidate_title="测试剧 第一来源",
+        share_file_id="first",
+        filename="测试剧.S01E01.mkv",
+        episode_map=json.dumps(first_episodes),
+        coverage_status="partial",
+        coverage_detail=json.dumps(build_episode_coverage(first_episodes, expected)),
+        status=DirectedSearchResultStatus.unconfirmed,
+    )
+    second = DirectedSearchResult(
+        id="coverage-second",
+        job_id="coverage-job",
+        share_url="https://pan.quark.cn/s/second",
+        candidate_title="测试剧 第二来源",
+        share_file_id="second",
+        filename="测试剧.S01E03.mkv",
+        episode_map=json.dumps(second_episodes),
+        coverage_status="partial",
+        coverage_detail=json.dumps(build_episode_coverage(second_episodes, expected)),
+        status=DirectedSearchResultStatus.unconfirmed,
+    )
+
+    recommendation = recommend_result_combination([first, second])
+
+    assert recommendation is not None
+    assert recommendation["result_ids"] == [first.id, second.id]
+    assert recommendation["coverage_detail"]["found_total"] == 5
+    assert recommendation["coverage_detail"]["missing_total"] == 0
 
 
 @pytest.mark.asyncio
@@ -57,6 +123,54 @@ async def test_incomplete_series_result_cannot_preview(client, auth_headers, ses
     response = await client.post(f"/api/v1/directed-search/jobs/{job.id}/apply-preview", headers=auth_headers, json={"result_id": result.id})
     assert response.status_code == 409
     assert "完整性" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_complete_result_combination_can_preview(client, auth_headers, session):
+    expected = {1: 3}
+    job = DirectedSearchJob(
+        title="组合测试剧",
+        media_type=MediaType.tv,
+        year=2026,
+        mode="new",
+        tmdb_id="12",
+        status=DirectedSearchJobStatus.success,
+        phase="已完成",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    session.add(job)
+    await session.flush()
+    results = []
+    for result_id, episodes in (("combo-a", (1, 2)), ("combo-b", (3,))):
+        episode_map = _episode_rows(*episodes)
+        results.append(
+            DirectedSearchResult(
+                id=result_id,
+                job_id=job.id,
+                share_url=f"https://pan.quark.cn/s/{result_id}",
+                candidate_title=f"组合测试剧 {result_id}",
+                share_file_id=f"file-{episodes[0]}",
+                filename=f"组合测试剧.S01E{episodes[0]:02d}.mkv",
+                episode_map=json.dumps(episode_map),
+                coverage_status="partial",
+                coverage_detail=json.dumps(build_episode_coverage(episode_map, expected)),
+                status=DirectedSearchResultStatus.unconfirmed,
+            )
+        )
+    session.add_all(results)
+    await session.commit()
+
+    response = await client.post(
+        f"/api/v1/directed-search/jobs/{job.id}/apply-preview",
+        headers=auth_headers,
+        json={"result_ids": [result.id for result in results]},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["source_count"] == 2
+    assert response.json()["coverage_detail"]["missing_total"] == 0
+    await session.refresh(job)
+    assert json.loads(job.selected_result_ids) == [result.id for result in results]
 
 
 @pytest.mark.asyncio
@@ -213,38 +327,52 @@ async def test_upgrade_replaces_old_catalog_rows_and_republishes_complete_series
         status=DirectedSearchJobStatus.success,
         phase="已完成",
         confirmation_token="replace-token",
+        selected_result_ids=json.dumps(["replace-result-one", "replace-result-two"]),
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
     )
-    result = DirectedSearchResult(
-        id="replace-result",
+    first_episode_map = _episode_rows(1)
+    second_episode_map = _episode_rows(2)
+    first_episode_map["1x1"].update(
+        filename="替换测试剧.S01E01.2160p.mkv",
+        relative_path="替换测试剧.S01E01.2160p.mkv",
+        fid="new-first",
+        size=1,
+    )
+    second_episode_map["1x2"].update(
+        filename="替换测试剧.S01E02.2160p.mkv",
+        relative_path="替换测试剧.S01E02.2160p.mkv",
+        fid="new-second",
+        size=1,
+    )
+    result_one = DirectedSearchResult(
+        id="replace-result-one",
         job_id=job.id,
-        share_url="https://pan.quark.cn/s/new",
-        share_id="new-share",
+        share_url="https://pan.quark.cn/s/new-one",
+        share_id="new-share-one",
         share_file_id="new-first",
         share_parent_id="new-parent",
         candidate_title=item.title,
         filename="替换测试剧.S01E01.2160p.mkv",
         parsed_specs=json.dumps({"resolution": "2160p / 4K"}),
-        episode_map=json.dumps(
-            {
-                "1x1": {
-                    "fid": "new-first",
-                    "parent_id": "new-parent",
-                    "filename": "替换测试剧.S01E01.2160p.mkv",
-                    "relative_path": "替换测试剧.S01E01.2160p.mkv",
-                    "size": 1,
-                },
-                "1x2": {
-                    "fid": "new-second",
-                    "parent_id": "new-parent",
-                    "filename": "替换测试剧.S01E02.2160p.mkv",
-                    "relative_path": "替换测试剧.S01E02.2160p.mkv",
-                    "size": 1,
-                },
-            }
-        ),
-        coverage_status="complete",
-        status=DirectedSearchResultStatus.verified,
+        episode_map=json.dumps(first_episode_map),
+        coverage_status="partial",
+        coverage_detail=json.dumps(build_episode_coverage(first_episode_map, {1: 2})),
+        status=DirectedSearchResultStatus.unconfirmed,
+    )
+    result_two = DirectedSearchResult(
+        id="replace-result-two",
+        job_id=job.id,
+        share_url="https://pan.quark.cn/s/new-two",
+        share_id="new-share-two",
+        share_file_id="new-second",
+        share_parent_id="new-parent",
+        candidate_title=item.title,
+        filename="替换测试剧.S01E02.2160p.mkv",
+        parsed_specs=json.dumps({"resolution": "2160p / 4K"}),
+        episode_map=json.dumps(second_episode_map),
+        coverage_status="partial",
+        coverage_detail=json.dumps(build_episode_coverage(second_episode_map, {1: 2})),
+        status=DirectedSearchResultStatus.unconfirmed,
     )
     session.add_all(
         [
@@ -255,7 +383,8 @@ async def test_upgrade_replaces_old_catalog_rows_and_republishes_complete_series
             old_copy,
             old_transfer,
             job,
-            result,
+            result_one,
+            result_two,
         ]
     )
     await session.commit()
@@ -287,7 +416,7 @@ async def test_upgrade_replaces_old_catalog_rows_and_republishes_complete_series
     monkeypatch.setattr(catalog_generator, "CatalogGenerator", FakeGenerator)
 
     applied = await directed_search.apply_directed_search(
-        job.id, result.id, "replace-token", get_settings()
+        job.id, [result_one.id, result_two.id], "replace-token", get_settings()
     )
     assert applied["generated"] == 2
 
@@ -316,4 +445,5 @@ async def test_upgrade_replaces_old_catalog_rows_and_republishes_complete_series
         refreshed_item = await verify.get(MediaItem, item.id)
         assert refreshed_item is not None
         assert json.loads(refreshed_item.extra_meta)["publishable"] is True
-        assert (await verify.get(DirectedSearchResult, result.id)).status == DirectedSearchResultStatus.applied
+        assert (await verify.get(DirectedSearchResult, result_one.id)).status == DirectedSearchResultStatus.applied
+        assert (await verify.get(DirectedSearchResult, result_two.id)).status == DirectedSearchResultStatus.applied
