@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import asyncio
+from itertools import combinations
 from itertools import zip_longest
 from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
@@ -101,19 +102,265 @@ def _score_specs(specs: dict[str, Any], size: int | None) -> int:
 
 
 def _episode_map(videos: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return _episode_inventory(videos)[0]
+
+
+def _episode_inventory(
+    videos: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
     result: dict[str, dict[str, Any]] = {}
+    duplicates: set[str] = set()
+    unrecognized: list[str] = []
     for video in videos:
         name = str(video.get("file_name") or video.get("name") or "")
-        season, episode = episode_numbers(str(video.get("relative_path") or name), 0)
+        path = str(video.get("relative_path") or name)
+        season, episode = episode_numbers(path, 0)
         if episode > 0:
-            result[f"{season}x{episode}"] = {
+            key = f"{season}x{episode}"
+            value = {
                 "filename": name,
                 "fid": str(video.get("fid") or ""),
                 "parent_id": video.get("parent_id"),
                 "relative_path": video.get("relative_path"),
                 "size": video.get("size"),
             }
-    return result
+            current = result.get(key)
+            if current is not None:
+                duplicates.add(key)
+                if int(current.get("size") or 0) >= int(value.get("size") or 0):
+                    continue
+            result[key] = value
+        elif path:
+            unrecognized.append(path)
+    return result, sorted(duplicates, key=_episode_sort_key), unrecognized
+
+
+def _episode_sort_key(value: str) -> tuple[int, int]:
+    try:
+        season, episode = value.split("x", 1)
+        return int(season), int(episode)
+    except (AttributeError, TypeError, ValueError):
+        return (0, 0)
+
+
+def _expected_episode_keys(expected: dict[int, int] | dict[str, int]) -> set[str]:
+    return {
+        f"{int(season)}x{episode}"
+        for season, count in expected.items()
+        for episode in range(1, int(count) + 1)
+        if int(season) > 0 and int(count) > 0
+    }
+
+
+def _format_episode_ranges(keys: set[str] | list[str]) -> list[str]:
+    grouped: dict[int, list[int]] = {}
+    for key in keys:
+        season, episode = _episode_sort_key(key)
+        if season > 0 and episode > 0:
+            grouped.setdefault(season, []).append(episode)
+    ranges: list[str] = []
+    for season in sorted(grouped):
+        episodes = sorted(set(grouped[season]))
+        start = previous = episodes[0]
+        for episode in [*episodes[1:], -1]:
+            if episode == previous + 1:
+                previous = episode
+                continue
+            prefix = f"S{season:02d}E"
+            ranges.append(
+                f"{prefix}{start:02d}"
+                if start == previous
+                else f"{prefix}{start:02d}–E{previous:02d}"
+            )
+            start = previous = episode
+    return ranges
+
+
+def build_episode_coverage(
+    episodes: dict[str, dict[str, Any]],
+    expected: dict[int, int] | dict[str, int],
+    *,
+    duplicate_keys: list[str] | None = None,
+    unrecognized_files: list[str] | None = None,
+    series_status: str | None = None,
+) -> dict[str, Any]:
+    normalized_expected = {
+        str(int(season)): int(count)
+        for season, count in expected.items()
+        if int(season) > 0 and int(count) > 0
+    }
+    expected_keys = _expected_episode_keys(normalized_expected)
+    found_keys = set(episodes)
+    covered_keys = found_keys & expected_keys
+    missing_keys = expected_keys - found_keys
+    extra_keys = found_keys - expected_keys if expected_keys else set()
+    expected_total = len(expected_keys)
+    found_total = len(covered_keys) if expected_keys else len(found_keys)
+    missing_by_season: dict[str, list[int]] = {}
+    found_by_season: dict[str, int] = {}
+    for key in sorted(missing_keys, key=_episode_sort_key):
+        season, episode = _episode_sort_key(key)
+        missing_by_season.setdefault(str(season), []).append(episode)
+    for key in sorted(covered_keys, key=_episode_sort_key):
+        season, _ = _episode_sort_key(key)
+        found_by_season[str(season)] = found_by_season.get(str(season), 0) + 1
+    return {
+        "basis": "latest_aired",
+        "metadata_source": "TMDB",
+        "series_status": series_status,
+        "numbering": "seasonal",
+        "expected_total": expected_total,
+        "found_total": found_total,
+        "recognized_total": len(found_keys),
+        "missing_total": len(missing_keys),
+        "coverage_percent": round(found_total * 100 / expected_total, 1)
+        if expected_total
+        else 0,
+        "expected_by_season": normalized_expected,
+        "found_by_season": found_by_season,
+        "missing_by_season": missing_by_season,
+        "missing_ranges": _format_episode_ranges(missing_keys),
+        "extra_ranges": _format_episode_ranges(extra_keys),
+        "duplicate_ranges": _format_episode_ranges(duplicate_keys or []),
+        "unrecognized_count": len(unrecognized_files or []),
+        "unrecognized_files": list(unrecognized_files or [])[:20],
+    }
+
+
+def _coverage_json(result: DirectedSearchResult) -> dict[str, Any]:
+    return _json_object(result.coverage_detail)
+
+
+def combine_result_coverage(
+    results: list[DirectedSearchResult],
+) -> tuple[dict[str, Any], dict[str, tuple[DirectedSearchResult, dict[str, Any]]]]:
+    """Return union coverage and the best selected source for every episode."""
+    expected: dict[str, int] = {}
+    assignments: dict[str, tuple[DirectedSearchResult, dict[str, Any]]] = {}
+    for result in results:
+        detail = _coverage_json(result)
+        candidate_expected = detail.get("expected_by_season") or {}
+        if not expected and isinstance(candidate_expected, dict):
+            expected = {
+                str(season): int(count)
+                for season, count in candidate_expected.items()
+                if int(count or 0) > 0
+            }
+        specs = _json_object(result.parsed_specs)
+        result_score = int(specs.get("sort_score") or 0)
+        for key, video in _json_object(result.episode_map).items():
+            current = assignments.get(key)
+            score = (result_score, int(video.get("size") or 0))
+            if current is None:
+                assignments[key] = (result, video)
+                continue
+            current_specs = _json_object(current[0].parsed_specs)
+            current_score = (
+                int(current_specs.get("sort_score") or 0),
+                int(current[1].get("size") or 0),
+            )
+            if score > current_score:
+                assignments[key] = (result, video)
+    merged = {key: video for key, (_, video) in assignments.items()}
+    status = next(
+        (
+            _coverage_json(result).get("series_status")
+            for result in results
+            if _coverage_json(result).get("series_status")
+        ),
+        None,
+    )
+    return build_episode_coverage(merged, expected, series_status=status), assignments
+
+
+def recommend_result_combination(
+    results: list[DirectedSearchResult],
+) -> dict[str, Any] | None:
+    """Find the smallest set of partial candidates whose union is complete."""
+    eligible = [
+        result
+        for result in results
+        if result.status
+        in {
+            DirectedSearchResultStatus.unconfirmed,
+            DirectedSearchResultStatus.verified,
+        }
+        and _json_object(result.episode_map)
+        and (_coverage_json(result).get("expected_by_season") or {})
+    ]
+    if len(eligible) < 2 or any(
+        result.coverage_status == "complete" for result in eligible
+    ):
+        return None
+    expected = _expected_episode_keys(
+        _coverage_json(eligible[0]).get("expected_by_season") or {}
+    )
+    if not expected:
+        return None
+    key_indexes = {key: index for index, key in enumerate(sorted(expected))}
+    full_mask = (1 << len(key_indexes)) - 1
+    masks: dict[str, int] = {}
+    for result in eligible:
+        mask = 0
+        for key in set(_json_object(result.episode_map)) & expected:
+            mask |= 1 << key_indexes[key]
+        masks[result.id] = mask
+    for size in range(2, len(eligible) + 1):
+        complete_sets: list[
+            tuple[tuple[int, int, int, int], tuple[DirectedSearchResult, ...]]
+        ] = []
+        for selected in combinations(eligible, size):
+            union = 0
+            for result in selected:
+                union |= masks[result.id]
+            if union != full_mask:
+                continue
+            found_total = sum(
+                int(_coverage_json(result).get("found_total") or 0)
+                for result in selected
+            )
+            unrecognized = sum(
+                int(_coverage_json(result).get("unrecognized_count") or 0)
+                for result in selected
+            )
+            quality = sum(
+                int(_json_object(result.parsed_specs).get("sort_score") or 0)
+                for result in selected
+            )
+            total_size = sum(int(result.file_size or 0) for result in selected)
+            complete_sets.append(
+                ((found_total, -unrecognized, quality, total_size), selected)
+            )
+        if complete_sets:
+            selected = max(complete_sets, key=lambda row: row[0])[1]
+            detail, assignments = combine_result_coverage(list(selected))
+            used_result_ids = {
+                result.id for result, _video in assignments.values()
+            }
+            selected = tuple(row for row in selected if row.id in used_result_ids)
+            return {
+                "result_ids": [result.id for result in selected],
+                "source_count": len(selected),
+                "coverage_status": "complete",
+                "coverage_detail": detail,
+                "sources": [
+                    {
+                        "id": result.id,
+                        "candidate_title": result.candidate_title,
+                        "source_channel": result.source_channel,
+                        "share_label": urlsplit(result.share_url).path.rsplit("/", 1)[-1][
+                            :8
+                        ],
+                        "contributed_episodes": sum(
+                            1
+                            for assigned_result, _video in assignments.values()
+                            if assigned_result.id == result.id
+                        ),
+                    }
+                    for result in selected
+                ],
+            }
+    return None
 
 
 async def _anime_matches(client: TMDBClient, settings: Settings, title: str) -> list[dict[str, Any]]:
@@ -262,12 +509,19 @@ async def run_directed_search_job(job_id: str, settings: Settings) -> None:
                         years = extract_years(candidate.title, *(video.get("relative_path") for video in safe_videos))
                         if not any(alias in searchable for alias in aliases) or (job.year and years and job.year not in years):
                             return [], None
-                        episodes = _episode_map(safe_videos)
-                        complete = not expected or all(f"{season}x{episode}" in episodes for season, count in expected.items() for episode in range(1, count + 1))
+                        episodes, duplicates, unrecognized = _episode_inventory(safe_videos)
+                        coverage = build_episode_coverage(
+                            episodes,
+                            expected,
+                            duplicate_keys=duplicates,
+                            unrecognized_files=unrecognized,
+                            series_status=str(details.get("status") or "") or None,
+                        )
+                        complete = bool(coverage["expected_total"]) and not coverage["missing_total"]
                         if episodes:
-                            video = safe_videos[0]
+                            video = max(safe_videos, key=adapter.video_quality_score)
                             specs = parse_specs(video.get("file_name") or "", video.get("relative_path") or "", video.get("size"))
-                            rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(video.get("file_name"), 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": float(len(aliases)), "episode_map": json.dumps(episodes, ensure_ascii=False), "coverage_status": "complete" if complete else "partial", "status": DirectedSearchResultStatus.verified if complete else DirectedSearchResultStatus.unconfirmed})
+                            rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(video.get("file_name"), 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": float(len(aliases)), "episode_map": json.dumps(episodes, ensure_ascii=False), "coverage_status": "complete" if complete else "partial" if coverage["expected_total"] else "unknown", "coverage_detail": json.dumps(coverage, ensure_ascii=False), "status": DirectedSearchResultStatus.verified if complete else DirectedSearchResultStatus.unconfirmed})
                     return rows, None
                 except Exception as exc:  # one bad share must not abort other candidates
                     logger.warning("directed search candidate failed url=%s error=%s", candidate.share_url, exc)
@@ -367,8 +621,13 @@ async def _refresh_publishable_state(
     await session.flush()
 
 
-async def apply_directed_search(job_id: str, result_id: str, token: str, settings: Settings) -> dict[str, Any]:
-    """Apply one verified result, replacing old catalog sources on upgrades."""
+async def apply_directed_search(
+    job_id: str,
+    result_ids: str | list[str],
+    token: str,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Apply one complete result or a complete union of partial results."""
     from internal.catalog.quark_expand import ExpandResult, materialize_verified_share
     from internal.db.base import get_session_factory
     from internal.discovery.tmdb import apply_tmdb_details, hydrate_tmdb_metadata
@@ -378,13 +637,48 @@ async def apply_directed_search(job_id: str, result_id: str, token: str, setting
     factory = get_session_factory()
     async with factory() as session:
         job = await session.get(DirectedSearchJob, job_id)
-        result = await session.get(DirectedSearchResult, result_id)
-        if not job or not result or result.job_id != job_id:
+        requested_ids = list(
+            dict.fromkeys([result_ids] if isinstance(result_ids, str) else result_ids)
+        )
+        rows = list(
+            (
+                await session.execute(
+                    select(DirectedSearchResult).where(
+                        DirectedSearchResult.job_id == job_id,
+                        DirectedSearchResult.id.in_(requested_ids),
+                    )
+                )
+            ).scalars()
+        )
+        by_id = {row.id: row for row in rows}
+        if not job or not requested_ids or len(by_id) != len(requested_ids):
             raise ValueError("搜索结果不存在")
+        results = [by_id[result_id] for result_id in requested_ids]
         if job.confirmation_token != token:
             raise ValueError("确认凭证无效或已过期")
-        if result.status not in {DirectedSearchResultStatus.verified, DirectedSearchResultStatus.applied} or result.coverage_status != "complete":
-            raise ValueError("该候选尚未通过完整性验证")
+        preview_ids = json.loads(job.selected_result_ids or "[]")
+        if preview_ids and preview_ids != requested_ids:
+            raise ValueError("搜索结果与预览确认内容不一致")
+        if any(result.status == DirectedSearchResultStatus.invalid for result in results):
+            raise ValueError("候选中包含已失效资源")
+        if job.media_type == MediaType.movie:
+            if len(results) != 1 or results[0].coverage_status != "complete":
+                raise ValueError("电影只能应用一个已验证候选")
+        elif len(results) == 1:
+            result = results[0]
+            if (
+                result.status
+                not in {
+                    DirectedSearchResultStatus.verified,
+                    DirectedSearchResultStatus.applied,
+                }
+                or result.coverage_status != "complete"
+            ):
+                raise ValueError("该候选尚未通过完整性验证")
+        else:
+            coverage, _assignments = combine_result_coverage(results)
+            if not coverage.get("expected_total") or coverage.get("missing_total"):
+                raise ValueError("候选组合后仍有缺集")
         adapter = get_quark_adapter(settings)
         if not isinstance(adapter, DirectQuarkAdapter):
             raise ValueError("当前夸克适配器不支持入库")
@@ -413,48 +707,107 @@ async def apply_directed_search(job_id: str, result_id: str, token: str, setting
             ).scalars().all()
             for old_source in old_sources:
                 old_source.priority = max(100, old_source.priority)
-        existing_source = next(
-            (
-                row
-                for row in old_sources
-                if row.share_url == result.share_url
-                and row.share_file_id == result.share_file_id
-            ),
-            None,
-        )
-        specs = _json_object(result.parsed_specs)
-        if existing_source:
-            existing_source.priority = 0
-            existing_source.status = SourceStatus.available
-            placeholder = await session.get(MediaFile, existing_source.media_file_id)
-            assert placeholder is not None
-            placeholder.filename = result.filename
-            placeholder.file_size = result.file_size
-            placeholder.resolution = specs.get("resolution")
-            placeholder.codec = specs.get("codec")
-            placeholder.hdr_type = specs.get("hdr")
-            source = existing_source
+
+        videos_by_result: dict[str, list[dict[str, Any]]] = {}
+        if job.media_type == MediaType.movie:
+            result = results[0]
+            videos_by_result[result.id] = [
+                {
+                    "fid": result.share_file_id,
+                    "parent_id": result.share_parent_id,
+                    "file_name": result.filename,
+                    "relative_path": result.relative_path or result.filename,
+                    "size": result.file_size,
+                }
+            ]
+        elif len(results) == 1:
+            videos_by_result[results[0].id] = [
+                {
+                    "fid": value.get("fid"),
+                    "parent_id": value.get("parent_id"),
+                    "file_name": value.get("filename"),
+                    "relative_path": value.get("relative_path")
+                    or value.get("filename"),
+                    "size": value.get("size"),
+                }
+                for value in _json_object(results[0].episode_map).values()
+            ]
         else:
-            placeholder = MediaFile(media_item_id=item.id, filename=result.filename, file_size=result.file_size, resolution=specs.get("resolution"), codec=specs.get("codec"), hdr_type=specs.get("hdr"))
+            _coverage, assignments = combine_result_coverage(results)
+            for key in sorted(assignments, key=_episode_sort_key):
+                result, value = assignments[key]
+                videos_by_result.setdefault(result.id, []).append(
+                    {
+                        "fid": value.get("fid"),
+                        "parent_id": value.get("parent_id"),
+                        "file_name": value.get("filename"),
+                        "relative_path": value.get("relative_path")
+                        or value.get("filename"),
+                        "size": value.get("size"),
+                    }
+                )
+
+        for result in results:
+            videos = videos_by_result.get(result.id) or []
+            if not videos:
+                continue
+            representative = max(videos, key=adapter.video_quality_score)
+            existing_source = next(
+                (
+                    row
+                    for row in old_sources
+                    if row.share_url == result.share_url
+                    and row.share_file_id == representative.get("fid")
+                ),
+                None,
+            )
+            specs = _json_object(result.parsed_specs)
+            if existing_source:
+                existing_source.priority = 0
+                existing_source.status = SourceStatus.available
+                placeholder = await session.get(
+                    MediaFile, existing_source.media_file_id
+                )
+                assert placeholder is not None
+                placeholder.filename = str(representative.get("file_name") or result.filename)
+                placeholder.file_size = representative.get("size")
+                placeholder.resolution = specs.get("resolution")
+                placeholder.codec = specs.get("codec")
+                placeholder.hdr_type = specs.get("hdr")
+                continue
+            placeholder = MediaFile(
+                media_item_id=item.id,
+                filename=str(representative.get("file_name") or result.filename),
+                file_size=representative.get("size"),
+                resolution=specs.get("resolution"),
+                codec=specs.get("codec"),
+                hdr_type=specs.get("hdr"),
+            )
             session.add(placeholder)
             await session.flush()
-            source = MediaSource(media_file_id=placeholder.id, provider="quark", source_channel=result.source_channel, share_url=result.share_url, share_id=result.share_id or _share_id(result.share_url), share_file_id=result.share_file_id, share_parent_id=result.share_parent_id, priority=0, status=SourceStatus.available)
+            source = MediaSource(
+                media_file_id=placeholder.id,
+                provider="quark",
+                source_channel=result.source_channel,
+                share_url=result.share_url,
+                share_id=result.share_id or _share_id(result.share_url),
+                share_file_id=str(representative.get("fid") or ""),
+                share_parent_id=representative.get("parent_id"),
+                priority=0,
+                status=SourceStatus.available,
+            )
             session.add(source)
             await session.flush()
-        if item.media_type == MediaType.movie:
-            videos = [{"fid": result.share_file_id, "parent_id": result.share_parent_id, "file_name": result.filename, "relative_path": result.relative_path or result.filename, "size": result.file_size}]
-        else:
-            videos = [
-                {"fid": value.get("fid"), "parent_id": value.get("parent_id"), "file_name": value.get("filename"), "relative_path": value.get("relative_path") or value.get("filename"), "size": value.get("size")}
-                for value in _json_object(result.episode_map).values()
-            ]
-        if not existing_source:
-            await materialize_verified_share(session, adapter, item, placeholder, source, videos, ExpandResult())
+            await materialize_verified_share(
+                session, adapter, item, placeholder, source, videos, ExpandResult()
+            )
         await _refresh_publishable_state(session, item)
-        result.status = DirectedSearchResultStatus.applied
+        for result in results:
+            result.status = DirectedSearchResultStatus.applied
         job.status = DirectedSearchJobStatus.success
         job.phase = "已应用"
         job.confirmation_token = None
+        job.selected_result_ids = None
         await session.commit()
         generated = await CatalogGenerator(session, settings).generate_all(item_ids={item.id})
         if replaced_file_ids:

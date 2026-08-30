@@ -27,9 +27,11 @@ import { api } from "../lib/api";
 
 type MediaType = "movie" | "tv" | "anime";
 type Specs = { resolution?: string; hdr?: string; codec?: string; source?: string; confidence?: string; audio?: string[]; subtitles?: string[] };
-type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string; width?: number | null; height?: number | null; codec?: string | null; duration?: number | null }; semantic_score: number; episode_map: Record<string, string>; coverage_status: string; status: string; last_error: string | null };
-type Job = { id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[] };
-type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string };
+type CoverageDetail = { basis?: string; metadata_source?: string; expected_total?: number; found_total?: number; recognized_total?: number; missing_total?: number; coverage_percent?: number; expected_by_season?: Record<string, number>; found_by_season?: Record<string, number>; missing_ranges?: string[]; extra_ranges?: string[]; duplicate_ranges?: string[]; unrecognized_count?: number; unrecognized_files?: string[] };
+type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string; width?: number | null; height?: number | null; codec?: string | null; duration?: number | null }; semantic_score: number; episode_map: Record<string, Record<string, unknown>>; coverage_status: string; coverage_detail: CoverageDetail; status: string; last_error: string | null };
+type Combination = { result_ids: string[]; source_count: number; coverage_status: string; coverage_detail: CoverageDetail; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; share_label: string; contributed_episodes: number }> };
+type Job = { id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[]; recommended_combination: Combination | null };
+type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; source_count: number; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; contributed_episodes: number }>; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string; coverage_detail: CoverageDetail };
 
 const formatSize = (value: number | null) => value ? `${(value / 1024 ** 3).toFixed(value >= 10 * 1024 ** 3 ? 1 : 2)} GB` : "未知";
 const labels: Record<MediaType, string> = { movie: "电影", tv: "电视剧", anime: "动漫" };
@@ -62,12 +64,17 @@ function probeSummary(data: Result["probe_data"]) {
   return parts.join(" · ");
 }
 
+function coverageLabel(coverage: CoverageDetail) {
+  if (!coverage.expected_total) return "集数待确认";
+  return `${coverage.found_total || 0}/${coverage.expected_total} 集`;
+}
+
 export default function DirectedSearchPage() {
   const client = useQueryClient();
   const [jobId, setJobId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [year, setYear] = useState("");
-  const [preview, setPreview] = useState<{ data: Preview; resultId: string } | null>(null);
+  const [preview, setPreview] = useState<{ data: Preview; resultIds: string[] } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const job = useQuery({ queryKey: ["directed-search-job", jobId], enabled: Boolean(jobId), queryFn: () => api<Job>(`/api/v1/directed-search/jobs/${jobId}`), refetchInterval: (q) => ["queued", "running"].includes((q.state.data as Job | undefined)?.status || "") ? 1500 : false });
@@ -81,8 +88,8 @@ export default function DirectedSearchPage() {
   });
   const selectMedia = useMutation({ mutationFn: (candidate: Record<string, unknown>) => api(`/api/v1/directed-search/jobs/${jobId}/select-media`, { method: "POST", body: JSON.stringify({ tmdb_id: String(candidate.id), media_type: isMediaType(candidate.media_type) ? candidate.media_type : null }) }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }) });
   const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => setNotice((error as Error).message) });
-  const loadPreview = useMutation({ mutationFn: (resultId: string) => api<Preview>(`/api/v1/directed-search/jobs/${jobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_id: resultId }) }).then((data) => ({ data, resultId })), onSuccess: setPreview, onError: (error) => setNotice((error as Error).message) });
-  const apply = useMutation({ mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_id: preview?.resultId, confirmation_token: preview?.data.confirmation_token }) }), onSuccess: () => { setPreview(null); setNotice("资源已应用，媒体库已按当前结果增量刷新。"); client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); }, onError: (error) => setNotice((error as Error).message) });
+  const loadPreview = useMutation({ mutationFn: (resultIds: string[]) => api<Preview>(`/api/v1/directed-search/jobs/${jobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_ids: resultIds }) }).then((data) => ({ data, resultIds })), onSuccess: setPreview, onError: (error) => setNotice((error as Error).message) });
+  const apply = useMutation({ mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_ids: preview?.resultIds, confirmation_token: preview?.data.confirmation_token }) }), onSuccess: () => { setPreview(null); setNotice("资源已应用，媒体库已按当前结果增量刷新。"); client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); }, onError: (error) => setNotice((error as Error).message) });
 
   const submit = (event: FormEvent) => { event.preventDefault(); if (!title.trim()) return; create.mutate(); };
 
@@ -202,6 +209,33 @@ export default function DirectedSearchPage() {
             </Card>
           )}
 
+          {job.data.recommended_combination && (
+            <div className="sw-card border-positive/30 bg-positive-soft/30 px-4 py-4 sm:px-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-ink">
+                    <CheckCircleIcon className="size-4 text-positive" />
+                    已找到可补齐的组合方案
+                  </div>
+                  <p className="mt-1 text-xs leading-5 text-ink-soft">
+                    单个分享都有缺集，但组合 {job.data.recommended_combination.source_count} 个分享后可覆盖 {coverageLabel(job.data.recommended_combination.coverage_detail)}。
+                  </p>
+                </div>
+                <Button size="sm" onClick={() => loadPreview.mutate(job.data!.recommended_combination!.result_ids)}>
+                  查看组合变更
+                </Button>
+              </div>
+              <div className="mt-3 grid gap-2 md:grid-cols-2">
+                {job.data.recommended_combination.sources.map((source) => (
+                  <div key={source.id} className="rounded-field border border-line bg-surface/70 px-3 py-2 text-xs text-ink-soft">
+                    <div className="truncate font-medium text-ink" title={source.candidate_title}>{source.candidate_title}</div>
+                    <div className="mt-0.5 text-2xs text-ink-faint">{source.source_channel || "本地索引"} · 分享 {source.share_label} · 贡献 {source.contributed_episodes} 集</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {job.data.results.length > 0 && (
             <div className="grid gap-3 lg:grid-cols-2">
               {job.data.results.map((row) => {
@@ -212,13 +246,13 @@ export default function DirectedSearchPage() {
                 <article key={row.id} className="sw-card sw-card-interactive flex flex-col overflow-hidden">
                   <div className="flex items-start justify-between gap-3 px-4 pb-3 pt-4">
                     <div className="min-w-0">
-                      <div className="truncate text-sm font-medium text-ink" title={row.filename}>{row.filename}</div>
+                      <div className="truncate text-sm font-medium text-ink" title={row.candidate_title}>{row.candidate_title}</div>
                       <div className="mt-1 truncate text-2xs text-ink-faint">
-                        {row.source_channel || "本地索引"} · 分享 {row.share_label} · {row.relative_path || "根目录"}
+                        {row.source_channel || "本地索引"} · 分享 {row.share_label} · {row.filename}
                       </div>
                     </div>
                     <Badge tone={row.coverage_status === "complete" ? "success" : "warning"} dot>
-                      {row.coverage_status === "complete" ? "完整" : "缺集"}
+                      {row.coverage_status === "complete" ? "完整" : row.coverage_detail.missing_total ? `缺 ${row.coverage_detail.missing_total} 集` : "集数待确认"}
                     </Badge>
                   </div>
 
@@ -235,6 +269,35 @@ export default function DirectedSearchPage() {
                     {probeBadge && <Badge tone={probeBadge.tone} dot>{probeBadge.label}</Badge>}
                   </div>
 
+                  {row.coverage_detail.expected_total ? (
+                    <div className="mx-4 mt-3 rounded-field border border-line bg-fill/55 px-3 py-2.5">
+                      <div className="flex items-center justify-between gap-3 text-2xs">
+                        <span className="text-ink-soft">已覆盖 {coverageLabel(row.coverage_detail)}</span>
+                        <span className="sw-num font-semibold text-ink">{row.coverage_detail.coverage_percent || 0}%</span>
+                      </div>
+                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-fill-strong">
+                        <div className={`h-full rounded-full ${row.coverage_status === "complete" ? "bg-positive" : "bg-caution"}`} style={{ width: `${Math.min(100, row.coverage_detail.coverage_percent || 0)}%` }} />
+                      </div>
+                      {row.coverage_detail.missing_ranges && row.coverage_detail.missing_ranges.length > 0 && (
+                        <details className="mt-2 text-2xs text-caution-ink">
+                          <summary className="cursor-pointer select-none font-medium">查看缺集明细</summary>
+                          <p className="mt-1.5 break-words leading-5">{row.coverage_detail.missing_ranges.join("、")}</p>
+                        </details>
+                      )}
+                      {(row.coverage_detail.extra_ranges?.length || row.coverage_detail.duplicate_ranges?.length || row.coverage_detail.unrecognized_count) ? (
+                        <p className="mt-2 text-2xs leading-5 text-ink-faint">
+                          {row.coverage_detail.extra_ranges?.length ? `超出已播 ${row.coverage_detail.extra_ranges.join("、")}` : ""}
+                          {row.coverage_detail.extra_ranges?.length && (row.coverage_detail.duplicate_ranges?.length || row.coverage_detail.unrecognized_count) ? " · " : ""}
+                          {row.coverage_detail.duplicate_ranges?.length ? `重复编号 ${row.coverage_detail.duplicate_ranges.join("、")}` : ""}
+                          {row.coverage_detail.duplicate_ranges?.length && row.coverage_detail.unrecognized_count ? " · " : ""}
+                          {row.coverage_detail.unrecognized_count ? `${row.coverage_detail.unrecognized_count} 个文件无法识别集数` : ""}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : Object.keys(row.episode_map).length > 0 ? (
+                    <p className="mx-4 mt-3 rounded-field bg-caution-soft/60 px-3 py-2 text-2xs text-caution-ink">已识别 {Object.keys(row.episode_map).length} 集，但元数据没有给出可靠的已播集数，暂不允许入库。</p>
+                  ) : null}
+
                   <div className="mt-3.5 flex items-center gap-3 px-4">
                     <div className="min-w-0 flex-1">
                       <div className="mb-1 flex items-baseline justify-between text-2xs">
@@ -250,7 +313,7 @@ export default function DirectedSearchPage() {
                     </div>
                     {Object.keys(row.episode_map).length > 0 && (
                       <span className="shrink-0 self-end text-2xs text-ink-faint">
-                        已识别 {Object.keys(row.episode_map).length} 集
+                        {coverageLabel(row.coverage_detail)}
                       </span>
                     )}
                   </div>
@@ -282,10 +345,10 @@ export default function DirectedSearchPage() {
                     </Button>
                     <Button
                       size="sm"
-                      onClick={() => loadPreview.mutate(row.id)}
+                      onClick={() => loadPreview.mutate([row.id])}
                       disabled={row.status !== "verified" || row.coverage_status !== "complete"}
                     >
-                      查看变更
+                      {row.coverage_status === "complete" ? "查看变更" : "需组合补齐"}
                     </Button>
                   </div>
                 </article>
@@ -343,6 +406,14 @@ export default function DirectedSearchPage() {
                 <Badge tone="accent">{preview.data.selected.specs.codec || "未知"}</Badge>
                 <Badge tone="accent">{formatSize(preview.data.selected.file_size)}</Badge>
               </div>
+              {preview.data.source_count > 1 && (
+                <div className="mt-3 border-t border-accent-line pt-2.5 text-xs text-ink-soft">
+                  <div className="font-medium text-ink">组合来源</div>
+                  {preview.data.sources.map((source) => (
+                    <div key={source.id} className="mt-1 truncate">{source.source_channel || "本地索引"} · 贡献 {source.contributed_episodes} 集 · {source.candidate_title}</div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <ul className="space-y-2 pt-1 text-xs leading-5 text-ink-soft">
