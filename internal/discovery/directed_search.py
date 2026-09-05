@@ -17,8 +17,9 @@ from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
@@ -30,7 +31,9 @@ from internal.db.models import (
     DirectedSearchJobStatus,
     DirectedSearchResult,
     DirectedSearchResultStatus,
+    CopyStatus,
     ItemStatus,
+    MediaEpisode,
     MediaFile,
     MediaItem,
     MediaSource,
@@ -463,6 +466,19 @@ async def run_directed_search_job(job_id: str, settings: Settings) -> None:
         if details is None:
             await session.commit()
             return
+        target_episode = None
+        target_key = None
+        if job.scope == "episode":
+            target_episode = await session.get(MediaEpisode, job.target_episode_id)
+            if target_episode is None or target_episode.media_item_id != job.media_item_id:
+                job.status = DirectedSearchJobStatus.failed
+                job.phase = "目标剧集无效"
+                job.error = "所选单集已经不存在，请重新选择"
+                await session.commit()
+                return
+            target_key = (
+                f"{target_episode.season_number}x{target_episode.episode_number}"
+            )
         job.status = DirectedSearchJobStatus.running
         job.phase = "正在查询本地索引"
         job.completed = 0
@@ -510,18 +526,57 @@ async def run_directed_search_job(job_id: str, settings: Settings) -> None:
                         if not any(alias in searchable for alias in aliases) or (job.year and years and job.year not in years):
                             return [], None
                         episodes, duplicates, unrecognized = _episode_inventory(safe_videos)
-                        coverage = build_episode_coverage(
-                            episodes,
-                            expected,
-                            duplicate_keys=duplicates,
-                            unrecognized_files=unrecognized,
-                            series_status=str(details.get("status") or "") or None,
-                        )
-                        complete = bool(coverage["expected_total"]) and not coverage["missing_total"]
+                        if target_key:
+                            target_video = episodes.get(target_key)
+                            if target_video is None:
+                                return [], None
+                            episodes = {target_key: target_video}
+                            coverage = {
+                                "basis": "selected_episode",
+                                "metadata_source": "TMDB",
+                                "series_status": str(details.get("status") or "") or None,
+                                "numbering": "seasonal",
+                                "expected_total": 1,
+                                "found_total": 1,
+                                "recognized_total": 1,
+                                "missing_total": 0,
+                                "coverage_percent": 100,
+                                "expected_by_season": {
+                                    str(target_episode.season_number): 1
+                                },
+                                "found_by_season": {
+                                    str(target_episode.season_number): 1
+                                },
+                                "missing_by_season": {},
+                                "missing_ranges": [],
+                                "extra_ranges": [],
+                                "duplicate_ranges": [],
+                                "unrecognized_count": len(unrecognized),
+                                "unrecognized_files": unrecognized[:20],
+                                "target_episode": (
+                                    f"S{target_episode.season_number:02d}"
+                                    f"E{target_episode.episode_number:02d}"
+                                ),
+                            }
+                            complete = True
+                        else:
+                            coverage = build_episode_coverage(
+                                episodes,
+                                expected,
+                                duplicate_keys=duplicates,
+                                unrecognized_files=unrecognized,
+                                series_status=str(details.get("status") or "") or None,
+                            )
+                            complete = bool(coverage["expected_total"]) and not coverage["missing_total"]
                         if episodes:
-                            video = max(safe_videos, key=adapter.video_quality_score)
-                            specs = parse_specs(video.get("file_name") or "", video.get("relative_path") or "", video.get("size"))
-                            rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(video.get("file_name"), 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": float(len(aliases)), "episode_map": json.dumps(episodes, ensure_ascii=False), "coverage_status": "complete" if complete else "partial" if coverage["expected_total"] else "unknown", "coverage_detail": json.dumps(coverage, ensure_ascii=False), "status": DirectedSearchResultStatus.verified if complete else DirectedSearchResultStatus.unconfirmed})
+                            video = (
+                                episodes[target_key]
+                                if target_key
+                                else max(safe_videos, key=adapter.video_quality_score)
+                            )
+                            filename = video.get("file_name") or video.get("filename") or ""
+                            specs = parse_specs(filename, video.get("relative_path") or "", video.get("size"))
+                            rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(filename, 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": float(len(aliases)), "episode_map": json.dumps(episodes, ensure_ascii=False), "coverage_status": "complete" if complete else "partial" if coverage["expected_total"] else "unknown", "coverage_detail": json.dumps(coverage, ensure_ascii=False), "status": DirectedSearchResultStatus.verified if complete else DirectedSearchResultStatus.unconfirmed})
                     return rows, None
                 except Exception as exc:  # one bad share must not abort other candidates
                     logger.warning("directed search candidate failed url=%s error=%s", candidate.share_url, exc)
@@ -621,6 +676,222 @@ async def _refresh_publishable_state(
     await session.flush()
 
 
+async def _apply_episode_replacement(
+    session: AsyncSession,
+    job: DirectedSearchJob,
+    result: DirectedSearchResult,
+    settings: Settings,
+    adapter: DirectQuarkAdapter,
+) -> dict[str, Any]:
+    """Stage, verify and atomically replace exactly one episode source."""
+    from internal.generator.catalog_generator import CatalogGenerator
+    from internal.emby.client import EmbyClient
+    from internal.transfer.service import TransferService
+
+    episode = await session.get(MediaEpisode, job.target_episode_id)
+    item = await session.get(MediaItem, job.media_item_id)
+    if episode is None or item is None or episode.media_item_id != item.id:
+        raise ValueError("目标剧集已经不存在，请重新选择")
+    if item.media_type not in {MediaType.tv, MediaType.anime}:
+        raise ValueError("只有电视剧和动漫支持单集替换")
+
+    key = f"{episode.season_number}x{episode.episode_number}"
+    video = _json_object(result.episode_map).get(key)
+    if not video:
+        raise ValueError(
+            f"所选资源不包含 S{episode.season_number:02d}E{episode.episode_number:02d}"
+        )
+    try:
+        active_playback = await EmbyClient(settings).has_active_playback()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("暂时无法确认 Emby 播放状态，请稍后重试") from exc
+    if active_playback:
+        raise ValueError("当前正在播放媒体，请停止播放后再替换单集资源")
+
+    old_files = list(
+        (
+            await session.execute(
+                select(MediaFile)
+                .where(
+                    MediaFile.episode_id == episode.id,
+                    MediaFile.status == ItemStatus.active,
+                )
+                .options(
+                    selectinload(MediaFile.sources),
+                    selectinload(MediaFile.copies),
+                )
+                .order_by(MediaFile.created_at, MediaFile.id)
+            )
+        ).scalars()
+    )
+    specs = _json_object(result.parsed_specs)
+    staged = MediaFile(
+        media_item_id=item.id,
+        episode_id=episode.id,
+        filename=str(video.get("filename") or result.filename),
+        file_size=video.get("size") or result.file_size,
+        resolution=specs.get("resolution"),
+        codec=specs.get("codec"),
+        hdr_type=specs.get("hdr"),
+        status=ItemStatus.unmatched,
+    )
+    session.add(staged)
+    await session.flush()
+    new_source = MediaSource(
+        media_file_id=staged.id,
+        provider="quark",
+        source_channel=result.source_channel,
+        share_url=result.share_url,
+        share_id=result.share_id or _share_id(result.share_url),
+        share_file_id=str(video.get("fid") or result.share_file_id or ""),
+        share_parent_id=video.get("parent_id") or result.share_parent_id,
+        priority=0,
+        status=SourceStatus.available,
+    )
+    session.add(new_source)
+    await session.commit()
+
+    service = TransferService(session, adapter=adapter, settings=settings)
+    try:
+        new_copy, _transfer, error = await service.ensure_transferred(
+            staged.id,
+            wait=True,
+            verify_existing=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        await session.execute(
+            delete(TransferJob).where(TransferJob.media_file_id == staged.id)
+        )
+        await session.execute(
+            delete(MediaSource).where(MediaSource.media_file_id == staged.id)
+        )
+        await session.execute(delete(MediaFile).where(MediaFile.id == staged.id))
+        await session.commit()
+        raise ValueError("新单集资源转存验证失败，旧资源未受影响") from exc
+    if new_copy is None:
+        await session.execute(delete(TransferJob).where(TransferJob.media_file_id == staged.id))
+        await session.execute(delete(MediaSource).where(MediaSource.media_file_id == staged.id))
+        await session.execute(delete(MediaFile).where(MediaFile.id == staged.id))
+        await session.commit()
+        raise ValueError(f"新单集资源转存验证失败：{error or '未知原因'}")
+
+    old_file_ids = [row.id for row in old_files]
+    old_copies = list(
+        (
+            await session.execute(
+                select(PersonalCopy).where(
+                    PersonalCopy.media_file_id.in_(old_file_ids),
+                    PersonalCopy.status == CopyStatus.ready,
+                )
+            )
+        ).scalars()
+    ) if old_file_ids else []
+    for copy in old_copies:
+        copy.status = CopyStatus.missing
+    await session.flush()
+
+    canonical = old_files[0] if old_files else staged
+    if canonical.id != staged.id:
+        canonical.filename = staged.filename
+        canonical.file_size = staged.file_size
+        canonical.resolution = staged.resolution
+        canonical.codec = staged.codec
+        canonical.hdr_type = staged.hdr_type
+        canonical.status = ItemStatus.active
+        canonical.health_status = "unknown"
+        canonical.health_detail = None
+        canonical.health_checked_at = None
+        new_source.media_file_id = canonical.id
+        new_copy.media_file_id = canonical.id
+        new_copy.source_id = new_source.id
+        new_copy.fingerprint = canonical.id
+        await session.execute(
+            update(TransferJob)
+            .where(TransferJob.media_file_id == staged.id)
+            .values(media_file_id=canonical.id)
+        )
+        await session.flush()
+        await session.execute(delete(MediaFile).where(MediaFile.id == staged.id))
+    else:
+        staged.status = ItemStatus.active
+        staged.health_status = "unknown"
+
+    if old_file_ids:
+        await session.execute(
+            delete(MediaSource).where(
+                MediaSource.media_file_id.in_(old_file_ids),
+                MediaSource.id != new_source.id,
+            )
+        )
+        await session.execute(
+            delete(TransferJob).where(
+                TransferJob.media_file_id.in_(old_file_ids),
+                or_(
+                    TransferJob.source_id.is_(None),
+                    TransferJob.source_id != new_source.id,
+                ),
+            )
+        )
+        for duplicate in old_files[1:]:
+            duplicate.status = ItemStatus.invalid
+
+    result.status = DirectedSearchResultStatus.applied
+    job.status = DirectedSearchJobStatus.success
+    job.phase = "单集资源已应用"
+    job.confirmation_token = None
+    job.selected_result_ids = None
+    await session.commit()
+
+    generated = await CatalogGenerator(session, settings).generate_all(
+        item_ids={item.id}, fetch_episode_metadata=False
+    )
+    await session.commit()
+    refresh = (
+        await EmbyClient(settings).notify_media_updated(generated.paths)
+        if generated.paths
+        else {"ok": True, "updated": 0}
+    )
+
+    deleted_cache = 0
+    retained_cleanup = 0
+    new_quark_file_id = new_copy.quark_file_id
+    for copy in old_copies:
+        if copy.quark_file_id == new_quark_file_id:
+            await session.delete(copy)
+            continue
+        try:
+            await adapter.delete_personal_file(None, copy.quark_file_id)
+        except Exception:  # noqa: BLE001
+            retained_cleanup += 1
+            logger.warning(
+                "Old episode cache cleanup deferred copy_id=%s",
+                copy.id,
+            )
+            continue
+        await session.delete(copy)
+        deleted_cache += 1
+
+    for duplicate in old_files[1:]:
+        remaining_copy = await session.scalar(
+            select(func.count())
+            .select_from(PersonalCopy)
+            .where(PersonalCopy.media_file_id == duplicate.id)
+        )
+        if not remaining_copy:
+            await session.delete(duplicate)
+    await session.commit()
+    return {
+        "media_item_id": item.id,
+        "episode_id": episode.id,
+        "scope": "episode",
+        "generated": generated.strm_files,
+        "emby_refresh": refresh,
+        "old_cache_deleted": deleted_cache,
+        "old_cache_cleanup_pending": retained_cleanup,
+    }
+
+
 async def apply_directed_search(
     job_id: str,
     result_ids: str | list[str],
@@ -661,6 +932,10 @@ async def apply_directed_search(
             raise ValueError("搜索结果与预览确认内容不一致")
         if any(result.status == DirectedSearchResultStatus.invalid for result in results):
             raise ValueError("候选中包含已失效资源")
+        if job.status == DirectedSearchJobStatus.expired:
+            raise ValueError("搜索结果已经过期，请重新搜索")
+        if job.scope == "episode" and len(results) != 1:
+            raise ValueError("单集替换只能选择一个候选")
         if job.media_type == MediaType.movie:
             if len(results) != 1 or results[0].coverage_status != "complete":
                 raise ValueError("电影只能应用一个已验证候选")
@@ -682,6 +957,14 @@ async def apply_directed_search(
         adapter = get_quark_adapter(settings)
         if not isinstance(adapter, DirectQuarkAdapter):
             raise ValueError("当前夸克适配器不支持入库")
+        if job.scope == "episode":
+            return await _apply_episode_replacement(
+                session,
+                job,
+                results[0],
+                settings,
+                adapter,
+            )
         details = await _metadata(job, settings, session)
         if details is None:
             raise ValueError("媒体条目尚未选择")

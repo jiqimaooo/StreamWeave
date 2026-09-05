@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 
 from apps.api.deps import AppSettings, CurrentAdmin, DbSession
-from internal.db.models import ItemStatus, MediaFile, MediaItem
+from internal.db.models import (
+    CopyStatus,
+    ItemStatus,
+    MediaEpisode,
+    MediaFile,
+    MediaItem,
+    MediaType,
+    SourceStatus,
+)
 from internal.emby.client import EmbyClient
 from internal.generator.catalog_generator import CatalogGenerator
 from internal.catalog.quark_expand import expand_quark_shares
@@ -16,8 +27,21 @@ from internal.discovery.tmdb import (
 )
 from adapters.quark.direct import DirectQuarkAdapter
 from adapters.quark.factory import get_quark_adapter
+from internal.playback.health import (
+    deep_probe_personal_file,
+    refresh_passive_health,
+)
+from internal.transfer.service import TransferService
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
+
+
+def _json_object(value: str | None) -> dict:
+    try:
+        parsed = json.loads(value) if value else {}
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 @router.post("/regenerate")
@@ -127,6 +151,150 @@ async def list_items(
             "current_file": ({"filename": primary_file.filename, "file_size": primary_file.file_size, "resolution": primary_file.resolution, "hdr": primary_file.hdr_type, "codec": primary_file.codec, "source_count": len(sources), "primary_source_channel": (primary_source.source_channel or primary_source.provider) if primary_source else None} if primary_file else None),
         })
     return payload
+
+
+@router.get("/items/{media_item_id}/episodes")
+async def list_item_episodes(
+    media_item_id: str,
+    db: DbSession,
+    admin: CurrentAdmin,
+):
+    item = (
+        await db.execute(
+            select(MediaItem)
+            .where(MediaItem.id == media_item_id)
+            .options(
+                selectinload(MediaItem.episodes)
+                .selectinload(MediaEpisode.files)
+                .selectinload(MediaFile.sources),
+                selectinload(MediaItem.episodes)
+                .selectinload(MediaEpisode.files)
+                .selectinload(MediaFile.copies),
+            )
+        )
+    ).scalar_one_or_none()
+    if item is None:
+        raise HTTPException(status_code=404, detail="媒体条目不存在")
+    if item.media_type not in {MediaType.tv, MediaType.anime}:
+        raise HTTPException(status_code=409, detail="只有电视剧和动漫支持单集替换")
+
+    rows = []
+    for episode in sorted(
+        item.episodes,
+        key=lambda value: (value.season_number, value.episode_number),
+    ):
+        active_files = [row for row in episode.files if row.status == ItemStatus.active]
+        primary = min(
+            active_files,
+            key=lambda row: min(
+                (
+                    source.priority
+                    for source in row.sources
+                    if source.status == SourceStatus.available
+                ),
+                default=10_000,
+            ),
+            default=None,
+        )
+        rows.append(
+            {
+                "id": episode.id,
+                "season_number": episode.season_number,
+                "episode_number": episode.episode_number,
+                "title": episode.title,
+                "current_file": (
+                    {
+                        "id": primary.id,
+                        "filename": primary.filename,
+                        "file_size": primary.file_size,
+                        "resolution": primary.resolution,
+                        "hdr": primary.hdr_type,
+                        "codec": primary.codec,
+                        "health_status": primary.health_status,
+                        "health_detail": _json_object(primary.health_detail),
+                        "health_checked_at": primary.health_checked_at,
+                        "has_ready_copy": any(
+                            copy.status == CopyStatus.ready for copy in primary.copies
+                        ),
+                    }
+                    if primary
+                    else None
+                ),
+            }
+        )
+    return {
+        "media_item_id": item.id,
+        "title": item.title,
+        "media_type": item.media_type.value,
+        "episodes": rows,
+    }
+
+
+@router.post("/files/{media_file_id}/health-check")
+async def check_file_health(
+    media_file_id: str,
+    db: DbSession,
+    settings: AppSettings,
+    admin: CurrentAdmin,
+    deep: bool = False,
+):
+    media_file = await db.get(MediaFile, media_file_id)
+    if media_file is None:
+        raise HTTPException(status_code=404, detail="媒体文件不存在")
+
+    try:
+        passive = await refresh_passive_health(db, settings, media_file_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not deep:
+        return passive
+
+    emby = EmbyClient(settings)
+    try:
+        if await emby.has_active_playback():
+            raise HTTPException(
+                status_code=409,
+                detail="当前正在播放媒体，为避免抢占带宽，深入探测已延后",
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail="暂时无法确认 Emby 播放状态") from exc
+
+    adapter = get_quark_adapter(settings)
+    service = TransferService(db, adapter=adapter, settings=settings)
+    copy = await service.get_ready_copy(media_file_id, verify=True)
+    if copy is None:
+        raise HTTPException(
+            status_code=409,
+            detail="该文件尚未转存完成，请播放或预热后再进行深入探测",
+        )
+    personal = await adapter.get_personal_file(None, copy.quark_file_id)
+    if not personal.exists:
+        raise HTTPException(status_code=409, detail="个人空间中的缓存文件已失效")
+    try:
+        deep_result = await deep_probe_personal_file(adapter, personal, media_file)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    combined_reasons = list(
+        dict.fromkeys([*(passive.get("reasons") or []), *(deep_result.get("reasons") or [])])
+    )
+    combined = {
+        **deep_result,
+        "status": "warning" if combined_reasons else deep_result.get("status", "healthy"),
+        "reasons": combined_reasons,
+        "passive": passive,
+    }
+    if combined_reasons and not deep_result.get("reasons"):
+        combined["summary"] = passive.get("summary") or deep_result.get("summary")
+    media_file.health_status = str(combined["status"])
+    media_file.health_detail = json.dumps(
+        combined, ensure_ascii=False, separators=(",", ":")
+    )
+    media_file.health_checked_at = datetime.now(timezone.utc)
+    await db.flush()
+    return combined
 
 
 @router.post("/items/{media_item_id}/refresh-metadata")

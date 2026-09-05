@@ -12,7 +12,9 @@ from internal.db.models import (
     DirectedSearchJobStatus,
     DirectedSearchResult,
     DirectedSearchResultStatus,
+    CopyStatus,
     ItemStatus,
+    JobStatus,
     MediaFile,
     MediaEpisode,
     MediaItem,
@@ -110,6 +112,147 @@ async def test_create_job_has_no_media_side_effects(client, auth_headers, sessio
     assert (await session.execute(select(MediaItem))).scalars().all() == []
     assert (await session.execute(select(MediaFile))).scalars().all() == []
     assert (await session.execute(select(MediaSource))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_episode_job_uses_existing_item_and_target_episode(
+    client, auth_headers, session
+):
+    item = MediaItem(
+        id="episode-search-item",
+        media_type=MediaType.tv,
+        title="延禧攻略",
+        year=2018,
+        tmdb_id="81133",
+    )
+    episode = MediaEpisode(
+        id="episode-search-target",
+        media_item_id=item.id,
+        season_number=1,
+        episode_number=26,
+    )
+    session.add_all([item, episode])
+    await session.commit()
+
+    response = await client.post(
+        "/api/v1/directed-search/jobs",
+        headers=auth_headers,
+        json={
+            "title": "ignored",
+            "scope": "episode",
+            "target_episode_id": episode.id,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["title"] == "延禧攻略"
+    assert payload["mode"] == "upgrade"
+    assert payload["scope"] == "episode"
+    assert payload["target_episode_id"] == episode.id
+    assert payload["tmdb_id"] == "81133"
+
+
+@pytest.mark.asyncio
+async def test_history_lists_jobs_and_clear_retains_active_jobs(
+    client, auth_headers, session
+):
+    now = datetime.now(timezone.utc)
+    completed = DirectedSearchJob(
+        id="history-completed",
+        title="已完成搜索",
+        media_type=MediaType.movie,
+        status=DirectedSearchJobStatus.success,
+        phase="已完成",
+        expires_at=now + timedelta(hours=24),
+    )
+    running = DirectedSearchJob(
+        id="history-running",
+        title="执行中搜索",
+        media_type=MediaType.tv,
+        status=DirectedSearchJobStatus.running,
+        phase="正在搜索",
+        expires_at=now + timedelta(hours=24),
+    )
+    result = DirectedSearchResult(
+        job_id=completed.id,
+        share_url="https://pan.quark.cn/s/history",
+        candidate_title="历史候选",
+        share_file_id="history-file",
+        filename="history.mkv",
+    )
+    session.add_all([completed, running, result])
+    await session.commit()
+    completed_id = completed.id
+    running_id = running.id
+    result_id = result.id
+
+    listed = await client.get(
+        "/api/v1/directed-search/jobs?limit=30", headers=auth_headers
+    )
+    assert listed.status_code == 200, listed.text
+    assert {row["id"] for row in listed.json()["items"]} == {
+        completed.id,
+        running.id,
+    }
+
+    cleared = await client.delete(
+        "/api/v1/directed-search/jobs/history", headers=auth_headers
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json() == {"deleted": 1, "active_retained": 1}
+    session.expire_all()
+    assert await session.get(DirectedSearchJob, completed_id) is None
+    assert await session.get(DirectedSearchResult, result_id) is None
+    assert await session.get(DirectedSearchJob, running_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_series_payload_distinguishes_representative_and_total_size(
+    client, auth_headers, session
+):
+    job = DirectedSearchJob(
+        id="size-job",
+        title="大小测试剧",
+        media_type=MediaType.tv,
+        tmdb_id="100",
+        status=DirectedSearchJobStatus.success,
+        phase="已完成",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    episode_map = _episode_rows(1, 2)
+    episode_map["1x1"]["size"] = 2 * 1024**3
+    episode_map["1x2"]["size"] = 3 * 1024**3
+    result = DirectedSearchResult(
+        id="size-result",
+        job_id=job.id,
+        share_url="https://pan.quark.cn/s/size",
+        candidate_title=job.title,
+        share_file_id="file-2",
+        filename="大小测试剧.S01E02.mkv",
+        file_size=3 * 1024**3,
+        episode_map=json.dumps(episode_map),
+        coverage_status="complete",
+        coverage_detail=json.dumps(build_episode_coverage(episode_map, {1: 2})),
+        status=DirectedSearchResultStatus.verified,
+    )
+    session.add_all([job, result])
+    await session.commit()
+
+    response = await client.get(
+        f"/api/v1/directed-search/jobs/{job.id}", headers=auth_headers
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["file_size"] == 3 * 1024**3
+    assert response.json()["results"][0]["total_file_size"] == 5 * 1024**3
+
+    preview = await client.post(
+        f"/api/v1/directed-search/jobs/{job.id}/apply-preview",
+        headers=auth_headers,
+        json={"result_id": result.id},
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["selected"]["file_size"] == 5 * 1024**3
 
 
 @pytest.mark.asyncio
@@ -447,3 +590,310 @@ async def test_upgrade_replaces_old_catalog_rows_and_republishes_complete_series
         assert json.loads(refreshed_item.extra_meta)["publishable"] is True
         assert (await verify.get(DirectedSearchResult, result_one.id)).status == DirectedSearchResultStatus.applied
         assert (await verify.get(DirectedSearchResult, result_two.id)).status == DirectedSearchResultStatus.applied
+
+
+@pytest.mark.asyncio
+async def test_episode_search_returns_only_the_selected_episode(
+    session, monkeypatch: pytest.MonkeyPatch
+):
+    from adapters.quark.direct import DirectQuarkAdapter
+    from internal.config.settings import get_settings
+    from internal.discovery import directed_search
+
+    item = MediaItem(
+        id="target-search-item",
+        media_type=MediaType.tv,
+        title="延禧攻略",
+        year=2018,
+        tmdb_id="81133",
+    )
+    episode = MediaEpisode(
+        id="target-search-episode",
+        media_item_id=item.id,
+        season_number=1,
+        episode_number=26,
+    )
+    job = DirectedSearchJob(
+        id="target-search-job",
+        title=item.title,
+        media_type=MediaType.tv,
+        year=item.year,
+        media_item_id=item.id,
+        tmdb_id=item.tmdb_id,
+        mode="upgrade",
+        scope="episode",
+        target_episode_id=episode.id,
+        status=DirectedSearchJobStatus.queued,
+        phase="排队等待",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    session.add_all([item, episode, job])
+    await session.commit()
+
+    class FakeTMDB:
+        def __init__(self, _settings):
+            pass
+
+        async def details(self, _media_type: str, _tmdb_id: str):
+            return {
+                "id": 81133,
+                "name": "延禧攻略",
+                "original_name": "Story of Yanxi Palace",
+                "first_air_date": "2018-07-19",
+                "status": "Ended",
+            }
+
+    class FakeQuark(DirectQuarkAdapter):
+        def __init__(self, *args, **kwargs):
+            super().__init__(get_settings(), authenticated=False)
+
+        async def list_share_video_files(self, _source, *, max_files=None):
+            return [
+                {
+                    "fid": f"episode-{number}",
+                    "parent_id": "root",
+                    "file_name": f"延禧攻略.S01E{number:02d}.2160p.mp4",
+                    "relative_path": f"延禧攻略/延禧攻略.S01E{number:02d}.2160p.mp4",
+                    "size": number * 1024,
+                }
+                for number in (25, 26, 27)
+            ]
+
+    async def local(*_args, **_kwargs):
+        return [
+            SearchCandidate("延禧攻略 全70集 2018", f"https://pan.quark.cn/s/{index}", "local")
+            for index in range(4)
+        ]
+
+    monkeypatch.setattr(directed_search, "TMDBClient", FakeTMDB)
+    monkeypatch.setattr(directed_search, "DirectQuarkAdapter", FakeQuark)
+    monkeypatch.setattr(directed_search, "search_local_candidates", local)
+
+    await directed_search.run_directed_search_job(job.id, get_settings())
+
+    rows = list(
+        (
+            await session.execute(
+                select(DirectedSearchResult).where(
+                    DirectedSearchResult.job_id == job.id
+                )
+            )
+        ).scalars()
+    )
+    assert len(rows) == 4
+    assert {row.filename for row in rows} == {"延禧攻略.S01E26.2160p.mp4"}
+    assert all(set(json.loads(row.episode_map)) == {"1x26"} for row in rows)
+    assert all(row.coverage_status == "complete" for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_episode_apply_stages_new_copy_and_keeps_other_episodes_unchanged(
+    session, monkeypatch: pytest.MonkeyPatch
+):
+    from adapters.quark.direct import DirectQuarkAdapter
+    from internal.config.settings import get_settings
+    from internal.db.base import get_session_factory
+    from internal.discovery import directed_search
+
+    item = MediaItem(
+        id="episode-replace-item",
+        media_type=MediaType.tv,
+        title="延禧攻略",
+        year=2018,
+        tmdb_id="81133",
+    )
+    target_episode = MediaEpisode(
+        id="episode-replace-target",
+        media_item_id=item.id,
+        season_number=1,
+        episode_number=26,
+    )
+    other_episode = MediaEpisode(
+        id="episode-replace-other",
+        media_item_id=item.id,
+        season_number=1,
+        episode_number=27,
+    )
+    old_file = MediaFile(
+        id="episode-replace-old-file",
+        media_item_id=item.id,
+        episode_id=target_episode.id,
+        filename="延禧攻略.S01E26.old.mp4",
+        logical_path="STRM/电视剧/中国/延禧攻略/Season 1/延禧攻略.S01E26.strm",
+        status=ItemStatus.active,
+    )
+    other_file = MediaFile(
+        id="episode-replace-other-file",
+        media_item_id=item.id,
+        episode_id=other_episode.id,
+        filename="延禧攻略.S01E27.keep.mp4",
+        status=ItemStatus.active,
+    )
+    old_source = MediaSource(
+        id="episode-replace-old-source",
+        media_file_id=old_file.id,
+        share_url="https://pan.quark.cn/s/old-episode",
+        share_file_id="old-26",
+    )
+    old_copy = PersonalCopy(
+        id="episode-replace-old-copy",
+        media_file_id=old_file.id,
+        source_id=old_source.id,
+        quark_file_id="old-personal-26",
+        status=CopyStatus.ready,
+    )
+    job = DirectedSearchJob(
+        id="episode-replace-job",
+        title=item.title,
+        media_type=MediaType.tv,
+        media_item_id=item.id,
+        tmdb_id=item.tmdb_id,
+        mode="upgrade",
+        scope="episode",
+        target_episode_id=target_episode.id,
+        status=DirectedSearchJobStatus.success,
+        phase="已完成",
+        confirmation_token="episode-token",
+        selected_result_ids=json.dumps(["episode-replace-result"]),
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    target_map = {
+        "1x26": {
+            "fid": "new-26",
+            "parent_id": "root",
+            "filename": "延禧攻略.S01E26.2160p.mp4",
+            "relative_path": "延禧攻略.S01E26.2160p.mp4",
+            "size": 2 * 1024**3,
+        }
+    }
+    result = DirectedSearchResult(
+        id="episode-replace-result",
+        job_id=job.id,
+        share_url="https://pan.quark.cn/s/new-episode",
+        candidate_title="延禧攻略 4K",
+        share_file_id="new-26",
+        filename="延禧攻略.S01E26.2160p.mp4",
+        file_size=2 * 1024**3,
+        parsed_specs=json.dumps({"resolution": "2160p / 4K", "codec": "H.265/HEVC"}),
+        episode_map=json.dumps(target_map),
+        coverage_status="complete",
+        coverage_detail=json.dumps({"expected_total": 1, "found_total": 1, "missing_total": 0}),
+        status=DirectedSearchResultStatus.verified,
+    )
+    session.add_all(
+        [
+            item,
+            target_episode,
+            other_episode,
+            old_file,
+            other_file,
+            old_source,
+            old_copy,
+            job,
+            result,
+        ]
+    )
+    await session.commit()
+
+    deleted_personal: list[str] = []
+
+    class FakeAdapter(DirectQuarkAdapter):
+        def __init__(self):
+            super().__init__(get_settings(), authenticated=False)
+
+        async def delete_personal_file(self, _ctx, file_id: str):
+            deleted_personal.append(file_id)
+
+    class FakeTransferService:
+        def __init__(self, db, **_kwargs):
+            self.db = db
+
+        async def ensure_transferred(self, media_file_id: str, **_kwargs):
+            source = (
+                await self.db.execute(
+                    select(MediaSource).where(MediaSource.media_file_id == media_file_id)
+                )
+            ).scalar_one()
+            copy = PersonalCopy(
+                media_file_id=media_file_id,
+                source_id=source.id,
+                quark_file_id="new-personal-26",
+                status=CopyStatus.ready,
+            )
+            transfer = TransferJob(
+                media_file_id=media_file_id,
+                source_id=source.id,
+                status=JobStatus.success,
+                target_file_id="new-personal-26",
+            )
+            self.db.add_all([copy, transfer])
+            await self.db.commit()
+            return copy, transfer, None
+
+    class FakeEmby:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def has_active_playback(self):
+            return False
+
+        async def notify_media_updated(self, _paths):
+            return {"ok": True, "updated": 1}
+
+    class FakeGenerator:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def generate_all(self, **_kwargs):
+            return SimpleNamespace(paths=[], strm_files=1)
+
+    import internal.emby.client as emby_client
+    import internal.generator.catalog_generator as catalog_generator
+    import internal.transfer.service as transfer_service
+
+    monkeypatch.setattr(directed_search, "get_quark_adapter", lambda _settings: FakeAdapter())
+    monkeypatch.setattr(emby_client, "EmbyClient", FakeEmby)
+    monkeypatch.setattr(catalog_generator, "CatalogGenerator", FakeGenerator)
+    monkeypatch.setattr(transfer_service, "TransferService", FakeTransferService)
+
+    applied = await directed_search.apply_directed_search(
+        job.id,
+        result.id,
+        "episode-token",
+        get_settings(),
+    )
+
+    assert applied["scope"] == "episode"
+    assert applied["episode_id"] == target_episode.id
+    assert deleted_personal == ["old-personal-26"]
+    factory = get_session_factory()
+    async with factory() as verify:
+        replaced = await verify.get(MediaFile, old_file.id)
+        untouched = await verify.get(MediaFile, other_file.id)
+        assert replaced is not None
+        assert replaced.filename == "延禧攻略.S01E26.2160p.mp4"
+        assert replaced.resolution == "2160p / 4K"
+        assert replaced.health_status == "unknown"
+        assert untouched is not None
+        assert untouched.filename == "延禧攻略.S01E27.keep.mp4"
+        ready = list(
+            (
+                await verify.execute(
+                    select(PersonalCopy).where(
+                        PersonalCopy.media_file_id == old_file.id,
+                        PersonalCopy.status == CopyStatus.ready,
+                    )
+                )
+            ).scalars()
+        )
+        assert len(ready) == 1
+        assert ready[0].quark_file_id == "new-personal-26"
+        sources = list(
+            (
+                await verify.execute(
+                    select(MediaSource).where(MediaSource.media_file_id == old_file.id)
+                )
+            ).scalars()
+        )
+        assert len(sources) == 1
+        assert sources[0].share_file_id == "new-26"

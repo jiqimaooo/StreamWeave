@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Alert,
@@ -11,31 +11,47 @@ import {
   Modal,
   PageHeader,
   Progress,
+  Segmented,
   StatusDot,
   type Tone,
 } from "../components/ui";
 import {
   ArrowDownIcon,
+  AlertCircleIcon,
   CheckCircleIcon,
   CheckIcon,
+  ClockIcon,
+  CloseIcon,
   CrosshairIcon,
   InfoIcon,
   SearchIcon,
   SparkleIcon,
+  SpinnerIcon,
+  TrashIcon,
 } from "../components/icons";
 import { api } from "../lib/api";
 
 type MediaType = "movie" | "tv" | "anime";
 type Specs = { resolution?: string; hdr?: string; codec?: string; source?: string; confidence?: string; audio?: string[]; subtitles?: string[] };
-type CoverageDetail = { basis?: string; metadata_source?: string; expected_total?: number; found_total?: number; recognized_total?: number; missing_total?: number; coverage_percent?: number; expected_by_season?: Record<string, number>; found_by_season?: Record<string, number>; missing_ranges?: string[]; extra_ranges?: string[]; duplicate_ranges?: string[]; unrecognized_count?: number; unrecognized_files?: string[] };
-type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string; width?: number | null; height?: number | null; codec?: string | null; duration?: number | null }; semantic_score: number; episode_map: Record<string, Record<string, unknown>>; coverage_status: string; coverage_detail: CoverageDetail; status: string; last_error: string | null };
+type CoverageDetail = { basis?: string; metadata_source?: string; target_episode?: string; expected_total?: number; found_total?: number; recognized_total?: number; missing_total?: number; coverage_percent?: number; expected_by_season?: Record<string, number>; found_by_season?: Record<string, number>; missing_ranges?: string[]; extra_ranges?: string[]; duplicate_ranges?: string[]; unrecognized_count?: number; unrecognized_files?: string[] };
+type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; total_file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string; width?: number | null; height?: number | null; codec?: string | null; duration?: number | null }; semantic_score: number; episode_map: Record<string, Record<string, unknown>>; coverage_status: string; coverage_detail: CoverageDetail; status: string; last_error: string | null };
 type Combination = { result_ids: string[]; source_count: number; coverage_status: string; coverage_detail: CoverageDetail; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; share_label: string; contributed_episodes: number }> };
-type Job = { id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[]; recommended_combination: Combination | null };
-type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; source_count: number; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; contributed_episodes: number }>; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string; coverage_detail: CoverageDetail };
+type Job = { id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; scope: "item" | "episode"; target_episode_id: string | null; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[]; recommended_combination: Combination | null; created_at: string; updated_at: string; expires_at: string };
+type HistoryJob = Pick<Job, "id" | "title" | "media_type" | "year" | "scope" | "status" | "phase" | "created_at" | "updated_at" | "expires_at">;
+type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; source_count: number; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; contributed_episodes: number }>; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string; coverage_detail: CoverageDetail; scope: "item" | "episode"; target_episode_id: string | null };
+type CatalogItem = { id: string; title: string; year: number | null; media_type: MediaType };
+type HealthDetail = { status?: string; summary?: string; reasons?: string[] };
+type EpisodeFile = { id: string; filename: string; file_size: number | null; resolution: string | null; codec: string | null; hdr: string | null; health_status: string; health_detail: HealthDetail; health_checked_at: string | null; has_ready_copy: boolean };
+type Episode = { id: string; season_number: number; episode_number: number; title: string | null; current_file: EpisodeFile | null };
+type EpisodeResponse = { media_item_id: string; title: string; media_type: MediaType; episodes: Episode[] };
+type ApplyToast = { tone: "loading" | "success" | "danger"; title: string; detail: string };
 
 const formatSize = (value: number | null) => value ? `${(value / 1024 ** 3).toFixed(value >= 10 * 1024 ** 3 ? 1 : 2)} GB` : "未知";
 const labels: Record<MediaType, string> = { movie: "电影", tv: "电视剧", anime: "动漫" };
 const isMediaType = (value: unknown): value is MediaType => value === "movie" || value === "tv" || value === "anime";
+const terminalStatuses = new Set(["success", "failed", "cancelled", "expired"]);
+const statusLabels: Record<string, string> = { queued: "等待中", running: "搜索中", success: "已完成", failed: "失败", cancelled: "已取消", expired: "已过期" };
+const healthLabels: Record<string, { label: string; tone: Tone }> = { healthy: { label: "未发现异常", tone: "success" }, warning: { label: "可能异常", tone: "warning" }, unknown: { label: "尚未检测", tone: "default" } };
 
 /* 探测结果的展示映射；probe_status 为 not_requested 时不渲染徽标 */
 const probeBadges: Record<string, { label: string; tone: Tone }> = {
@@ -74,24 +90,88 @@ export default function DirectedSearchPage() {
   const [jobId, setJobId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [year, setYear] = useState("");
+  const [scope, setScope] = useState<"item" | "episode">("item");
+  const [selectedItemId, setSelectedItemId] = useState("");
+  const [selectedEpisodeId, setSelectedEpisodeId] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [preview, setPreview] = useState<{ data: Preview; resultIds: string[] } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [applyToast, setApplyToast] = useState<ApplyToast | null>(null);
+  const historyContainerRef = useRef<HTMLDivElement>(null);
 
   const job = useQuery({ queryKey: ["directed-search-job", jobId], enabled: Boolean(jobId), queryFn: () => api<Job>(`/api/v1/directed-search/jobs/${jobId}`), refetchInterval: (q) => ["queued", "running"].includes((q.state.data as Job | undefined)?.status || "") ? 1500 : false });
+  const history = useQuery({ queryKey: ["directed-search-history"], enabled: historyOpen, queryFn: () => api<{ items: HistoryJob[] }>("/api/v1/directed-search/jobs?limit=30") });
+  const catalogItems = useQuery({ queryKey: ["directed-search-catalog", title], enabled: scope === "episode" && Boolean(title.trim()), queryFn: () => api<CatalogItem[]>(`/api/v1/catalog/items?query=${encodeURIComponent(title.trim())}&limit=50`) });
+  const episodes = useQuery({ queryKey: ["directed-search-episodes", selectedItemId], enabled: scope === "episode" && Boolean(selectedItemId), queryFn: () => api<EpisodeResponse>(`/api/v1/catalog/items/${selectedItemId}/episodes`) });
+  const selectedEpisode = episodes.data?.episodes.find((row) => row.id === selectedEpisodeId) || null;
 
   const create = useMutation({
     /* 类型与新增/升级都不再由表单指定：类型在确认候选时定型，
        媒体库已有同一 TMDB 条目时后端自动按升级处理 */
-    mutationFn: () => api<Job>("/api/v1/directed-search/jobs", { method: "POST", body: JSON.stringify({ title, media_type: null, year: year ? Number(year) : null }) }),
-    onSuccess: (data) => { setJobId(data.id); setNotice(null); },
+    mutationFn: () => api<Job>("/api/v1/directed-search/jobs", { method: "POST", body: JSON.stringify(scope === "episode" ? { title, scope: "episode", target_episode_id: selectedEpisodeId } : { title, media_type: null, year: year ? Number(year) : null, scope: "item" }) }),
+    onSuccess: (data) => { setJobId(data.id); setNotice(null); client.invalidateQueries({ queryKey: ["directed-search-history"] }); },
     onError: (error) => setNotice((error as Error).message),
   });
   const selectMedia = useMutation({ mutationFn: (candidate: Record<string, unknown>) => api(`/api/v1/directed-search/jobs/${jobId}/select-media`, { method: "POST", body: JSON.stringify({ tmdb_id: String(candidate.id), media_type: isMediaType(candidate.media_type) ? candidate.media_type : null }) }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }) });
   const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => setNotice((error as Error).message) });
   const loadPreview = useMutation({ mutationFn: (resultIds: string[]) => api<Preview>(`/api/v1/directed-search/jobs/${jobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_ids: resultIds }) }).then((data) => ({ data, resultIds })), onSuccess: setPreview, onError: (error) => setNotice((error as Error).message) });
-  const apply = useMutation({ mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_ids: preview?.resultIds, confirmation_token: preview?.data.confirmation_token }) }), onSuccess: () => { setPreview(null); setNotice("资源已应用，媒体库已按当前结果增量刷新。"); client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); }, onError: (error) => setNotice((error as Error).message) });
+  const apply = useMutation({
+    mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_ids: preview?.resultIds, confirmation_token: preview?.data.confirmation_token }) }),
+    onMutate: () => {
+      const episodeOnly = preview?.data.scope === "episode";
+      setApplyToast({
+        tone: "loading",
+        title: episodeOnly ? "正在替换单集资源" : "正在应用新资源",
+        detail: episodeOnly
+          ? "正在转存并校验新单集，随后会更新目录并刷新 Emby。通常需要几十秒到数分钟，请勿重复点击。"
+          : "正在转存并校验所选资源，随后会生成目录并刷新 Emby。通常需要几十秒到数分钟，请勿重复点击。",
+      });
+    },
+    onSuccess: () => {
+      const episodeOnly = preview?.data.scope === "episode";
+      const message = episodeOnly ? "单集资源已安全替换，其他集数保持不变。" : "资源已应用，媒体库已按当前结果增量刷新。";
+      setPreview(null);
+      setNotice(message);
+      setApplyToast({ tone: "success", title: episodeOnly ? "单集替换完成" : "资源应用完成", detail: message });
+      client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
+      client.invalidateQueries({ queryKey: ["directed-search-history"] });
+      client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] });
+    },
+    onError: (error) => {
+      const message = (error as Error).message;
+      setNotice(message);
+      setApplyToast({ tone: "danger", title: "资源替换未完成", detail: message });
+    },
+  });
+  const clearHistory = useMutation({ mutationFn: () => api<{ deleted: number; active_retained: number }>("/api/v1/directed-search/jobs/history", { method: "DELETE" }), onSuccess: (data) => { setConfirmClearHistory(false); setHistoryOpen(false); if (job.data && terminalStatuses.has(job.data.status)) setJobId(null); setNotice(`已清除 ${data.deleted} 条搜索记录${data.active_retained ? `，保留 ${data.active_retained} 个执行中任务` : ""}。`); client.invalidateQueries({ queryKey: ["directed-search-history"] }); }, onError: (error) => setNotice((error as Error).message) });
+  const healthCheck = useMutation({ mutationFn: (deep: boolean) => api<HealthDetail>(`/api/v1/catalog/files/${selectedEpisode?.current_file?.id}/health-check?deep=${deep}`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] }), onError: (error) => setNotice((error as Error).message) });
 
-  const submit = (event: FormEvent) => { event.preventDefault(); if (!title.trim()) return; create.mutate(); };
+  useEffect(() => {
+    if (!historyOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!historyContainerRef.current?.contains(event.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHistoryOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [historyOpen]);
+
+  useEffect(() => {
+    if (!applyToast || applyToast.tone === "loading") return;
+    const timeout = window.setTimeout(() => setApplyToast(null), applyToast.tone === "success" ? 5000 : 8000);
+    return () => window.clearTimeout(timeout);
+  }, [applyToast]);
+
+  const submit = (event: FormEvent) => { event.preventDefault(); if (!title.trim() || (scope === "episode" && !selectedEpisodeId)) return; create.mutate(); };
 
   return (
     <div>
@@ -99,26 +179,140 @@ export default function DirectedSearchPage() {
         title="定向搜索"
         desc="手动查找缺失影片或更高清的替代资源。搜索和精确探测不会转存文件，也不会直接修改媒体库。"
       />
+      {applyToast && (
+        <div className="pointer-events-none fixed inset-x-4 top-4 z-[70] flex justify-center sm:justify-end" aria-live="assertive">
+          <div
+            role={applyToast.tone === "danger" ? "alert" : "status"}
+            className={`pointer-events-auto flex w-full max-w-md items-start gap-3 rounded-card border bg-surface p-4 shadow-popover ${
+              applyToast.tone === "success"
+                ? "border-positive/25"
+                : applyToast.tone === "danger"
+                  ? "border-critical/25"
+                  : "border-accent-line"
+            }`}
+          >
+            <span className={`mt-0.5 grid size-8 shrink-0 place-items-center rounded-full ${
+              applyToast.tone === "success"
+                ? "bg-positive-soft text-positive"
+                : applyToast.tone === "danger"
+                  ? "bg-critical-soft text-critical"
+                  : "bg-accent-soft text-accent"
+            }`}>
+              {applyToast.tone === "loading" ? <SpinnerIcon className="size-4" /> : applyToast.tone === "success" ? <CheckCircleIcon className="size-4" /> : <AlertCircleIcon className="size-4" />}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-ink">{applyToast.title}</div>
+              <p className="mt-1 text-xs leading-5 text-ink-soft">{applyToast.detail}</p>
+            </div>
+            {applyToast.tone !== "loading" && (
+              <button
+                type="button"
+                className="sw-focus -mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-field text-ink-faint hover:bg-fill hover:text-ink"
+                aria-label="关闭提示"
+                onClick={() => setApplyToast(null)}
+              >
+                <CloseIcon className="size-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {notice && (
         <div className="mb-5">
-          <Alert tone={notice.includes("已应用") ? "success" : "danger"}>{notice}</Alert>
+          <Alert tone={notice.startsWith("已") || notice.includes("成功") ? "success" : "danger"}>{notice}</Alert>
         </div>
       )}
 
-      <Card title="搜索条件" icon={<CrosshairIcon className="size-[1.05rem]" />} desc="只需输入标题：影片类型自动识别；媒体库已有的影片自动按升级处理，没有的按新增入库">
+      <Card
+        className="!overflow-visible"
+        title="搜索条件"
+        icon={<CrosshairIcon className="size-[1.05rem]" />}
+        desc={scope === "episode" ? "从媒体库选择具体一集，只验证并替换这一集" : "影片类型自动识别；库中已有条目自动升级，没有的新增入库"}
+        action={<Segmented value={scope} onChange={(value) => { setScope(value); setSelectedItemId(""); setSelectedEpisodeId(""); setNotice(null); }} label="搜索范围" options={[{ value: "item", label: "整部资源" }, { value: "episode", label: "指定单集" }]} />}
+      >
         <form onSubmit={submit} className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          <Field label="标题" htmlFor="ds-title" className="xl:col-span-2">
-            <input
-              id="ds-title"
-              className={fieldClass}
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="影片或剧集名称"
-              required
-            />
+          <Field label={scope === "episode" ? "搜索媒体库剧名" : "标题"} htmlFor="ds-title" className={scope === "episode" ? "" : "xl:col-span-2"}>
+            <div ref={historyContainerRef} className="relative">
+              <div className="relative">
+                <input
+                  id="ds-title"
+                  className={`${fieldClass} pr-10`}
+                  value={title}
+                  onChange={(e) => { setTitle(e.target.value); if (scope === "episode") { setSelectedItemId(""); setSelectedEpisodeId(""); } }}
+                  onFocus={() => setHistoryOpen(true)}
+                  onClick={() => setHistoryOpen(true)}
+                  placeholder={scope === "episode" ? "先输入媒体库中的剧名" : "影片或剧集名称"}
+                  aria-expanded={historyOpen}
+                  aria-controls="directed-search-history"
+                  aria-haspopup="listbox"
+                  autoComplete="off"
+                  required
+                />
+                <ClockIcon className={`pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 transition-colors ${historyOpen ? "text-accent" : "text-ink-faint"}`} />
+              </div>
+
+              {historyOpen && (
+                <div id="directed-search-history" role="listbox" aria-label="搜索历史" className="absolute inset-x-0 top-full z-30 mt-2 overflow-hidden rounded-card border border-line bg-surface shadow-popover">
+                  <div className="flex items-center justify-between gap-3 border-b border-line px-3.5 py-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                        <ClockIcon className="size-3.5 text-ink-faint" />
+                        最近搜索
+                      </div>
+                      <div className="mt-0.5 truncate text-2xs text-ink-faint">选择记录可查看之前的搜索结果</div>
+                    </div>
+                    {(history.data?.items.length || 0) > 0 && (
+                      <button
+                        type="button"
+                        className="sw-focus inline-flex shrink-0 items-center gap-1 rounded-field px-2 py-1 text-2xs text-critical-ink hover:bg-critical-soft"
+                        onClick={() => { setHistoryOpen(false); setConfirmClearHistory(true); }}
+                      >
+                        <TrashIcon className="size-3.5" />清除记录
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-72 overflow-y-auto p-1.5">
+                    {history.isLoading ? (
+                      <p className="px-3 py-6 text-center text-xs text-ink-faint">正在读取搜索记录…</p>
+                    ) : history.isError ? (
+                      <p className="px-3 py-6 text-center text-xs text-critical-ink">搜索记录读取失败，请稍后重试</p>
+                    ) : history.data?.items.length ? history.data.items.map((row) => (
+                      <button
+                        key={row.id}
+                        type="button"
+                        role="option"
+                        aria-selected={jobId === row.id}
+                        className={`sw-focus flex w-full items-start gap-3 rounded-field px-3 py-2.5 text-left transition-colors ${jobId === row.id ? "bg-accent-soft" : "hover:bg-fill"}`}
+                        onClick={() => {
+                          setTitle(row.title);
+                          setYear(row.year ? String(row.year) : "");
+                          setScope(row.scope);
+                          setSelectedItemId("");
+                          setSelectedEpisodeId("");
+                          setJobId(row.id);
+                          setHistoryOpen(false);
+                          setNotice(null);
+                        }}
+                      >
+                        <StatusDot tone={row.status === "failed" ? "danger" : row.status === "success" ? "success" : row.status === "expired" || row.status === "cancelled" ? "default" : "info"} pulse={["queued", "running"].includes(row.status)} className="mt-1" />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-2">
+                            <span className="truncate text-xs font-medium text-ink">{row.title}</span>
+                            {row.scope === "episode" && <Badge tone="warning">单集</Badge>}
+                          </span>
+                          <span className="mt-1 block text-2xs text-ink-faint">{statusLabels[row.status] || row.status} · {new Date(row.created_at).toLocaleString("zh-CN", { hour12: false })}</span>
+                        </span>
+                      </button>
+                    )) : (
+                      <p className="px-3 py-8 text-center text-xs text-ink-faint">还没有搜索记录</p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           </Field>
 
-          <Field label="年份（可选）" htmlFor="ds-year">
+          {scope === "item" ? <Field label="年份（可选）" htmlFor="ds-year">
             <input
               id="ds-year"
               type="number"
@@ -128,20 +322,56 @@ export default function DirectedSearchPage() {
               value={year}
               onChange={(e) => setYear(e.target.value)}
             />
-          </Field>
+          </Field> : (
+            <>
+              <Field label="媒体库条目" htmlFor="ds-library-item">
+                <select id="ds-library-item" className={fieldClass} value={selectedItemId} onChange={(e) => { setSelectedItemId(e.target.value); setSelectedEpisodeId(""); }} disabled={!title.trim() || catalogItems.isLoading} required>
+                  <option value="">{catalogItems.isLoading ? "正在查找…" : "请选择正确的剧集"}</option>
+                  {(catalogItems.data || []).filter((row) => row.media_type === "tv" || row.media_type === "anime").map((row) => <option key={row.id} value={row.id}>{row.title}{row.year ? ` (${row.year})` : ""} · {labels[row.media_type]}</option>)}
+                </select>
+              </Field>
+              <Field label="目标单集" htmlFor="ds-episode">
+                <select id="ds-episode" className={fieldClass} value={selectedEpisodeId} onChange={(e) => setSelectedEpisodeId(e.target.value)} disabled={!selectedItemId || episodes.isLoading} required>
+                  <option value="">{episodes.isLoading ? "正在读取剧集…" : "请选择季和集"}</option>
+                  {(episodes.data?.episodes || []).map((row) => <option key={row.id} value={row.id}>S{String(row.season_number).padStart(2, "0")}E{String(row.episode_number).padStart(2, "0")}{row.title ? ` · ${row.title}` : ""}</option>)}
+                </select>
+              </Field>
+            </>
+          )}
 
           <div className="flex items-end">
             <Button
               type="submit"
-              disabled={create.isPending}
+              disabled={create.isPending || (scope === "episode" && !selectedEpisodeId)}
               loading={create.isPending}
               className="w-full"
             >
               {!create.isPending && <SearchIcon className="size-3.5" />}
-              {create.isPending ? "正在创建…" : "开始搜索"}
+              {create.isPending ? "正在创建…" : scope === "episode" ? "搜索这一集" : "开始搜索"}
             </Button>
           </div>
         </form>
+
+        {scope === "episode" && selectedEpisode?.current_file && (() => {
+          const file = selectedEpisode.current_file;
+          const health = healthLabels[file.health_status] || healthLabels.unknown;
+          return (
+            <div className="mt-4 flex flex-col gap-3 rounded-card border border-line bg-fill/55 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="truncate text-xs font-medium text-ink">当前：{file.filename}</span>
+                  <Badge tone={health.tone} dot>{health.label}</Badge>
+                  {!file.has_ready_copy && <Badge tone="outline">尚未转存</Badge>}
+                </div>
+                <p className="mt-1 text-2xs leading-5 text-ink-faint">{file.health_detail?.summary || "可先读取 Emby 已有信息；深入探测只在文件转存后可用。"}</p>
+              </div>
+              <div className="flex shrink-0 gap-2">
+                <Button type="button" size="sm" variant="secondary" onClick={() => healthCheck.mutate(false)} disabled={healthCheck.isPending}>{healthCheck.isPending && healthCheck.variables === false ? "检查中…" : "快速检查"}</Button>
+                <Button type="button" size="sm" variant="secondary" onClick={() => healthCheck.mutate(true)} disabled={healthCheck.isPending || !file.has_ready_copy}>{healthCheck.isPending && healthCheck.variables === true ? "探测中…" : "深入检查"}</Button>
+              </div>
+            </div>
+          );
+        })()}
       </Card>
 
       {job.data && (
@@ -162,16 +392,17 @@ export default function DirectedSearchPage() {
                         {job.data.mode === "upgrade" ? "升级现有资源" : "新增入库"}
                       </Badge>
                     )}
+                    {job.data.scope === "episode" && <Badge tone="warning">仅替换单集</Badge>}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-ink-faint">
                     {job.data.tmdb_id
-                      ? `${job.data.mode === "upgrade" ? "媒体库已有此条目，应用后会替换旧资源" : "媒体库中还没有此条目，应用后将新建入库"} · ${job.data.phase}`
+                      ? `${job.data.scope === "episode" ? "应用后只替换所选单集，其他集数保持不变" : job.data.mode === "upgrade" ? "媒体库已有此条目，应用后会替换旧资源" : "媒体库中还没有此条目，应用后将新建入库"} · ${job.data.phase}`
                       : job.data.phase}
                   </div>
                 </div>
               </div>
               <Badge tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : "info"} dot>
-                {job.data.status === "running" ? "搜索中" : job.data.status === "queued" ? "等待中" : job.data.status === "success" ? "已完成" : job.data.status}
+                {statusLabels[job.data.status] || job.data.status}
               </Badge>
             </div>
             {job.data.total > 0 && (
@@ -252,7 +483,7 @@ export default function DirectedSearchPage() {
                       </div>
                     </div>
                     <Badge tone={row.coverage_status === "complete" ? "success" : "warning"} dot>
-                      {row.coverage_status === "complete" ? "完整" : row.coverage_detail.missing_total ? `缺 ${row.coverage_detail.missing_total} 集` : "集数待确认"}
+                      {job.data!.scope === "episode" && row.coverage_detail.target_episode ? row.coverage_detail.target_episode : row.coverage_status === "complete" ? "完整" : row.coverage_detail.missing_total ? `缺 ${row.coverage_detail.missing_total} 集` : "集数待确认"}
                     </Badge>
                   </div>
 
@@ -264,7 +495,16 @@ export default function DirectedSearchPage() {
                     {[row.parsed_specs.resolution, row.parsed_specs.hdr, row.parsed_specs.codec, row.parsed_specs.source]
                       .filter(Boolean)
                       .map((tag) => <Badge key={tag}>{tag}</Badge>)}
-                    <Badge tone="outline">{formatSize(row.file_size)}</Badge>
+                    {job.data!.media_type === "movie" ? (
+                      <Badge tone="outline">影片 {formatSize(row.file_size)}</Badge>
+                    ) : job.data!.scope === "episode" ? (
+                      <Badge tone="outline">本集 {formatSize(row.file_size)}</Badge>
+                    ) : (
+                      <>
+                        <Badge tone="outline">代表单集 {formatSize(row.file_size)}</Badge>
+                        <Badge tone="outline">整套 {formatSize(row.total_file_size)}</Badge>
+                      </>
+                    )}
                     <Badge tone="outline">{row.parsed_specs.confidence || "未确认"}</Badge>
                     {probeBadge && <Badge tone={probeBadge.tone} dot>{probeBadge.label}</Badge>}
                   </div>
@@ -272,7 +512,7 @@ export default function DirectedSearchPage() {
                   {row.coverage_detail.expected_total ? (
                     <div className="mx-4 mt-3 rounded-field border border-line bg-fill/55 px-3 py-2.5">
                       <div className="flex items-center justify-between gap-3 text-2xs">
-                        <span className="text-ink-soft">已覆盖 {coverageLabel(row.coverage_detail)}</span>
+                        <span className="text-ink-soft">{job.data!.scope === "episode" ? `已验证目标单集 ${row.coverage_detail.target_episode || ""}` : `已覆盖 ${coverageLabel(row.coverage_detail)}`}</span>
                         <span className="sw-num font-semibold text-ink">{row.coverage_detail.coverage_percent || 0}%</span>
                       </div>
                       <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-fill-strong">
@@ -311,7 +551,7 @@ export default function DirectedSearchPage() {
                         />
                       </div>
                     </div>
-                    {Object.keys(row.episode_map).length > 0 && (
+                    {Object.keys(row.episode_map).length > 0 && job.data!.scope !== "episode" && (
                       <span className="shrink-0 self-end text-2xs text-ink-faint">
                         {coverageLabel(row.coverage_detail)}
                       </span>
@@ -369,6 +609,24 @@ export default function DirectedSearchPage() {
         </section>
       )}
 
+      {confirmClearHistory && (
+        <Modal
+          size="sm"
+          title="清除搜索记录"
+          eyebrow="定向搜索"
+          icon={<TrashIcon className="size-[1.05rem]" />}
+          onClose={() => setConfirmClearHistory(false)}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setConfirmClearHistory(false)}>取消</Button>
+              <Button variant="danger" onClick={() => clearHistory.mutate()} disabled={clearHistory.isPending} loading={clearHistory.isPending}>{clearHistory.isPending ? "正在清除…" : "确认清除"}</Button>
+            </div>
+          }
+        >
+          <p className="text-sm leading-6 text-ink-soft">将清除所有已完成、失败、取消和过期的搜索记录。正在排队或执行的搜索会保留，不会停止任务。</p>
+        </Modal>
+      )}
+
       {preview && (
         <Modal
           size="md"
@@ -387,7 +645,7 @@ export default function DirectedSearchPage() {
         >
           <div className="space-y-3">
             <div className="rounded-card border border-line bg-fill/70 p-3.5">
-              <div className="text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">当前主资源</div>
+              <div className="text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">{preview.data.scope === "episode" ? "当前单集资源" : "当前主资源"}</div>
               <div className="mt-1.5 break-all text-sm text-ink-soft">
                 {preview.data.current ? String(preview.data.current.filename || "已有资源") : "媒体库中暂无此影片"}
               </div>
@@ -398,7 +656,7 @@ export default function DirectedSearchPage() {
             </div>
 
             <div className="rounded-card border border-accent-line bg-accent-soft/60 p-3.5">
-              <div className="text-2xs font-medium uppercase tracking-eyebrow text-accent-ink">新主资源</div>
+              <div className="text-2xs font-medium uppercase tracking-eyebrow text-accent-ink">{preview.data.scope === "episode" ? "新单集资源" : "新主资源"}</div>
               <div className="mt-1.5 break-all text-sm font-medium text-ink">{preview.data.selected.filename}</div>
               <div className="mt-2 flex flex-wrap gap-1.5">
                 <Badge tone="accent">{preview.data.selected.specs.resolution || "未知"}</Badge>
@@ -418,10 +676,12 @@ export default function DirectedSearchPage() {
 
             <ul className="space-y-2 pt-1 text-xs leading-5 text-ink-soft">
               {[
-                preview.data.old_resources_replaced
+                preview.data.scope === "episode"
+                  ? "新文件转存并验证成功后才切换；只替换目标单集，其他集数保持不变。"
+                  : preview.data.old_resources_replaced
                   ? "旧资源、旧来源和库内副本记录会移除；不会删除夸克原始分享或网盘文件。"
                   : "将创建新的媒体资源记录。",
-                "仅更新受影响的 STRM、NFO 和 Emby 条目。",
+                preview.data.scope === "episode" ? "只替换目标集资源，并对该剧执行增量刷新。" : "仅更新受影响的 STRM、NFO 和 Emby 条目。",
               ].map((line) => (
                 <li key={line} className="flex gap-2">
                   <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-positive" />

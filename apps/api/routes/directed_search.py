@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import selectinload
 
 from apps.api.deps import AppSettings, CurrentAdmin, DbSession
@@ -16,6 +16,8 @@ from internal.db.models import (
     DirectedSearchJobStatus,
     DirectedSearchResult,
     DirectedSearchResultStatus,
+    ItemStatus,
+    MediaEpisode,
     MediaFile,
     MediaItem,
     MediaType,
@@ -36,6 +38,8 @@ class CreateJob(BaseModel):
     media_item_id: str | None = None
     # 省略时自动判定：确认候选后命中媒体库现有条目即按升级处理，否则新增。
     mode: str = Field(default="new", pattern="^(new|upgrade)$")
+    scope: str = Field(default="item", pattern="^(item|episode)$")
+    target_episode_id: str | None = Field(default=None, max_length=64)
 
 
 class SelectMedia(BaseModel):
@@ -62,6 +66,14 @@ def _json(value: str | None, fallback):
         return fallback
 
 
+def _episode_map_total_size(value: str | None) -> int:
+    return sum(
+        int(video.get("size") or 0)
+        for video in _json(value, {}).values()
+        if isinstance(video, dict)
+    )
+
+
 def _job_payload(job: DirectedSearchJob) -> dict:
     results = sorted(
         job.results,
@@ -83,6 +95,8 @@ def _job_payload(job: DirectedSearchJob) -> dict:
         "year": job.year,
         "media_item_id": job.media_item_id,
         "mode": job.mode,
+        "scope": job.scope,
+        "target_episode_id": job.target_episode_id,
         "tmdb_id": job.tmdb_id,
         "status": job.status.value,
         "phase": job.phase,
@@ -92,6 +106,7 @@ def _job_payload(job: DirectedSearchJob) -> dict:
         "metadata_candidates": _json(job.metadata_candidates, []),
         "created_at": job.created_at,
         "expires_at": job.expires_at,
+        "updated_at": job.updated_at,
         "results": [
             {
                 "id": row.id,
@@ -101,6 +116,8 @@ def _job_payload(job: DirectedSearchJob) -> dict:
                 "filename": row.filename,
                 "relative_path": row.relative_path,
                 "file_size": row.file_size,
+                "total_file_size": _episode_map_total_size(row.episode_map)
+                or row.file_size,
                 "parsed_specs": _json(row.parsed_specs, {}),
                 "probe_status": row.probe_status,
                 "probe_data": _json(row.probe_data, {}),
@@ -114,6 +131,22 @@ def _job_payload(job: DirectedSearchJob) -> dict:
             for row in results
         ],
         "recommended_combination": recommend_result_combination(job.results),
+    }
+
+
+def _job_summary(job: DirectedSearchJob) -> dict:
+    """Return the small subset needed by the search-history dropdown."""
+    return {
+        "id": job.id,
+        "title": job.title,
+        "media_type": job.media_type.value if job.media_type else None,
+        "year": job.year,
+        "scope": job.scope,
+        "status": job.status.value,
+        "phase": job.phase,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+        "expires_at": job.expires_at,
     }
 
 
@@ -152,8 +185,32 @@ async def create_job(payload: CreateJob, db: DbSession, admin: CurrentAdmin):
         raise HTTPException(status_code=422, detail="升级现有资源必须选择媒体条目")
     if payload.media_item_id and await db.get(MediaItem, payload.media_item_id) is None:
         raise HTTPException(status_code=404, detail="媒体条目不存在")
+    if payload.scope == "episode" and not payload.target_episode_id:
+        raise HTTPException(status_code=422, detail="单集搜索必须选择目标集")
+    if payload.scope == "item" and payload.target_episode_id:
+        raise HTTPException(status_code=422, detail="整部搜索不能携带目标集")
     now = datetime.now(timezone.utc)
-    job = DirectedSearchJob(title=payload.title.strip(), media_type=payload.media_type, year=payload.year, media_item_id=payload.media_item_id, mode=payload.mode, status=DirectedSearchJobStatus.queued, phase="排队等待", expires_at=now + timedelta(hours=24), results=[])
+    job = DirectedSearchJob(title=payload.title.strip(), media_type=payload.media_type, year=payload.year, media_item_id=payload.media_item_id, mode=payload.mode, scope=payload.scope, target_episode_id=payload.target_episode_id, status=DirectedSearchJobStatus.queued, phase="排队等待", expires_at=now + timedelta(hours=24), results=[])
+    if payload.scope == "episode":
+        selected = (
+            await db.execute(
+                select(MediaEpisode, MediaItem)
+                .join(MediaItem, MediaEpisode.media_item_id == MediaItem.id)
+                .where(MediaEpisode.id == payload.target_episode_id)
+            )
+        ).one_or_none()
+        if selected is None:
+            raise HTTPException(status_code=404, detail="目标剧集不存在")
+        episode, item = selected
+        if item.media_type not in {MediaType.tv, MediaType.anime}:
+            raise HTTPException(status_code=409, detail="只有电视剧和动漫支持单集替换")
+        job.title = item.title
+        job.year = item.year
+        job.media_type = item.media_type
+        job.tmdb_id = item.tmdb_id
+        job.media_item_id = item.id
+        job.mode = "upgrade"
+        job.phase = f"排队等待 · S{episode.season_number:02d}E{episode.episode_number:02d}"
     if payload.media_item_id:
         item = await db.get(MediaItem, payload.media_item_id)
         if item:
@@ -164,6 +221,55 @@ async def create_job(payload: CreateJob, db: DbSession, admin: CurrentAdmin):
     db.add(job)
     await db.flush()
     return _job_payload(job)
+
+
+@router.get("/jobs")
+async def list_jobs(
+    db: DbSession,
+    admin: CurrentAdmin,
+    limit: int = 30,
+):
+    rows = list(
+        (
+            await db.execute(
+                select(DirectedSearchJob)
+                .order_by(DirectedSearchJob.created_at.desc())
+                .limit(max(1, min(limit, 100)))
+            )
+        ).scalars()
+    )
+    return {"items": [_job_summary(row) for row in rows]}
+
+
+@router.delete("/jobs/history")
+async def clear_job_history(db: DbSession, admin: CurrentAdmin):
+    terminal = {
+        DirectedSearchJobStatus.success,
+        DirectedSearchJobStatus.failed,
+        DirectedSearchJobStatus.cancelled,
+        DirectedSearchJobStatus.expired,
+    }
+    ids = list(
+        (
+            await db.execute(
+                select(DirectedSearchJob.id).where(DirectedSearchJob.status.in_(terminal))
+            )
+        ).scalars()
+    )
+    if ids:
+        await db.execute(
+            delete(DirectedSearchResult).where(DirectedSearchResult.job_id.in_(ids))
+        )
+        await db.execute(delete(DirectedSearchJob).where(DirectedSearchJob.id.in_(ids)))
+    active = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(DirectedSearchJob)
+            .where(DirectedSearchJob.status.notin_(terminal))
+        )
+        or 0
+    )
+    return {"deleted": len(ids), "active_retained": active}
 
 
 @router.get("/jobs/{job_id}")
@@ -275,6 +381,10 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
     if not job:
         raise HTTPException(status_code=404, detail="定向搜索任务不存在")
     result_ids = _selection_ids(payload)
+    if job.status == DirectedSearchJobStatus.expired:
+        raise HTTPException(status_code=409, detail="搜索结果已经过期，请重新搜索")
+    if job.scope == "episode" and len(result_ids) != 1:
+        raise HTTPException(status_code=409, detail="单集替换只能选择一个候选")
     results = await _selected_results(db, job_id, result_ids)
     if any(result.status == DirectedSearchResultStatus.invalid for result in results):
         raise HTTPException(status_code=409, detail="候选未通过完整性校验，不能应用")
@@ -287,7 +397,12 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
             and result.coverage_status == "complete"
         )
         selected_filename = result.filename
-        selected_size = result.file_size
+        selected_size = (
+            result.file_size
+            if job.scope == "episode" or job.media_type == MediaType.movie
+            else _episode_map_total_size(result.episode_map)
+            or result.file_size
+        )
         selected_specs = _json(result.parsed_specs, {})
         contributions = {result.id: len(_json(result.episode_map, {}))}
     else:
@@ -317,7 +432,13 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
         )
     current = None
     if job.media_item_id:
-        row = (await db.execute(select(MediaFile).where(MediaFile.media_item_id == job.media_item_id).order_by(MediaFile.created_at).limit(1))).scalar_one_or_none()
+        query = select(MediaFile).where(
+            MediaFile.media_item_id == job.media_item_id,
+            MediaFile.status == ItemStatus.active,
+        )
+        if job.scope == "episode":
+            query = query.where(MediaFile.episode_id == job.target_episode_id)
+        row = (await db.execute(query.order_by(MediaFile.created_at).limit(1))).scalar_one_or_none()
         if row:
             current = {"filename": row.filename, "file_size": row.file_size, "resolution": row.resolution, "hdr": row.hdr_type, "codec": row.codec}
     token = secrets.token_urlsafe(24)
@@ -348,6 +469,8 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
         "emby_refresh": "仅刷新受影响条目",
         "coverage_status": "complete",
         "coverage_detail": coverage,
+        "scope": job.scope,
+        "target_episode_id": job.target_episode_id,
     }
 
 

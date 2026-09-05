@@ -91,6 +91,49 @@ class EmbyClient:
             r.raise_for_status()
             return r.json()
 
+    async def get_media_info(
+        self,
+        logical_path: str | None,
+        title: str,
+    ) -> dict[str, Any] | None:
+        """Return Emby's already persisted media fields without forcing a probe."""
+        if not self.enabled or not logical_path:
+            return None
+        expected_path = f"/media/{logical_path.lstrip('/')}"
+        async with httpx.AsyncClient(timeout=20.0, transport=self.transport) as client:
+            response = await client.get(
+                f"{self.settings.emby_url.rstrip('/')}/Items",
+                headers=self._headers(),
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Movie,Episode",
+                    "SearchTerm": title,
+                    "Fields": "Path,MediaStreams,MediaSources,RunTimeTicks",
+                    "Limit": 200,
+                },
+            )
+            response.raise_for_status()
+            return next(
+                (
+                    row
+                    for row in (response.json().get("Items") or [])
+                    if row.get("Path") == expected_path
+                ),
+                None,
+            )
+
+    async def has_active_playback(self) -> bool:
+        """Conservatively defer expensive probes/replacements during playback."""
+        if not self.enabled:
+            return False
+        async with httpx.AsyncClient(timeout=10.0, transport=self.transport) as client:
+            response = await client.get(
+                f"{self.settings.emby_url.rstrip('/')}/Sessions",
+                headers=self._headers(),
+            )
+            response.raise_for_status()
+            return any(session.get("NowPlayingItem") for session in response.json())
+
     async def sync_region_paths(self) -> dict[str, Any]:
         """Use region folders as paths while keeping one virtual library per type."""
         if not self.enabled:

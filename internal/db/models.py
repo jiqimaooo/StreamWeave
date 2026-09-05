@@ -196,6 +196,12 @@ class DirectedSearchJob(Base):
         String(64), ForeignKey("media_items.id", ondelete="SET NULL"), index=True
     )
     mode: Mapped[str] = mapped_column(String(16), default="new")
+    # ``item`` keeps the existing whole-title workflow. ``episode`` limits
+    # discovery and application to one already known TV/anime episode.
+    scope: Mapped[str] = mapped_column(String(16), default="item")
+    target_episode_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("media_episodes.id", ondelete="SET NULL"), index=True
+    )
     tmdb_id: Mapped[Optional[str]] = mapped_column(String(64))
     anilist_id: Mapped[Optional[str]] = mapped_column(String(64))
     status: Mapped[DirectedSearchJobStatus] = mapped_column(
@@ -486,6 +492,11 @@ class MediaFile(Base):
     resolution: Mapped[Optional[str]] = mapped_column(String(32))
     codec: Mapped[Optional[str]] = mapped_column(String(64))
     hdr_type: Mapped[Optional[str]] = mapped_column(String(32))
+    health_status: Mapped[str] = mapped_column(String(16), default="unknown")
+    health_detail: Mapped[Optional[str]] = mapped_column(Text)
+    health_checked_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     status: Mapped[ItemStatus] = mapped_column(
         Enum(ItemStatus), default=ItemStatus.active, index=True
     )

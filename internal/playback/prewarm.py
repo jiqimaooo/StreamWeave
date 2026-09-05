@@ -17,6 +17,7 @@ from internal.config.settings import Settings
 from internal.db.base import get_session_factory
 from internal.db.models import ItemStatus, MediaEpisode, MediaFile, MediaItem
 from internal.transfer.service import TransferService
+from internal.playback.health import refresh_passive_health
 
 logger = get_logger(__name__)
 
@@ -254,6 +255,23 @@ async def prewarm_next_episode(
             _suppress_scheduling.discard(episode.media_file_id)
         if not emby_ready:
             return False
+
+        try:
+            await refresh_passive_health(
+                session,
+                settings,
+                episode.media_file_id,
+                emby_transport=emby_transport,
+            )
+            await session.commit()
+        except Exception:  # noqa: BLE001
+            # Health classification is advisory and must never turn a
+            # successful prewarm into a playback failure.
+            await session.rollback()
+            logger.exception(
+                "Passive media health check failed media_file_id=%s",
+                episode.media_file_id,
+            )
 
         logger.info(
             "Next episode prewarm completed current_media_file_id=%s "

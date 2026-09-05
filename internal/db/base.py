@@ -156,7 +156,11 @@ async def init_db() -> None:
             await _ensure_columns(
                 conn,
                 "directed_search_jobs",
-                {"selected_result_ids": "TEXT"},
+                {
+                    "selected_result_ids": "TEXT",
+                    "scope": "VARCHAR(16) NOT NULL DEFAULT 'item'",
+                    "target_episode_id": "VARCHAR(64)",
+                },
             )
             await _ensure_columns(
                 conn,
@@ -186,6 +190,17 @@ async def init_db() -> None:
                 conn,
                 "media_sources",
                 {"source_channel": "VARCHAR(256)"},
+            )
+            await _ensure_columns(
+                conn,
+                "media_files",
+                {
+                    "health_status": "VARCHAR(16) NOT NULL DEFAULT 'unknown'",
+                    "health_detail": "TEXT",
+                    "health_checked_at": "TIMESTAMP WITH TIME ZONE"
+                    if conn.dialect.name == "postgresql"
+                    else "DATETIME",
+                },
             )
             await _ensure_columns(
                 conn,
@@ -240,6 +255,13 @@ async def init_db() -> None:
                     "CREATE UNIQUE INDEX IF NOT EXISTS "
                     "uq_personal_copies_ready_media_file "
                     "ON personal_copies (media_file_id) WHERE status = 'ready'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS "
+                    "ix_directed_search_jobs_target_episode_id "
+                    "ON directed_search_jobs (target_episode_id)"
                 )
             )
             await conn.execute(

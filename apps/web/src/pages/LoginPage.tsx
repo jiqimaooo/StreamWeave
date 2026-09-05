@@ -2,7 +2,33 @@ import { FormEvent, useState } from "react";
 import { api, setToken } from "../lib/api";
 import { navigate } from "../lib/router";
 import { Alert, Button, Field, fieldClassLg, IconButton } from "../components/ui";
-import { BrandMark, EyeIcon, KeyIcon, RadarIcon, ShieldIcon } from "../components/icons";
+import { BrandMark, CheckIcon, EyeIcon, KeyIcon, RadarIcon, ShieldIcon } from "../components/icons";
+
+const REMEMBERED_LOGIN_KEY = "streamweave_remembered_login";
+
+type RememberedLogin = { username: string; password: string };
+
+function readRememberedLogin(): RememberedLogin | null {
+  try {
+    const value = localStorage.getItem(REMEMBERED_LOGIN_KEY);
+    if (!value) return null;
+    const parsed = JSON.parse(value) as Partial<RememberedLogin>;
+    return typeof parsed.username === "string" && typeof parsed.password === "string"
+      ? { username: parsed.username, password: parsed.password }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveRememberedLogin(value: RememberedLogin | null) {
+  try {
+    if (value) localStorage.setItem(REMEMBERED_LOGIN_KEY, JSON.stringify(value));
+    else localStorage.removeItem(REMEMBERED_LOGIN_KEY);
+  } catch {
+    /* 浏览器禁用本地存储时仍允许正常登录 */
+  }
+}
 
 const highlights = [
   { icon: RadarIcon, title: "多源发现", desc: "频道目录与健康度评估自动排序可用来源" },
@@ -11,8 +37,10 @@ const highlights = [
 ];
 
 export default function LoginPage() {
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
+  const [rememberedLogin] = useState(readRememberedLogin);
+  const [username, setUsername] = useState(rememberedLogin?.username || "");
+  const [password, setPassword] = useState(rememberedLogin?.password || "");
+  const [rememberPassword, setRememberPassword] = useState(Boolean(rememberedLogin));
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [revealed, setRevealed] = useState(false);
@@ -27,6 +55,7 @@ export default function LoginPage() {
         body: JSON.stringify({ username, password }),
       });
       setToken(res.access_token);
+      saveRememberedLogin(rememberPassword ? { username, password } : null);
       navigate("/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
@@ -139,6 +168,31 @@ export default function LoginPage() {
                 </span>
               </div>
             </Field>
+
+            <label className="sw-focus inline-flex cursor-pointer items-center gap-2 rounded-field text-xs text-ink-soft">
+              <input
+                type="checkbox"
+                className="sr-only"
+                checked={rememberPassword}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  setRememberPassword(checked);
+                  if (!checked) saveRememberedLogin(null);
+                }}
+              />
+              <span
+                className={`grid size-4 place-items-center rounded-[0.3rem] border transition-colors ${
+                  rememberPassword
+                    ? "border-solid bg-solid text-solid-ink"
+                    : "border-line-strong bg-surface"
+                }`}
+                aria-hidden="true"
+              >
+                {rememberPassword && <CheckIcon className="size-3" />}
+              </span>
+              <span>记住密码</span>
+              <span className="text-2xs text-ink-faint">仅保存在当前浏览器</span>
+            </label>
 
             {error && <Alert tone="danger">{error}</Alert>}
 
