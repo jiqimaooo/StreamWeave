@@ -26,6 +26,7 @@ async def test_openlist_media_library_structure_visible(session):
     settings = get_settings()
     await DemoCatalogImporter(session, settings.seed_path).import_data()
     gen = CatalogGenerator(session, settings)
+    await session.commit()
     await gen.generate_all()
     lib = Path(settings.media_library_path)
     for name in ("电影", "电视剧", "动漫", "纪录片"):

@@ -122,8 +122,8 @@ class EmbyClient:
                 None,
             )
 
-    async def has_active_playback(self) -> bool:
-        """Conservatively defer expensive probes/replacements during playback."""
+    async def has_active_playback(self, logical_paths: set[str] | None = None) -> bool:
+        """Match known catalog paths; unknown session paths conservatively block work."""
         if not self.enabled:
             return False
         async with httpx.AsyncClient(timeout=10.0, transport=self.transport) as client:
@@ -132,7 +132,40 @@ class EmbyClient:
                 headers=self._headers(),
             )
             response.raise_for_status()
-            return any(session.get("NowPlayingItem") for session in response.json())
+            playing = [session["NowPlayingItem"] for session in response.json() if session.get("NowPlayingItem")]
+            if logical_paths is None:
+                return bool(playing)
+
+            def relative(path):
+                value = str(path or "").replace("\\", "/")
+                if "/STRM/" in value:
+                    return "STRM/" + value.split("/STRM/", 1)[1]
+                return value.lstrip("/")
+
+            root = self.settings.media_library_path.resolve()
+
+            def canonical(path):
+                value = relative(path)
+                local = (root / value).resolve()
+                # Hot-list aliases and ordinary library entries can point to
+                # the same stable STRM file. Compare their resolved ownership.
+                return str(local) if local.is_relative_to(root) else value
+
+            expected = {canonical(path) for path in logical_paths}
+            for item in playing:
+                path = item.get("Path")
+                if not path and item.get("Id"):
+                    details = await client.get(
+                        f"{self.settings.emby_url.rstrip('/')}/Items",
+                        headers=self._headers(),
+                        params={"Ids": item["Id"], "Fields": "Path", "Limit": 1},
+                    )
+                    details.raise_for_status()
+                    rows = details.json().get("Items") or []
+                    path = rows[0].get("Path") if rows else None
+                if not path or canonical(path) in expected:
+                    return True
+            return False
 
     async def sync_region_paths(self) -> dict[str, Any]:
         """Use region folders as paths while keeping one virtual library per type."""

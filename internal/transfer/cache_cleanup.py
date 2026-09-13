@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from adapters.quark.base import QuarkTransferAdapter
-from internal.db.models import CopyStatus, JobStatus, PersonalCopy, TransferJob
+from internal.db.models import CopyStatus, JobStatus, PersonalCopy, TransferJob, MediaFile
+from internal.common.leases import ActivityLease, LeaseUnavailable
+from internal.config.runtime import get_effective_settings
+from internal.emby.client import EmbyClient
+from internal.transfer.locks import TransferLock
 
 
 CleanupMode = Literal["time", "after_playback"]
@@ -135,32 +140,63 @@ async def cleanup_quark_cache(
 ) -> CacheCleanupResult:
     """Scan or delete eligible copies without touching catalog or sidecar data."""
     config.validate()
+    settings = await get_effective_settings(session)
+    lock = TransferLock(redis, allow_local=settings.app_env in {"development", "test"})
     current = _aware(now or datetime.now(timezone.utc))
     result = CacheCleanupResult(
         dry_run=dry_run,
         cache_root=cache_root,
         generated_at=current.isoformat(),
     )
-    active_file_ids = set(
-        (
-            await session.execute(
-                select(TransferJob.media_file_id).where(
-                    TransferJob.status.in_([JobStatus.pending, JobStatus.running])
-                )
-            )
-        ).scalars()
-    )
+    active_jobs = list((await session.execute(select(TransferJob).where(
+        TransferJob.status.in_([JobStatus.pending, JobStatus.running]),
+    ))).scalars())
+    active_file_ids = {job.media_file_id for job in active_jobs}
+    # A killed worker cannot finalize its job. Recover only old, timestamped
+    # records while holding the same live lease that protects a real transfer.
+    if not dry_run:
+        for job in active_jobs:
+            if job.started_at is None or (current - _aware(job.started_at)).total_seconds() <= max(120, settings.transfer_wait_timeout):
+                continue
+            media_id = job.media_file_id
+            acquired = False
+            try:
+                await session.commit()
+                acquired = await lock.acquire(media_id)
+                if not acquired:
+                    continue
+                async with lock.keepalive(media_id):
+                    await session.refresh(job)
+                    if job.status in {JobStatus.pending, JobStatus.running}:
+                        job.status = JobStatus.failed
+                        job.error_code = "lease_expired"
+                        job.error_message = "Transfer worker lease expired; retry required"
+                        job.completed_at = current
+                        await session.commit()
+                if not any(other.media_file_id == media_id and other.status in {JobStatus.pending, JobStatus.running}
+                           for other in active_jobs):
+                    active_file_ids.discard(media_id)
+            except LeaseUnavailable:
+                _fail(result, "LeaseUnavailable")
+            finally:
+                if acquired:
+                    with suppress(LeaseUnavailable):
+                        await lock.release(media_id)
     copies = list(
         (
             await session.execute(
                 select(PersonalCopy)
-                .where(PersonalCopy.status == CopyStatus.ready)
+                .where(or_(PersonalCopy.status == CopyStatus.ready, PersonalCopy.cleanup_pending.is_(True)))
                 .order_by(PersonalCopy.created_at, PersonalCopy.id)
             )
         ).scalars()
     )
     result.scanned = len(copies)
-    for copy in copies:
+    copy_ids = [copy.id for copy in copies]
+    for copy_id in copy_ids:
+        copy = await session.get(PersonalCopy, copy_id, populate_existing=True)
+        if copy is None:
+            continue
         if candidate_copy_ids is not None and copy.id not in candidate_copy_ids:
             continue
         if copy.media_file_id in active_file_ids:
@@ -170,7 +206,7 @@ async def cleanup_quark_cache(
             _skip(result, "outside_configured_root")
             continue
         eligible, reason = _eligible(copy, config, current)
-        if not eligible:
+        if not eligible and not copy.cleanup_pending:
             _skip(result, reason or "not_eligible")
             continue
         size = max(0, int(copy.file_size or 0))
@@ -197,19 +233,77 @@ async def cleanup_quark_cache(
         result.candidate_rows.append(candidate)
         if dry_run:
             continue
+        acquired = False
         try:
-            await adapter.delete_personal_file(None, copy.quark_file_id)
+            await session.commit()
+            acquired = await lock.acquire(copy.media_file_id)
+            if not acquired:
+                _skip(result, "resource_busy")
+                continue
+            async with lock.keepalive(copy.media_file_id):
+                activity = ActivityLease(await lock.backend(), f"playback:active:{copy.media_file_id}",
+                                         allow_local=lock.allow_local)
+                if await activity.is_locked():
+                    _skip(result, "active_playback")
+                    continue
+                # Direct 302 streams cannot emit heartbeats. Require an observable
+                # Emby session source before deleting previously played direct copies.
+                emby = EmbyClient(settings)
+                if (settings.playback_mode == "redirect" and settings.quark_adapter_mode == "direct"
+                        and not emby.enabled and copy.last_played_at is not None):
+                    _skip(result, "unobservable_redirect_playback")
+                    continue
+                media_file = await session.get(MediaFile, copy.media_file_id)
+                logical_path = media_file.logical_path if media_file else None
+                await session.commit()
+                if await emby.has_active_playback({logical_path} if logical_path else None):
+                    _skip(result, "active_playback")
+                    continue
+                await session.refresh(copy)
+                eligible, reason = _eligible(copy, config, current)
+                if ((copy.status != CopyStatus.ready and not copy.cleanup_pending)
+                        or (not eligible and not copy.cleanup_pending)
+                        or not _inside_cache_root(cache_root, copy.quark_path)):
+                    _skip(result, reason or "copy_changed")
+                    continue
+                active = await session.scalar(select(TransferJob.id).where(
+                    TransferJob.media_file_id == copy.media_file_id,
+                    TransferJob.status.in_([JobStatus.pending, JobStatus.running]),
+                ).limit(1))
+                shared = await session.scalar(select(PersonalCopy.id).where(
+                    PersonalCopy.quark_file_id == copy.quark_file_id,
+                    PersonalCopy.id != copy.id, PersonalCopy.status == CopyStatus.ready,
+                ).limit(1))
+                if active or shared:
+                    _skip(result, "active_transfer" if active else "shared_copy")
+                    continue
+                await session.commit()
+                # Playback starts acquire the same resource lock; no new stream
+                # can appear between this final check and remote deletion.
+                if await activity.is_locked():
+                    _skip(result, "active_playback")
+                    continue
+                await lock.assert_owned(copy.media_file_id)
+                copy.status = CopyStatus.missing
+                copy.cleanup_pending = True
+                copy.last_verified_at = current
+                await session.commit()
+                await adapter.delete_personal_file(None, copy.quark_file_id)
+                await lock.assert_owned(copy.media_file_id)
+                copy.cleanup_pending = False
+                await session.commit()
+                result.deleted += 1
+                result.actual_release_bytes += size
+                if await lock.backend() is not None:
+                    # The missing DB state invalidates versioned cache entries
+                    # even when this advisory eviction cannot reach Redis.
+                    with suppress(Exception):
+                        await lock.redis.delete(f"playurl:{copy.media_file_id}")
         except Exception as exc:  # noqa: BLE001
+            await session.rollback()
             _fail(result, type(exc).__name__)
-            continue
-        copy.status = CopyStatus.missing
-        copy.last_verified_at = current
-        await session.commit()
-        if redis is not None:
-            try:
-                await redis.delete(f"playurl:{copy.media_file_id}")
-            except Exception:  # noqa: BLE001
-                pass
-        result.deleted += 1
-        result.actual_release_bytes += size
+        finally:
+            if acquired:
+                with suppress(LeaseUnavailable):
+                    await lock.release(candidate.media_file_id)
     return result

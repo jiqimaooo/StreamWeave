@@ -6,40 +6,68 @@ import logging
 import re
 from typing import Any
 
-SENSITIVE_PATTERNS = [
-    (re.compile(r"(cookie\s*[=:]\s*)([^\s,&;]+)", re.I), r"\1***REDACTED***"),
-    (re.compile(r"(authorization\s*[=:]\s*bearer\s+)(\S+)", re.I), r"\1***REDACTED***"),
-    (re.compile(r"(api[_-]?key\s*[=:]\s*)(\S+)", re.I), r"\1***REDACTED***"),
-    (re.compile(r"(password\s*[=:]\s*)(\S+)", re.I), r"\1***REDACTED***"),
-    (re.compile(r"(token\s*[=:]\s*)(\S+)", re.I), r"\1***REDACTED***"),
-    (re.compile(r"(play_token\s*[=:]\s*)(\S+)", re.I), r"\1***REDACTED***"),
-    (re.compile(r"(X-Emby-Token[=:])(\S+)", re.I), r"\1***REDACTED***"),
-    # Strip query secrets from URLs in logs
-    (re.compile(r"([?&](?:token|stoken|sign|auth_key|access_token|cookie)=)[^&\s]+", re.I), r"\1***"),
-]
+REDACTED = "***REDACTED***"
+_SECRET_NAME = (
+    r"[\w-]*(?:cookie|password|passwd|token|api[_-]?key|secret|authorization|"
+    r"auth[_-]?key|private[_-]?key|credentials)[\w-]*|sign(?:ature)?"
+)
+_QUOTED_SECRET = re.compile(
+    rf"(?P<prefix>(?<![\w-])[\"']?(?:{_SECRET_NAME})[\"']?\s*[=:]\s*)"
+    r"(?P<quote>[\"'])(?:\\.|(?!(?P=quote))[\s\S])*(?P=quote)",
+    re.I,
+)
+_HEADER_SECRET = re.compile(
+    r"((?<![\w-])(?:set[-_])?(?:cookie|authorization)\s*[=:]\s*)"
+    r"[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*",
+    re.I,
+)
+_BARE_SECRET = re.compile(
+    rf"((?<![\w-])(?:{_SECRET_NAME})\s*[=:]\s*)[^\s,;&\"'\]}}]+",
+    re.I,
+)
+_URL_PASSWORD = re.compile(r"(://[^/\s:@]+:)[^@\s/]+(@)")
+_RECORD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__)
 
 
 def redact_text(text: str) -> str:
-    result = text
-    for pattern, repl in SENSITIVE_PATTERNS:
-        result = pattern.sub(repl, result)
+    result = _QUOTED_SECRET.sub(
+        lambda match: match["prefix"] + match["quote"] + REDACTED + match["quote"],
+        text,
+    )
+    # Cookie headers contain multiple credentials separated by semicolons;
+    # folded continuation lines belong to the same header.
+    result = _HEADER_SECRET.sub(lambda match: match[1] + REDACTED, result)
+    result = _BARE_SECRET.sub(lambda match: match[1] + REDACTED, result)
+    result = _URL_PASSWORD.sub(lambda match: match[1] + REDACTED + match[2], result)
     return result
 
 
 class RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = redact_text(record.msg)
-        if record.args:
-            if isinstance(record.args, dict):
-                record.args = {
-                    k: redact_text(str(v)) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
-            elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    redact_text(a) if isinstance(a, str) else a for a in record.args
+        if isinstance(record.msg, dict):
+            record.msg = safe_dict(record.msg)
+        record.args = _redact_value(record.args)
+        # Render before text redaction so "password=%s" cannot hide its value
+        # in a separate argument; keep level, source location and timestamps.
+        # Uvicorn's access formatter unpacks its five arguments itself.
+        if not (record.name == "uvicorn.access" and isinstance(record.args, tuple)
+                and len(record.args) == 5):
+            color_message = getattr(record, "color_message", None)
+            if isinstance(color_message, str):
+                record.color_message = redact_text(
+                    color_message % record.args if record.args else color_message
                 )
+            record.msg = redact_text(record.getMessage())
+            record.args = ()
+        if record.exc_info:
+            record.exc_text = redact_text(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact_text(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact_text(record.stack_info)
+        for name in record.__dict__.keys() - _RECORD_FIELDS:
+            record.__dict__[name] = safe_dict({name: record.__dict__[name]})[name]
         return True
 
 
@@ -57,32 +85,34 @@ def setup_logging(level: str = "INFO") -> None:
     # playback credentials in their query string.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    # Ensure filter on all existing handlers
-    for h in root.handlers:
-        if not any(isinstance(f, RedactingFilter) for f in h.filters):
-            h.addFilter(RedactingFilter())
+    # Uvicorn access/error handlers need their own filters: they do not all
+    # propagate to the root logger, and access messages include request URLs.
+    for target in (root, logging.getLogger("uvicorn"), logging.getLogger("uvicorn.access"),
+                   logging.getLogger("uvicorn.error")):
+        for handler in target.handlers:
+            if not any(isinstance(f, RedactingFilter) for f in handler.filters):
+                handler.addFilter(RedactingFilter())
 
 
 def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(name)
 
 
+def _redact_value(value: Any, hide_keys: set[str] | None = None) -> Any:
+    if isinstance(value, dict):
+        return safe_dict(value, hide_keys)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_redact_value(item, hide_keys) for item in value)
+    if isinstance(value, str):
+        return redact_text(value)
+    return value
+
+
 def safe_dict(data: dict[str, Any], hide_keys: set[str] | None = None) -> dict[str, Any]:
-    hide = hide_keys or {
-        "cookie",
-        "password",
-        "token",
-        "api_key",
-        "play_token",
-        "secret",
-        "authorization",
+    return {
+        key: REDACTED
+        if re.fullmatch(_SECRET_NAME, str(key), re.I)
+        or any(hidden.lower() in str(key).lower() for hidden in (hide_keys or set()))
+        else _redact_value(value, hide_keys)
+        for key, value in data.items()
     }
-    out: dict[str, Any] = {}
-    for k, v in data.items():
-        if k.lower() in hide or any(h in k.lower() for h in hide):
-            out[k] = "***REDACTED***"
-        elif isinstance(v, str):
-            out[k] = redact_text(v)
-        else:
-            out[k] = v
-    return out

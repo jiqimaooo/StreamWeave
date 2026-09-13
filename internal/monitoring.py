@@ -9,9 +9,10 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from internal.common.logging import redact_text, safe_dict
 from internal.db.models import SystemEvent, TaskState
 
 
@@ -239,6 +240,16 @@ async def wake_task_soon(
     return True
 
 
+async def _insert_task_state(session: AsyncSession, **values) -> TaskState:
+    # First API requests and worker startups can race to create these rows.
+    if session.bind.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    await session.execute(insert(TaskState).values(**values).on_conflict_do_nothing(index_elements=["key"]))
+    return await session.get(TaskState, values["key"])
+
+
 async def ensure_task_states(session: AsyncSession) -> None:
     await session.execute(
         delete(TaskState).where(TaskState.key.in_(DEPRECATED_TASK_KEYS))
@@ -250,12 +261,9 @@ async def ensure_task_states(session: AsyncSession) -> None:
     for key, definition in TASK_DEFINITIONS.items():
         state = states.get(key)
         if state is None:
-            state = TaskState(
-                key=key,
-                label=definition.label,
-                paused=definition.default_paused,
+            state = await _insert_task_state(
+                session, key=key, label=definition.label, paused=definition.default_paused,
             )
-            session.add(state)
         if key == "quark_cache_cleanup" and not state.task_config:
             state.task_config = json.dumps(
                 {
@@ -274,14 +282,10 @@ async def ensure_manual_task_state(session: AsyncSession) -> TaskState:
     """Create the persisted state for a manual-only maintenance operation."""
     state = await session.get(TaskState, MANUAL_TASK_KEY)
     if state is None:
-        state = TaskState(
-            key=MANUAL_TASK_KEY,
-            label=MANUAL_TASK_LABEL,
-            status="idle",
-            phase="尚未运行",
-            paused=True,
+        state = await _insert_task_state(
+            session, key=MANUAL_TASK_KEY, label=MANUAL_TASK_LABEL,
+            status="idle", phase="尚未运行", paused=True,
         )
-        session.add(state)
     else:
         state.label = MANUAL_TASK_LABEL
     await session.flush()
@@ -289,21 +293,20 @@ async def ensure_manual_task_state(session: AsyncSession) -> TaskState:
 
 
 async def recover_interrupted_tasks(session: AsyncSession) -> int:
-    """Mark work left running by a previous worker process as interrupted."""
-    states = (
-        await session.execute(select(TaskState).where(TaskState.status == "running"))
-    ).scalars().all()
-    finished_at = datetime.now(timezone.utc)
-    for state in states:
-        state.status = "failed"
-        state.phase = "服务重启导致任务中断，等待下次运行"
-        state.last_error = "Worker 重启前任务尚未完成"
-        state.last_finished_at = finished_at
-        state.run_requested = False
-        state.retry_requested = False
-        state.cancel_requested = False
-    await session.flush()
-    return len(states)
+    """Recover only expired owners; another healthy worker may still be running."""
+    now = datetime.now(timezone.utc)
+    result = await session.execute(
+        update(TaskState).execution_options(synchronize_session=False).where(
+            TaskState.status == "running",
+            or_(TaskState.run_owner.is_(None), TaskState.lease_expires_at.is_(None),
+                TaskState.lease_expires_at <= now),
+        ).values(
+            status="interrupted", phase="任务所有权过期，等待下次运行",
+            last_error="Worker 未能续约，任务已中断", last_finished_at=now,
+            run_owner=None, lease_expires_at=None, cancel_requested=False,
+        )
+    )
+    return result.rowcount
 
 
 async def get_task_state(session: AsyncSession, key: str) -> TaskState:
@@ -312,10 +315,8 @@ async def get_task_state(session: AsyncSession, key: str) -> TaskState:
         if key == MANUAL_TASK_KEY:
             return await ensure_manual_task_state(session)
         definition = TASK_DEFINITIONS[key]
-        state = TaskState(
-            key=key,
-            label=definition.label,
-            paused=definition.default_paused,
+        state = await _insert_task_state(
+            session, key=key, label=definition.label, paused=definition.default_paused,
         )
         if key == "quark_cache_cleanup":
             state.task_config = json.dumps(
@@ -326,7 +327,6 @@ async def get_task_state(session: AsyncSession, key: str) -> TaskState:
                 },
                 separators=(",", ":"),
             )
-        session.add(state)
         apply_task_defaults(state, definition)
         await session.flush()
     return state
@@ -362,14 +362,18 @@ async def add_event(
     task_key: str | None = None,
     detail: dict | str | None = None,
 ) -> None:
-    payload = json.dumps(detail, ensure_ascii=False) if isinstance(detail, dict) else detail
+    payload = (
+        json.dumps(safe_dict(detail), ensure_ascii=False)
+        if isinstance(detail, dict)
+        else redact_text(detail) if isinstance(detail, str) else detail
+    )
     session.add(
         SystemEvent(
             level=level,
             module=module,
             event_type=event_type,
             task_key=task_key,
-            message=message,
+            message=redact_text(message),
             detail=payload,
         )
     )
@@ -391,11 +395,22 @@ async def update_task_progress(
     finished: bool = False,
     next_run_at: datetime | None = None,
 ) -> TaskState:
-    state = await get_task_state(session, key)
+    from internal.task_execution import current_task_owner
+    from internal.common.leases import LeaseLost
+
+    owner = current_task_owner.get()
+    if owner is not None and owner[0] == key:
+        state = (await session.execute(select(TaskState).where(
+            TaskState.key == key, TaskState.run_owner == owner[1],
+        ).with_for_update())).scalar_one_or_none()
+        if state is None:
+            raise LeaseLost("Task ownership changed before progress publication")
+    else:
+        state = await get_task_state(session, key)
     if status is not None:
         state.status = status
     if phase is not None:
-        state.phase = phase
+        state.phase = redact_text(phase)
     if completed is not None:
         state.completed = completed
     if total is not None:
@@ -405,7 +420,7 @@ async def update_task_progress(
     if failure_count is not None:
         state.failure_count = failure_count
     if last_error is not None:
-        state.last_error = last_error
+        state.last_error = redact_text(last_error)
     if next_run_at is not None:
         state.next_run_at = next_run_at
     if status == "running" and state.last_started_at is None:
@@ -419,8 +434,7 @@ async def update_task_progress(
         state.eta_seconds = int(remaining * 3600 / state.rate_per_hour) if state.rate_per_hour else None
     if finished:
         state.last_finished_at = datetime.now(timezone.utc)
-        state.run_requested = False
-        state.retry_requested = False
+        # Requests made during a run belong to the next run and must survive.
         state.cancel_requested = False
     await session.flush()
     return state

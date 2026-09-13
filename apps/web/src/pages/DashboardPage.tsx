@@ -568,14 +568,14 @@ function TaskCard({ task }: { task: Task }) {
             size="sm"
             disabled={command.isPending || stopping || confirmCleanup.isPending}
             loading={command.isPending || stopping}
-            onClick={() => command.mutate(active ? "stop" : task.status === "failed" ? "retry" : "run")}
+            onClick={() => command.mutate(active ? "stop" : ["failed", "partial", "interrupted"].includes(task.status) ? "retry" : "run")}
           >
-            {!command.isPending && !stopping && (active ? <StopIcon className="size-3.5" /> : task.status === "failed" ? <RefreshIcon className="size-3.5" /> : <PlayIcon className="size-3.5" />)}
+            {!command.isPending && !stopping && (active ? <StopIcon className="size-3.5" /> : ["failed", "partial", "interrupted"].includes(task.status) ? <RefreshIcon className="size-3.5" /> : <PlayIcon className="size-3.5" />)}
             {command.isPending
               ? active ? "正在停止…" : "提交中…"
               : stopping ? "正在停止…"
               : active ? "停止执行"
-              : task.status === "failed" ? "重试" : quarkCleanup ? "立即预览" : "立即运行"}
+              : ["failed", "partial", "interrupted"].includes(task.status) ? "重试" : quarkCleanup ? "立即预览" : "立即运行"}
           </Button>
         </div>
       </div>
@@ -866,7 +866,7 @@ function CacheCleanupConfirmDialog({
 
 function TaskBadge({ status }: { status: string }) {
   const config: Record<string, [string, Tone]> = {
-    queued: ["等待执行", "info"], running: ["运行中", "info"], success: ["已完成", "success"], failed: ["失败", "danger"], paused: ["已暂停", "warning"], idle: ["等待中", "default"],
+    queued: ["等待执行", "info"], running: ["运行中", "info"], success: ["已完成", "success"], partial: ["部分完成", "warning"], skipped: ["已跳过", "default"], interrupted: ["已中断", "warning"], failed: ["失败", "danger"], paused: ["已暂停", "warning"], idle: ["等待中", "default"],
   };
   const [label, tone] = config[status] || [status, "default"];
   return <Badge tone={tone} dot>{label}</Badge>;

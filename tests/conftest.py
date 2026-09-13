@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import pytest_asyncio
@@ -11,9 +12,10 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 # Configure env before app import
+os.environ["APP_ENV"] = "test"
 TEST_ROOT = Path(__file__).resolve().parents[1]
-TMP = TEST_ROOT / ".pytest_tmp"
-TMP.mkdir(exist_ok=True)
+_test_directory = TemporaryDirectory(prefix="streamweave-tests-")
+TMP = Path(_test_directory.name)
 MEDIA = TMP / "media-library"
 CACHE = TMP / "mock-quark-cache"
 MEDIA.mkdir(exist_ok=True)
@@ -21,7 +23,7 @@ CACHE.mkdir(exist_ok=True)
 
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{TMP / 'test.db'}"
 os.environ["REDIS_URL"] = "redis://localhost:6379/15"
-os.environ["SECRET_KEY"] = "test-secret-key"
+os.environ["SECRET_KEY"] = "test-only-signing-key-at-least-32-bytes"
 os.environ["ENCRYPTION_KEY"] = "0123456789abcdef0123456789abcdef"
 os.environ["ADMIN_USERNAME"] = "admin"
 os.environ["ADMIN_PASSWORD"] = "admin123"
@@ -29,6 +31,7 @@ os.environ["PLAY_TOKEN"] = "TEST_PLAY_TOKEN"
 os.environ["PUBLIC_API_BASE"] = "http://testserver"
 os.environ["MEDIA_LIBRARY_PATH"] = str(MEDIA)
 os.environ["MOCK_QUARK_CACHE_PATH"] = str(CACHE)
+os.environ["LOGS_PATH"] = str(TMP / "logs")
 os.environ["SEED_PATH"] = str(TEST_ROOT / "seed" / "catalog.sample.json")
 os.environ["QUARK_ADAPTER_MODE"] = "mock"
 os.environ["TRANSFER_WAIT_TIMEOUT"] = "10"
@@ -48,6 +51,8 @@ from adapters.quark.factory import reset_quark_adapter
 
 @pytest_asyncio.fixture(autouse=True)
 async def setup_db():
+    from internal.security.rate_limit import _buckets
+    _buckets.clear()
     reset_engine()
     reset_quark_adapter()
     get_settings.cache_clear()

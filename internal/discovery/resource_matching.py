@@ -51,6 +51,27 @@ def normalize_resource_text(value: object) -> str:
     )
 
 
+_EAST_ASIAN_CHAR = r"\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af"
+
+
+def resource_text_contains_alias(value: object, alias: object) -> bool:
+    """Match an alias without accepting short CJK substrings inside prose."""
+    normalized = normalize_resource_text(alias)
+    if not normalized:
+        return False
+    if len(normalized) > 3 or normalized.isascii():
+        return normalized in normalize_resource_text(value)
+    if not all(re.fullmatch(f"[{_EAST_ASIAN_CHAR}]", char) for char in normalized):
+        return normalized in normalize_resource_text(value)
+    separated = r"[\W_]*".join(re.escape(char) for char in normalized)
+    return bool(
+        re.search(
+            rf"(?<![{_EAST_ASIAN_CHAR}]){separated}(?![{_EAST_ASIAN_CHAR}])",
+            str(value or "").casefold(),
+        )
+    )
+
+
 def extract_years(*values: object) -> set[int]:
     return {
         int(value)
@@ -129,10 +150,15 @@ def match_movie_video(
         return None
 
     aliases = tmdb_title_aliases(details, fallback_title=fallback_title)
-    context_text = normalize_resource_text(candidate_context)
-    path_text = normalize_resource_text(f"{file_name}\n{relative_path}")
-    context_matches = [alias for alias in aliases if alias in context_text]
-    path_matches = [alias for alias in aliases if alias in path_text]
+    path_context = f"{file_name}\n{relative_path}"
+    context_matches = [
+        alias for alias in aliases
+        if resource_text_contains_alias(candidate_context, alias)
+    ]
+    path_matches = [
+        alias for alias in aliases
+        if resource_text_contains_alias(path_context, alias)
+    ]
     if not context_matches and not path_matches:
         return None
 

@@ -20,6 +20,7 @@ from internal.db.models import (
 from internal.emby.client import EmbyClient
 from internal.generator.catalog_generator import CatalogGenerator
 from internal.catalog.quark_expand import expand_quark_shares
+from internal.catalog.coordination import catalog_transaction
 from internal.discovery.tmdb import (
     TMDBClient,
     hydrate_tmdb_metadata,
@@ -46,38 +47,40 @@ def _json_object(value: str | None) -> dict:
 
 @router.post("/regenerate")
 async def regenerate(db: DbSession, settings: AppSettings, admin: CurrentAdmin):
-    gen = CatalogGenerator(db, settings)
-    result = await gen.generate_all()
-    emby = await EmbyClient(settings).refresh_all_configured()
-    return {
-        "movies": result.movies,
-        "shows": result.shows,
-        "strm_files": result.strm_files,
-        "nfo_files": result.nfo_files,
-        "images": result.images,
-        "errors": result.errors,
-        "emby_refresh": emby,
-    }
+    async with catalog_transaction(db):
+        gen = CatalogGenerator(db, settings)
+        result = await gen.generate_all()
+        emby = await EmbyClient(settings).refresh_all_configured()
+        return {
+            "movies": result.movies,
+            "shows": result.shows,
+            "strm_files": result.strm_files,
+            "nfo_files": result.nfo_files,
+            "images": result.images,
+            "errors": result.errors,
+            "emby_refresh": emby,
+        }
 
 
 @router.post("/expand-quark-shares")
 async def expand_sources(
     db: DbSession, settings: AppSettings, admin: CurrentAdmin, limit: int = 100
 ):
-    adapter = get_quark_adapter(settings)
-    if not isinstance(adapter, DirectQuarkAdapter):
-        raise HTTPException(status_code=400, detail="QUARK_ADAPTER_MODE must be direct")
-    expanded = await expand_quark_shares(db, adapter, limit=max(1, min(limit, 1000)))
-    generated = await CatalogGenerator(db, settings).generate_all()
-    emby = await EmbyClient(settings).refresh_all_configured()
-    return {
-        "items_scanned": expanded.items_scanned,
-        "items_expanded": expanded.items_expanded,
-        "files_created": expanded.files_created,
-        "errors": expanded.errors + generated.errors,
-        "strm_files": generated.strm_files,
-        "emby_refresh": emby,
-    }
+    async with catalog_transaction(db):
+        adapter = get_quark_adapter(settings)
+        if not isinstance(adapter, DirectQuarkAdapter):
+            raise HTTPException(status_code=400, detail="QUARK_ADAPTER_MODE must be direct")
+        expanded = await expand_quark_shares(db, adapter, limit=max(1, min(limit, 1000)))
+        generated = await CatalogGenerator(db, settings).generate_all()
+        emby = await EmbyClient(settings).refresh_all_configured()
+        return {
+            "items_scanned": expanded.items_scanned,
+            "items_expanded": expanded.items_expanded,
+            "files_created": expanded.files_created,
+            "errors": expanded.errors + generated.errors,
+            "strm_files": generated.strm_files,
+            "emby_refresh": emby,
+        }
 
 
 @router.get("/discover/tmdb/trending")
@@ -99,18 +102,19 @@ async def tmdb_trending(
 async def tmdb_match(
     db: DbSession, settings: AppSettings, admin: CurrentAdmin, pages: int = 2
 ):
-    client = TMDBClient(settings)
-    if not client.configured:
-        raise HTTPException(status_code=400, detail="TMDB credentials are not configured")
-    result = await match_trending_catalog(db, client, pages=max(1, min(pages, 10)))
-    generated = await CatalogGenerator(db, settings).generate_all()
-    emby = await EmbyClient(settings).refresh_all_configured()
-    return {
-        "trending": result.trending,
-        "matched": result.matched,
-        "strm_files": generated.strm_files,
-        "emby_refresh": emby,
-    }
+    async with catalog_transaction(db):
+        client = TMDBClient(settings)
+        if not client.configured:
+            raise HTTPException(status_code=400, detail="TMDB credentials are not configured")
+        result = await match_trending_catalog(db, client, pages=max(1, min(pages, 10)))
+        generated = await CatalogGenerator(db, settings).generate_all()
+        emby = await EmbyClient(settings).refresh_all_configured()
+        return {
+            "trending": result.trending,
+            "matched": result.matched,
+            "strm_files": generated.strm_files,
+            "emby_refresh": emby,
+        }
 
 
 @router.get("/items")
@@ -261,6 +265,18 @@ async def check_file_health(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=503, detail="暂时无法确认 Emby 播放状态") from exc
 
+    from internal.playback.activity import media_read_activity
+    from internal.common.leases import LeaseUnavailable
+    await db.commit()
+    try:
+        async with media_read_activity(media_file_id, settings):
+            return await _deep_health(db, settings, media_file, passive)
+    except LeaseUnavailable as exc:
+        raise HTTPException(status_code=409, detail="媒体资源正在维护，请稍后重试深入探测") from exc
+
+
+async def _deep_health(db, settings, media_file, passive):
+    media_file_id = media_file.id
     adapter = get_quark_adapter(settings)
     service = TransferService(db, adapter=adapter, settings=settings)
     copy = await service.get_ready_copy(media_file_id, verify=True)
@@ -269,6 +285,7 @@ async def check_file_health(
             status_code=409,
             detail="该文件尚未转存完成，请播放或预热后再进行深入探测",
         )
+    await db.commit()
     personal = await adapter.get_personal_file(None, copy.quark_file_id)
     if not personal.exists:
         raise HTTPException(status_code=409, detail="个人空间中的缓存文件已失效")
@@ -293,7 +310,7 @@ async def check_file_health(
         combined, ensure_ascii=False, separators=(",", ":")
     )
     media_file.health_checked_at = datetime.now(timezone.utc)
-    await db.flush()
+    await db.commit()
     return combined
 
 
@@ -304,28 +321,29 @@ async def refresh_item_metadata(
     settings: AppSettings,
     admin: CurrentAdmin,
 ):
-    item = await db.get(MediaItem, media_item_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="媒体条目不存在")
-    if not item.tmdb_id:
-        raise HTTPException(status_code=400, detail="媒体条目没有 TMDB ID")
-    client = TMDBClient(settings)
-    if not client.configured:
-        raise HTTPException(status_code=400, detail="TMDB 凭据尚未配置")
-    episode_errors = await hydrate_tmdb_metadata(db, client, item)
-    generated = await CatalogGenerator(db, settings).generate_all(
-        item_ids={item.id}, fetch_episode_metadata=False
-    )
-    emby = (
-        await EmbyClient(settings).notify_media_updated(generated.paths)
-        if generated.paths
-        else {"ok": True, "updated": 0}
-    )
-    return {
-        "media_item_id": item.id,
-        "metadata_refreshed": True,
-        "episode_errors": episode_errors,
-        "nfo_files": generated.nfo_files,
-        "generation_errors": generated.errors,
-        "emby_refresh": emby,
-    }
+    async with catalog_transaction(db):
+        item = await db.get(MediaItem, media_item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="媒体条目不存在")
+        if not item.tmdb_id:
+            raise HTTPException(status_code=400, detail="媒体条目没有 TMDB ID")
+        client = TMDBClient(settings)
+        if not client.configured:
+            raise HTTPException(status_code=400, detail="TMDB 凭据尚未配置")
+        episode_errors = await hydrate_tmdb_metadata(db, client, item)
+        generated = await CatalogGenerator(db, settings).generate_all(
+            item_ids={item.id}, fetch_episode_metadata=False
+        )
+        emby = (
+            await EmbyClient(settings).notify_media_updated(generated.paths)
+            if generated.paths
+            else {"ok": True, "updated": 0}
+        )
+        return {
+            "media_item_id": item.id,
+            "metadata_refreshed": True,
+            "episode_errors": episode_errors,
+            "nfo_files": generated.nfo_files,
+            "generation_errors": generated.errors,
+            "emby_refresh": emby,
+        }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 # Ensure project root on path
@@ -15,11 +15,15 @@ if str(ROOT) not in sys.path:
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from internal.common.logging import setup_logging
+from internal.common.redis import close_redis_client, get_redis_client
+from adapters.quark.factory import shutdown_quark_adapters
 from internal.config.settings import get_settings
-from internal.db.base import get_session_factory, init_db
+from internal.db.base import close_db, get_session_factory, init_db
 from internal.db.models import AdminUser
 from internal.security.auth import hash_password
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
+from fastapi.responses import JSONResponse
 
 from apps.api.routes import (
     auth,
@@ -50,36 +54,50 @@ async def ensure_admin() -> None:
             session.add(
                 AdminUser(
                     username=app_settings.admin_username,
-                    password_hash=hash_password(app_settings.admin_password),
+                    password_hash=await asyncio.to_thread(hash_password, app_settings.admin_password),
                 )
             )
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                # Another API process may have initialized the same admin.
+                if not await session.scalar(select(AdminUser.id).where(AdminUser.username == app_settings.admin_username)):
+                    raise
+
+
+async def close_playback_clients(app: FastAPI) -> None:
+    clients = [app.state.playback_http_client, *app.state.playback_http_client_retired]
+    # Every registered client is closed, including when another close raises.
+    async with AsyncExitStack() as stack:
+        seen = set()
+        for client in clients:
+            if id(client) not in seen:
+                seen.add(id(client))
+                stack.push_async_callback(playback._close_client, client)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app_settings.media_library_path.mkdir(parents=True, exist_ok=True)
-    app_settings.mock_quark_cache_path.mkdir(parents=True, exist_ok=True)
-    app_settings.logs_path.mkdir(parents=True, exist_ok=True)
-    await init_db()
-    await ensure_admin()
-    app.state.playback_session_cache = {}
-    app.state.playback_http_client_lock = asyncio.Lock()
-    app.state.playback_http_client_responses = {}
-    app.state.playback_http_client_inflight = []
-    app.state.playback_http_client_retired = []
-    app.state.playback_http_client = playback.create_playback_http_client()
-    try:
+    from internal.playback.prewarm import shutdown_prewarm_tasks
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(close_db)
+        stack.push_async_callback(close_redis_client)
+        stack.push_async_callback(shutdown_quark_adapters)
+        app_settings.media_library_path.mkdir(parents=True, exist_ok=True)
+        app_settings.mock_quark_cache_path.mkdir(parents=True, exist_ok=True)
+        app_settings.logs_path.mkdir(parents=True, exist_ok=True)
+        await init_db()
+        await ensure_admin()
+        app.state.playback_session_cache = {}
+        app.state.playback_http_client_lock = asyncio.Lock()
+        app.state.playback_http_client_responses = {}
+        app.state.playback_http_client_inflight = []
+        app.state.playback_http_client_retired = []
+        app.state.playback_http_client = playback.create_playback_http_client()
+        stack.push_async_callback(close_playback_clients, app)
+        stack.push_async_callback(shutdown_prewarm_tasks)
         yield
-    finally:
-        clients = [app.state.playback_http_client]
-        clients.extend(app.state.playback_http_client_retired)
-        seen = set()
-        for client in clients:
-            if id(client) in seen:
-                continue
-            seen.add(id(client))
-            await playback._close_client(client)
 
 
 app = FastAPI(
@@ -127,3 +145,19 @@ async def root():
         "health": "/health",
         "quark_adapter_mode": app_settings.quark_adapter_mode,
     }
+
+
+@app.get("/ready")
+async def ready():
+    """Readiness proves dependencies are reachable, without changing their data."""
+    checks = {"database": False, "redis": False}
+    try:
+        async with asyncio.timeout(4):
+            async with get_session_factory()() as session:
+                checks["database"] = bool(await session.scalar(text("SELECT 1")))
+            client = await get_redis_client()
+            checks["redis"] = bool(await client.ping()) if client else app_settings.app_env == "test"
+    except Exception:
+        pass
+    ok = all(checks.values())
+    return JSONResponse({"status": "ok" if ok else "unavailable", **checks}, status_code=200 if ok else 503)

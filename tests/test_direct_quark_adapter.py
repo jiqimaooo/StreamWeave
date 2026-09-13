@@ -264,3 +264,21 @@ async def test_direct_personal_file_probe_marks_png_prefixed_matroska_recoverabl
     result = await adapter.validate_personal_file(None, "personal-1", "Example.mkv")
     assert result.status == "valid"
     assert result.prefix_bytes == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404, 410])
+async def test_expired_cdn_access_does_not_prove_corrupt_media(monkeypatch, status):
+    from unittest.mock import AsyncMock
+    from adapters.quark.base import PlaybackURL
+    adapter = DirectQuarkAdapter(get_settings().model_copy(update={"quark_cookie": "synthetic-cookie"}),
+                                  transport=httpx.MockTransport(lambda request: httpx.Response(status)))
+    monkeypatch.setattr(adapter, "get_playback_url", AsyncMock(return_value=PlaybackURL(
+        "https://example.invalid/expired-playback", headers={},
+    )))
+    try:
+        validation = await adapter.validate_personal_file(None, "personal-file", "Example.mkv")
+        assert validation.status == "unknown"
+        assert str(status) in validation.message
+    finally:
+        await adapter.aclose()

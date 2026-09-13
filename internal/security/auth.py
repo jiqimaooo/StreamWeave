@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from cryptography.fernet import Fernet
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 from passlib.context import CryptContext
 
 from internal.config.settings import get_settings
@@ -39,7 +40,12 @@ def create_access_token(subject: str, extra: dict[str, Any] | None = None) -> st
 
 def decode_access_token(token: str) -> dict[str, Any]:
     settings = get_settings()
-    return jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
+    return jwt.decode(
+        token,
+        settings.secret_key,
+        algorithms=[ALGORITHM],
+        options={"require": ["sub", "exp", "type"]},
+    )
 
 
 def verify_play_token(token: str | None) -> bool:
@@ -79,5 +85,5 @@ def require_token_payload(token: str) -> dict[str, Any]:
         if payload.get("type") != "access":
             raise AuthError("Invalid token type")
         return payload
-    except JWTError as exc:
+    except InvalidTokenError as exc:
         raise AuthError("Invalid or expired token") from exc

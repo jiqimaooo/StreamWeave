@@ -36,8 +36,9 @@ type Specs = { resolution?: string; hdr?: string; codec?: string; source?: strin
 type CoverageDetail = { basis?: string; metadata_source?: string; target_episode?: string; expected_total?: number; found_total?: number; recognized_total?: number; missing_total?: number; coverage_percent?: number; expected_by_season?: Record<string, number>; found_by_season?: Record<string, number>; missing_ranges?: string[]; extra_ranges?: string[]; duplicate_ranges?: string[]; unrecognized_count?: number; unrecognized_files?: string[] };
 type Result = { id: string; candidate_title: string; source_channel: string | null; share_label: string; filename: string; relative_path: string | null; file_size: number | null; total_file_size: number | null; parsed_specs: Specs; probe_status: string; probe_data: { message?: string; width?: number | null; height?: number | null; codec?: string | null; duration?: number | null }; semantic_score: number; episode_map: Record<string, Record<string, unknown>>; coverage_status: string; coverage_detail: CoverageDetail; status: string; last_error: string | null };
 type Combination = { result_ids: string[]; source_count: number; coverage_status: string; coverage_detail: CoverageDetail; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; share_label: string; contributed_episodes: number }> };
-type Job = { id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; scope: "item" | "episode"; target_episode_id: string | null; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[]; recommended_combination: Combination | null; created_at: string; updated_at: string; expires_at: string };
-type HistoryJob = Pick<Job, "id" | "title" | "media_type" | "year" | "scope" | "status" | "phase" | "created_at" | "updated_at" | "expires_at">;
+type Application = { id: string; job_id: string; status: "queued" | "running" | "partial" | "failed" | "success" | "cancelled"; can_retry: boolean; can_cancel: boolean; phase: string; phase_label: string; error: string | null; next_retry_at: string | null; result: Record<string, unknown> };
+type Job = { application: Application | null; id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; scope: "item" | "episode"; target_episode_id: string | null; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[]; recommended_combination: Combination | null; created_at: string; updated_at: string; expires_at: string };
+type HistoryJob = Pick<Job, "id" | "title" | "media_type" | "year" | "scope" | "status" | "phase" | "created_at" | "updated_at" | "expires_at" | "application">;
 type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; source_count: number; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; contributed_episodes: number }>; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string; coverage_detail: CoverageDetail; scope: "item" | "episode"; target_episode_id: string | null };
 type CatalogItem = { id: string; title: string; year: number | null; media_type: MediaType };
 type HealthDetail = { status?: string; summary?: string; reasons?: string[] };
@@ -49,8 +50,9 @@ type ApplyToast = { tone: "loading" | "success" | "danger"; title: string; detai
 const formatSize = (value: number | null) => value ? `${(value / 1024 ** 3).toFixed(value >= 10 * 1024 ** 3 ? 1 : 2)} GB` : "未知";
 const labels: Record<MediaType, string> = { movie: "电影", tv: "电视剧", anime: "动漫" };
 const isMediaType = (value: unknown): value is MediaType => value === "movie" || value === "tv" || value === "anime";
-const terminalStatuses = new Set(["success", "failed", "cancelled", "expired"]);
-const statusLabels: Record<string, string> = { queued: "等待中", running: "搜索中", success: "已完成", failed: "失败", cancelled: "已取消", expired: "已过期" };
+const terminalStatuses = new Set(["success", "partial", "interrupted", "failed", "cancelled", "expired"]);
+const statusLabels: Record<string, string> = { queued: "等待中", running: "搜索中", success: "已完成", partial: "部分完成", interrupted: "已中断", failed: "失败", cancelled: "已取消", expired: "已过期" };
+const applicationStatusLabels: Record<string, string> = { queued: "已排队", running: "执行中", partial: "部分完成，等待继续", failed: "应用失败", success: "应用完成", cancelled: "已放弃" };
 const healthLabels: Record<string, { label: string; tone: Tone }> = { healthy: { label: "未发现异常", tone: "success" }, warning: { label: "可能异常", tone: "warning" }, unknown: { label: "尚未检测", tone: "default" } };
 
 /* 探测结果的展示映射；probe_status 为 not_requested 时不渲染徽标 */
@@ -99,8 +101,14 @@ export default function DirectedSearchPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [applyToast, setApplyToast] = useState<ApplyToast | null>(null);
   const historyContainerRef = useRef<HTMLDivElement>(null);
+  const [submittedApplicationId, setSubmittedApplicationId] = useState<string | null>(null);
 
-  const job = useQuery({ queryKey: ["directed-search-job", jobId], enabled: Boolean(jobId), queryFn: () => api<Job>(`/api/v1/directed-search/jobs/${jobId}`), refetchInterval: (q) => ["queued", "running"].includes((q.state.data as Job | undefined)?.status || "") ? 1500 : false });
+  const job = useQuery({ queryKey: ["directed-search-job", jobId], enabled: Boolean(jobId), queryFn: () => api<Job>(`/api/v1/directed-search/jobs/${jobId}`), refetchInterval: (q) => {
+    const current = q.state.data as Job | undefined;
+    if (["queued", "running"].includes(current?.status || "")) return 1500;
+    if (["queued", "running"].includes(current?.application?.status || "")) return 1500;
+    return current?.application?.status === "partial" ? 5000 : false;
+  } });
   const history = useQuery({ queryKey: ["directed-search-history"], enabled: historyOpen, queryFn: () => api<{ items: HistoryJob[] }>("/api/v1/directed-search/jobs?limit=30") });
   const catalogItems = useQuery({ queryKey: ["directed-search-catalog", title], enabled: scope === "episode" && Boolean(title.trim()), queryFn: () => api<CatalogItem[]>(`/api/v1/catalog/items?query=${encodeURIComponent(title.trim())}&limit=50`) });
   const episodes = useQuery({ queryKey: ["directed-search-episodes", selectedItemId], enabled: scope === "episode" && Boolean(selectedItemId), queryFn: () => api<EpisodeResponse>(`/api/v1/catalog/items/${selectedItemId}/episodes`) });
@@ -117,35 +125,60 @@ export default function DirectedSearchPage() {
   const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => setNotice((error as Error).message) });
   const loadPreview = useMutation({ mutationFn: (resultIds: string[]) => api<Preview>(`/api/v1/directed-search/jobs/${jobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_ids: resultIds }) }).then((data) => ({ data, resultIds })), onSuccess: setPreview, onError: (error) => setNotice((error as Error).message) });
   const apply = useMutation({
-    mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_ids: preview?.resultIds, confirmation_token: preview?.data.confirmation_token }) }),
-    onMutate: () => {
-      const episodeOnly = preview?.data.scope === "episode";
-      setApplyToast({
-        tone: "loading",
-        title: episodeOnly ? "正在替换单集资源" : "正在应用新资源",
-        detail: episodeOnly
-          ? "正在转存并校验新单集，随后会更新目录并刷新 Emby。通常需要几十秒到数分钟，请勿重复点击。"
-          : "正在转存并校验所选资源，随后会生成目录并刷新 Emby。通常需要几十秒到数分钟，请勿重复点击。",
-      });
-    },
-    onSuccess: () => {
-      const episodeOnly = preview?.data.scope === "episode";
-      const message = episodeOnly ? "单集资源已安全替换，其他集数保持不变。" : "资源已应用，媒体库已按当前结果增量刷新。";
+    mutationFn: () => api<Application>(`/api/v1/directed-search/jobs/${jobId}/apply`, { method: "POST", body: JSON.stringify({ result_ids: preview?.resultIds, confirmation_token: preview?.data.confirmation_token }) }),
+    onMutate: () => setApplyToast({ tone: "loading", title: "正在提交应用任务", detail: "正在保存已确认的资源选择。" }),
+    onSuccess: (data) => {
       setPreview(null);
-      setNotice(message);
-      setApplyToast({ tone: "success", title: episodeOnly ? "单集替换完成" : "资源应用完成", detail: message });
+      setSubmittedApplicationId(data.id);
+      setApplyToast({ tone: "loading", title: applicationStatusLabels[data.status], detail: data.phase_label });
       client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
       client.invalidateQueries({ queryKey: ["directed-search-history"] });
-      client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] });
     },
     onError: (error) => {
       const message = (error as Error).message;
       setNotice(message);
-      setApplyToast({ tone: "danger", title: "资源替换未完成", detail: message });
+      setApplyToast({ tone: "danger", title: "应用任务未提交", detail: message });
     },
   });
-  const clearHistory = useMutation({ mutationFn: () => api<{ deleted: number; active_retained: number }>("/api/v1/directed-search/jobs/history", { method: "DELETE" }), onSuccess: (data) => { setConfirmClearHistory(false); setHistoryOpen(false); if (job.data && terminalStatuses.has(job.data.status)) setJobId(null); setNotice(`已清除 ${data.deleted} 条搜索记录${data.active_retained ? `，保留 ${data.active_retained} 个执行中任务` : ""}。`); client.invalidateQueries({ queryKey: ["directed-search-history"] }); }, onError: (error) => setNotice((error as Error).message) });
+  const retryApply = useMutation({
+    mutationFn: () => api<Application>(`/api/v1/directed-search/applications/${job.data?.application?.id}/retry`, { method: "POST" }),
+    onSuccess: (data) => {
+      setSubmittedApplicationId(data.id);
+      client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
+    },
+    onError: (error) => setNotice((error as Error).message),
+  });
+  const cancelApply = useMutation({
+    mutationFn: () => api<Application>(`/api/v1/directed-search/applications/${job.data?.application?.id}/cancel`, { method: "POST" }),
+    onSuccess: () => {
+      setSubmittedApplicationId(null);
+      setApplyToast(null);
+      client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
+      client.invalidateQueries({ queryKey: ["directed-search-history"] });
+      setNotice("已放弃未发布的应用，可以选择其他资源。已转存的缓存会在安全清理时处理。");
+    },
+    onError: (error) => setNotice((error as Error).message),
+  });
+  const applicationPending = Boolean(job.data?.application && !["success", "cancelled"].includes(job.data.application.status));
+  const clearHistory = useMutation({ mutationFn: () => api<{ deleted: number; active_retained: number }>("/api/v1/directed-search/jobs/history", { method: "DELETE" }), onSuccess: (data) => { setConfirmClearHistory(false); setHistoryOpen(false); if (job.data && terminalStatuses.has(job.data.status) && !applicationPending) setJobId(null); setNotice(`已清除 ${data.deleted} 条搜索记录${data.active_retained ? `，保留 ${data.active_retained} 个执行中任务` : ""}。`); client.invalidateQueries({ queryKey: ["directed-search-history"] }); }, onError: (error) => setNotice((error as Error).message) });
   const healthCheck = useMutation({ mutationFn: (deep: boolean) => api<HealthDetail>(`/api/v1/catalog/files/${selectedEpisode?.current_file?.id}/health-check?deep=${deep}`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] }), onError: (error) => setNotice((error as Error).message) });
+
+  useEffect(() => {
+    const current = job.data?.application;
+    if (!current || current.id !== submittedApplicationId) return;
+    const done = current.status === "success" || current.status === "cancelled";
+    const paused = ["partial", "failed"].includes(current.status);
+    setApplyToast({
+      tone: done ? "success" : paused ? "danger" : "loading",
+      title: applicationStatusLabels[current.status],
+      detail: current.error || current.phase_label,
+    });
+    if (done || paused) {
+      setSubmittedApplicationId(null);
+      client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] });
+      client.invalidateQueries({ queryKey: ["directed-search-history"] });
+    }
+  }, [job.data?.application, submittedApplicationId, selectedItemId, client]);
 
   useEffect(() => {
     if (!historyOpen) return;
@@ -294,13 +327,13 @@ export default function DirectedSearchPage() {
                           setNotice(null);
                         }}
                       >
-                        <StatusDot tone={row.status === "failed" ? "danger" : row.status === "success" ? "success" : row.status === "expired" || row.status === "cancelled" ? "default" : "info"} pulse={["queued", "running"].includes(row.status)} className="mt-1" />
+                        <StatusDot tone={row.status === "failed" ? "danger" : row.status === "success" ? "success" : row.status === "expired" || row.status === "cancelled" ? "default" : ["partial", "interrupted"].includes(row.status) ? "warning" : "info"} pulse={["queued", "running"].includes(row.status)} className="mt-1" />
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center gap-2">
                             <span className="truncate text-xs font-medium text-ink">{row.title}</span>
                             {row.scope === "episode" && <Badge tone="warning">单集</Badge>}
                           </span>
-                          <span className="mt-1 block text-2xs text-ink-faint">{statusLabels[row.status] || row.status} · {new Date(row.created_at).toLocaleString("zh-CN", { hour12: false })}</span>
+                          <span className="mt-1 block text-2xs text-ink-faint">{row.application ? applicationStatusLabels[row.application.status] : statusLabels[row.status] || row.status} · {new Date(row.created_at).toLocaleString("zh-CN", { hour12: false })}</span>
                         </span>
                       </button>
                     )) : (
@@ -380,7 +413,7 @@ export default function DirectedSearchPage() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
                 <StatusDot
-                  tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : "info"}
+                  tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : ["partial", "interrupted"].includes(job.data.status) ? "warning" : "info"}
                   pulse={["queued", "running"].includes(job.data.status)}
                 />
                 <div className="min-w-0">
@@ -401,7 +434,7 @@ export default function DirectedSearchPage() {
                   </div>
                 </div>
               </div>
-              <Badge tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : "info"} dot>
+              <Badge tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : ["partial", "interrupted"].includes(job.data.status) ? "warning" : "info"} dot>
                 {statusLabels[job.data.status] || job.data.status}
               </Badge>
             </div>
@@ -417,6 +450,27 @@ export default function DirectedSearchPage() {
             )}
             {job.data.error && <div className="mt-4"><Alert tone="danger">{job.data.error}</Alert></div>}
           </div>
+
+          {job.data.application && (
+            <Card title="资源应用" icon={<InfoIcon className="size-[1.05rem]" />}>
+              <div className="flex flex-wrap items-center justify-between gap-3" role="status">
+                <div>
+                  <Badge tone={job.data.application.status === "success" ? "success" : job.data.application.status === "failed" ? "danger" : job.data.application.status === "partial" ? "warning" : "info"} dot>
+                    {applicationStatusLabels[job.data.application.status]}
+                  </Badge>
+                  <p className="mt-2 text-sm text-ink">{job.data.application.phase_label}</p>
+                  {job.data.application.error && <p className="mt-1 text-xs text-ink-soft">{job.data.application.error}</p>}
+                  {job.data.application.can_retry && !job.data.application.can_cancel && <p className="mt-1 text-xs text-ink-faint">资源来源已切换，需从当前阶段继续完成发布。</p>}
+                  {job.data.application.next_retry_at && <p className="mt-1 text-xs text-ink-faint">将在 {new Date(job.data.application.next_retry_at).toLocaleTimeString("zh-CN")} 后自动继续。</p>}
+                  {["queued", "running"].includes(job.data.application.status) && <p className="mt-1 text-xs text-ink-faint">任务已保存，离开页面后仍会继续；重新打开搜索历史可查看进度。</p>}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {job.data.application.can_retry && <Button variant="secondary" size="sm" onClick={() => retryApply.mutate()} loading={retryApply.isPending} disabled={retryApply.isPending || cancelApply.isPending}>从当前阶段重试</Button>}
+                  {job.data.application.can_cancel && <Button variant="secondary" size="sm" onClick={() => cancelApply.mutate()} loading={cancelApply.isPending} disabled={cancelApply.isPending || retryApply.isPending}>放弃未发布的应用</Button>}
+                </div>
+              </div>
+            </Card>
+          )}
 
           {job.data.metadata_candidates.length > 0 && !job.data.tmdb_id && (
             <Card title="确认媒体条目" icon={<InfoIcon className="size-[1.05rem]" />} desc="点选正确的条目，影片类型将按所选候选确定">
@@ -452,7 +506,7 @@ export default function DirectedSearchPage() {
                     单个分享都有缺集，但组合 {job.data.recommended_combination.source_count} 个分享后可覆盖 {coverageLabel(job.data.recommended_combination.coverage_detail)}。
                   </p>
                 </div>
-                <Button size="sm" onClick={() => loadPreview.mutate(job.data!.recommended_combination!.result_ids)}>
+                <Button size="sm" disabled={applicationPending || !["success", "partial"].includes(job.data.status)} onClick={() => loadPreview.mutate(job.data!.recommended_combination!.result_ids)}>
                   查看组合变更
                 </Button>
               </div>
@@ -576,7 +630,7 @@ export default function DirectedSearchPage() {
                       variant="secondary"
                       size="sm"
                       onClick={() => probe.mutate(row.id)}
-                      disabled={probe.isPending}
+                      disabled={probe.isPending || applicationPending}
                       loading={probing}
                       title="读取夸克真实媒体参数，不转存文件"
                     >
@@ -586,7 +640,7 @@ export default function DirectedSearchPage() {
                     <Button
                       size="sm"
                       onClick={() => loadPreview.mutate([row.id])}
-                      disabled={row.status !== "verified" || row.coverage_status !== "complete"}
+                      disabled={applicationPending || !["success", "partial"].includes(job.data!.status) || row.status !== "verified" || row.coverage_status !== "complete"}
                     >
                       {row.coverage_status === "complete" ? "查看变更" : "需组合补齐"}
                     </Button>

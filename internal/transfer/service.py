@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -12,7 +13,8 @@ from sqlalchemy.orm import selectinload
 
 from adapters.quark.base import MediaValidation, QuarkTransferAdapter, Source
 from adapters.quark.factory import get_quark_adapter
-from internal.common.logging import get_logger
+from internal.common.logging import get_logger, redact_text
+from internal.common.leases import LeaseUnavailable
 from internal.config.settings import Settings, get_settings
 from internal.db.models import (
     CatalogTarget,
@@ -45,8 +47,9 @@ class TransferService:
         self.session = session
         self.settings = settings or get_settings()
         self.adapter = adapter or get_quark_adapter(self.settings)
-        self.lock = TransferLock(redis)
+        self.lock = TransferLock(redis, allow_local=self.settings.app_env in {"development", "test"})
         self.failures = FailureRegistry(self.settings)
+        self._active_job_id: str | None = None
 
     async def get_ready_copy(
         self,
@@ -61,18 +64,21 @@ class TransferService:
                 PersonalCopy.status == CopyStatus.ready,
             )
             .order_by(PersonalCopy.created_at.desc())
+            .execution_options(populate_existing=True)
         )
         copy = result.scalars().first()
         if not copy:
             return None
         if not verify:
             return copy
+        await self.session.commit()
         personal = await self.adapter.get_personal_file(None, copy.quark_file_id)
         if not personal.exists:
             copy.status = CopyStatus.missing
             await self.session.flush()
             return None
         media_file = await self.session.get(MediaFile, media_file_id)
+        await self.session.commit()
         try:
             validation = await self.adapter.validate_personal_file(
                 None,
@@ -116,15 +122,10 @@ class TransferService:
         verify_existing: bool = True,
     ) -> tuple[PersonalCopy | None, TransferJob | None, str | None]:
         """Ensure personal copy exists. Returns (copy, job, error)."""
-        existing = await self.get_ready_copy(
-            media_file_id,
-            verify=verify_existing,
-        )
-        if existing:
-            self.failures.resolve("resource", f"media_file:{media_file_id}")
-            return existing, None, None
-
-        acquired = await self.lock.acquire(media_file_id, ttl=self.settings.transfer_wait_timeout + 30)
+        try:
+            acquired = await self.lock.acquire(media_file_id, ttl=120)
+        except LeaseUnavailable:
+            return None, None, "coordination_unavailable"
         if not acquired:
             # Another worker is transferring — wait for copy
             if wait:
@@ -138,43 +139,58 @@ class TransferService:
             return None, None, "transfer_in_progress"
 
         try:
-            # Double-check after lock
-            existing = await self.get_ready_copy(
-                media_file_id,
-                verify=verify_existing,
-            )
-            if existing:
-                return existing, None, None
-
-            job = await self._run_transfer_with_failover(media_file_id)
-            # The HTTP request dependency normally commits after the response.
-            # Keep the distributed lock until the copy/job is committed so a
-            # concurrent Range request can see the ready copy before acquiring
-            # the lock and starting another transfer.
-            try:
-                await self.session.commit()
-            except IntegrityError:
-                await self.session.rollback()
+            async with self.lock.keepalive(media_file_id):
+                # Double-check after lock
                 existing = await self.get_ready_copy(
                     media_file_id,
                     verify=verify_existing,
                 )
                 if existing:
-                    logger.warning(
-                        "Ready copy already committed media_file_id=%s; reusing it",
-                        media_file_id,
-                    )
+                    await self.session.commit()
                     return existing, None, None
-                raise
-            if job.status == JobStatus.success and job.target_file_id:
-                copy = await self.get_ready_copy(
-                    media_file_id,
-                    verify=verify_existing,
-                )
-                return copy, job, None
-            return None, job, job.error_message or "transfer_failed"
+
+                job = await self._run_transfer_with_failover(media_file_id)
+                # The HTTP request dependency normally commits after the response.
+                # Keep the distributed lock until the copy/job is committed so a
+                # concurrent Range request can see the ready copy before acquiring
+                # the lock and starting another transfer.
+                try:
+                    await self.session.commit()
+                except IntegrityError:
+                    await self.session.rollback()
+                    existing = await self.get_ready_copy(
+                        media_file_id,
+                        verify=verify_existing,
+                    )
+                    if existing:
+                        logger.warning(
+                            "Ready copy already committed media_file_id=%s; reusing it",
+                            media_file_id,
+                        )
+                        return existing, None, None
+                    raise
+                if job.status == JobStatus.success and job.target_file_id:
+                    copy = await self.get_ready_copy(
+                        media_file_id,
+                        verify=verify_existing,
+                    )
+                    await self.session.commit()
+                    return copy, job, None
+                return None, job, job.error_message or "transfer_failed"
+        except LeaseUnavailable:
+            await self.session.rollback()
+            if self._active_job_id:
+                interrupted = await self.session.get(TransferJob, self._active_job_id)
+                if interrupted and interrupted.status == JobStatus.running:
+                    interrupted.status = JobStatus.failed
+                    interrupted.error_code = "coordination_unavailable"
+                    interrupted.error_message = "Transfer lease lost; retry required"
+                    interrupted.completed_at = datetime.now(timezone.utc)
+                    await self.session.commit()
+            return None, None, "coordination_unavailable"
         finally:
-            await self.lock.release(media_file_id)
+            with suppress(LeaseUnavailable):
+                await self.lock.release(media_file_id)
 
     async def _wait_for_copy(
         self,
@@ -184,14 +200,16 @@ class TransferService:
     ) -> PersonalCopy | None:
         deadline = asyncio.get_event_loop().time() + self.settings.transfer_wait_timeout
         while asyncio.get_event_loop().time() < deadline:
-            copy = await self.get_ready_copy(
-                media_file_id,
-                verify=verify_existing,
-            )
-            if copy:
-                return copy
+            await self.session.commit()
+            if not await self.lock.is_locked(media_file_id):
+                copy, _, error = await self.ensure_transferred(
+                    media_file_id, wait=False, verify_existing=verify_existing,
+                )
+                if copy is not None:
+                    return copy
+                if error == "coordination_unavailable":
+                    return None
             await asyncio.sleep(self.settings.transfer_poll_interval)
-            await self.session.rollback()  # refresh
         return None
 
     async def _run_transfer_with_failover(self, media_file_id: str) -> TransferJob:
@@ -218,6 +236,7 @@ class TransferService:
         self.session.add(job)
         await self.session.flush()
 
+        self._active_job_id = job.id
         last_error = "no_available_source"
         for source in sources:
             job.source_id = source.id
@@ -242,8 +261,12 @@ class TransferService:
                     source.id,
                     source.priority,
                 )
+                await self.lock.assert_owned(media_file_id)
+                await self.session.commit()
                 tx = await self.adapter.transfer(None, src, target_folder)
+                await self.lock.assert_owned(media_file_id)
                 job.external_transfer_id = tx.transfer_id
+                await self.session.commit()
 
                 # Poll if pending/running
                 status = tx.status
@@ -279,6 +302,7 @@ class TransferService:
                         # transfer, not the user's original share.  Remove it
                         # when the provider supports deletion; a failure here
                         # must not hide the source diagnosis or block failover.
+                        await self.session.commit()
                         try:
                             await self.adapter.delete_personal_file(None, target_file_id)
                         except Exception:  # noqa: BLE001
@@ -287,6 +311,7 @@ class TransferService:
                                 target_file_id,
                             )
                         continue
+                    await self.lock.assert_owned(media_file_id)
                     job.status = JobStatus.success
                     job.target_file_id = target_file_id
                     job.target_path = target_path
@@ -318,6 +343,8 @@ class TransferService:
 
                 last_error = tx.message or f"source {source.id} failed"
                 await self._invalidate_source_if_confirmed(source, src, last_error)
+            except LeaseUnavailable:
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_error = str(exc)
                 await self._invalidate_source_if_confirmed(source, src, exc)
@@ -327,8 +354,10 @@ class TransferService:
                     source.id,
                 )
 
+        await self.lock.assert_owned(media_file_id)
         job.status = JobStatus.failed
         job.error_code = "all_sources_failed"
+        last_error = redact_text(last_error)
         job.error_message = last_error
         job.completed_at = datetime.now(timezone.utc)
         await self._queue_catalog_repair(media_file)
@@ -349,6 +378,7 @@ class TransferService:
         """Confirm explicit expiry twice; timeouts and account errors stay retryable."""
         if not is_permanent_source_error(error):
             return False
+        await self.session.commit()
         try:
             checked = await self.adapter.check_share_file(None, adapter_source)
         except Exception:
@@ -374,6 +404,7 @@ class TransferService:
         file_id: str,
         filename: str | None,
     ) -> MediaValidation:
+        await self.session.commit()
         try:
             return await self.adapter.validate_personal_file(
                 None,
@@ -420,6 +451,7 @@ class TransferService:
     ) -> tuple[str, str | None, str | None, str | None]:
         deadline = asyncio.get_event_loop().time() + self.settings.transfer_wait_timeout
         while asyncio.get_event_loop().time() < deadline:
+            await self.session.commit()
             st = await self.adapter.get_transfer_status(None, transfer_id)
             if st.status == "success":
                 return "success", st.target_file_id, st.target_path, None

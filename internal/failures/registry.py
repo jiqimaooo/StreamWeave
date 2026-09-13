@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from internal.common.logging import redact_text, safe_dict
 from internal.common.paths import atomic_write_text, sanitize_name
 from internal.config.settings import Settings, get_settings
 
@@ -84,11 +85,11 @@ class FailureRegistry:
             "stable_key": stable_key,
             "title": title,
             "failure_type": FAILURE_CATEGORIES.get(kind, kind),
-            "reason": str(reason)[:2000],
+            "reason": redact_text(str(reason))[:2000],
             "attempts": int(previous.get("attempts") or 0) + 1,
             "first_failed_at": previous.get("first_failed_at") or now,
             "last_failed_at": now,
-            "detail": detail or {},
+            "detail": safe_dict(detail or {}),
         }
         atomic_write_text(marker, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return marker

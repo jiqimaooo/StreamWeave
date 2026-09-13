@@ -7,9 +7,11 @@ catalog, STRM and Emby layers.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from http.cookies import SimpleCookie
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlparse
 
@@ -57,6 +59,10 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         self.transport = transport
         self._tasks: dict[str, tuple[str, str]] = {}
         self._shared_client: httpx.AsyncClient | None = None
+        self._retired = False
+        self._client_users = 0
+        self._client_idle = asyncio.Event()
+        self._client_idle.set()
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._shared_client is None:
@@ -77,9 +83,15 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         return self._shared_client
 
     async def aclose(self) -> None:
+        self._retired = True
+        await self._client_idle.wait()
         if self._shared_client is not None:
-            await self._shared_client.aclose()
+            client = self._shared_client
             self._shared_client = None
+            await client.aclose()
+
+    def retire(self) -> None:
+        self._retired = True
 
     def _client(self) -> httpx.AsyncClient:
         headers = {
@@ -127,10 +139,29 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         size = int(item.get("size") or 0)
         return not minimum or not size or size >= minimum
 
-    async def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
-        client = await self._get_client()
-        response = await client.request(method, f"{self.BASE}{path}", **kwargs)
+    @asynccontextmanager
+    async def _client_scope(self):
+        if self._retired:
+            async with self._client() as client:
+                yield client
+            return
+        self._client_users += 1
+        self._client_idle.clear()
+        try:
+            yield await self._get_client()
+        finally:
+            self._client_users -= 1
+            if not self._client_users:
+                self._client_idle.set()
+
+    async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
+        async with self._client_scope() as client:
+            response = await client.request(method, f"{self.BASE}{path}", **kwargs)
         response.raise_for_status()
+        return response
+
+    async def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
+        response = await self._send(method, path, **kwargs)
         data = response.json()
         if data.get("code", 0) != 0:
             raise RuntimeError(data.get("message") or "Quark request failed")
@@ -404,9 +435,8 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         )
 
     async def _download_data(self, file_id: str) -> tuple[dict[str, Any], str]:
-        client = await self._get_client()
-        response = await client.post(
-            f"{self.BASE}/1/clouddrive/file/download",
+        response = await self._send(
+            "POST", "/1/clouddrive/file/download",
             params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
             json={"fids": [file_id]},
         )
@@ -428,18 +458,18 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         return data, playback_cookie
 
     async def get_personal_file(self, ctx: Any, file_id: str) -> PersonalFile:
-        try:
-            data, _ = await self._download_data(file_id)
-            row = (data.get("data") or [])[0]
-            return PersonalFile(
-                file_id=file_id,
-                name=row.get("file_name") or file_id,
-                path=row.get("file_name") or file_id,
-                size=row.get("size"),
-                exists=bool(row.get("download_url")),
-            )
-        except Exception:
+        data, _ = await self._download_data(file_id)
+        rows = data.get("data")
+        if rows == []:
             return PersonalFile(file_id=file_id, name="", path="", exists=False)
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            raise RuntimeError("Quark returned an unrecognized personal file response")
+        row = rows[0]
+        if not row.get("download_url"):
+            raise RuntimeError("Quark did not confirm personal file availability")
+        return PersonalFile(file_id=file_id, name=row.get("file_name") or file_id,
+                            path=row.get("file_name") or file_id,
+                            size=row.get("size"), exists=True)
 
     async def get_playback_url(self, ctx: Any, file_id: str) -> PlaybackURL:
         data, playback_cookie = await self._download_data(file_id)
@@ -473,25 +503,27 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
 
         try:
             play = await self.get_playback_url(ctx, file_id)
-            client = await self._get_client()
             headers = dict(play.headers or {})
             headers["Range"] = "bytes=0-63"
-            async with client.stream("GET", play.url, headers=headers) as response:
-                if response.status_code in {401, 403, 404, 410}:
-                    return MediaValidation(
-                        "invalid",
-                        f"个人文件播放地址返回 HTTP {response.status_code}",
-                    )
-                if response.status_code not in {200, 206}:
-                    return MediaValidation(
-                        "unknown",
-                        f"文件头探测暂时失败（HTTP {response.status_code}）",
-                    )
-                prefix = bytearray()
-                async for chunk in response.aiter_bytes():
-                    prefix.extend(chunk)
-                    if len(prefix) >= 64:
-                        break
+            async with self._client_scope() as client:
+                async with client.stream("GET", play.url, headers=headers) as response:
+                    if response.status_code in {401, 403, 404, 410}:
+                        # CDN credentials/URLs can expire independently of the
+                        # saved file. Only observed file bytes prove corruption.
+                        return MediaValidation(
+                            "unknown",
+                            f"个人文件播放地址暂不可用（HTTP {response.status_code}）",
+                        )
+                    if response.status_code not in {200, 206}:
+                        return MediaValidation(
+                            "unknown",
+                            f"文件头探测暂时失败（HTTP {response.status_code}）",
+                        )
+                    prefix = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        prefix.extend(chunk)
+                        if len(prefix) >= 64:
+                            break
             prefix_bytes = recoverable_video_prefix_bytes(filename, bytes(prefix[:64]))
             if prefix_bytes:
                 return MediaValidation(
@@ -509,6 +541,10 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             return MediaValidation("unknown", f"文件头探测未完成：{type(exc).__name__}")
 
     async def delete_personal_file(self, ctx: Any, file_id: str) -> None:
+        # Only a successful, explicitly empty lookup confirms an earlier deletion.
+        # Network/auth/provider errors stay retryable and retain the cleanup record.
+        if not (await self.get_personal_file(ctx, file_id)).exists:
+            return
         await self._request(
             "POST",
             "/1/clouddrive/file/delete",

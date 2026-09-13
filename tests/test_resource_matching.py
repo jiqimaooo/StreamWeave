@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from internal.discovery.resource_matching import (
     contains_excluded_marker,
+    match_movie_video,
+    resource_text_contains_alias,
     select_movie_videos,
     tmdb_title_aliases,
 )
@@ -93,3 +95,24 @@ def test_short_cjk_and_hangul_titles_remain_searchable_aliases():
 
     assert "群体" in aliases
     assert "군체" in aliases
+
+
+def test_short_cjk_alias_requires_a_title_boundary():
+    assert resource_text_contains_alias("【地母】2025 1080P", "地母")
+    assert resource_text_contains_alias("地.母.2025.1080p.mkv", "地母")
+    assert not resource_text_contains_alias("乔安娜卷入当地母亲的生活", "地母")
+
+
+def test_short_cjk_prose_does_not_match_a_generic_movie_file():
+    details = {
+        "title": "地母",
+        "original_title": "Ibu Bhumi",
+        "release_date": "2025-01-01",
+    }
+    assert match_movie_video(
+        details,
+        fallback_title="地母",
+        fallback_year=2025,
+        candidate_context="乔安娜很快卷入当地母亲的生活和社区动态",
+        video=_video("04.mp4"),
+    ) is None

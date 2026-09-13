@@ -51,6 +51,7 @@ from internal.discovery.search_index import (
 from internal.discovery.resource_matching import (
     contains_excluded_marker,
     match_movie_video,
+    resource_text_contains_alias,
     select_movie_videos,
 )
 from internal.discovery.search_sources import (
@@ -108,10 +109,9 @@ def _candidate_title_area(value: str) -> str:
 def _candidate_matches_aliases(
     candidate: SearchCandidate, aliases: set[str]
 ) -> bool:
-    title_area = _key(_candidate_title_area(candidate.title))
+    title_area = _candidate_title_area(candidate.title)
     return bool(title_area) and any(
-        alias_key and alias_key in title_area
-        for alias_key in (_key(alias) for alias in aliases)
+        resource_text_contains_alias(title_area, alias) for alias in aliases
     )
 
 
@@ -714,6 +714,8 @@ async def prefetch_search_index(
     session: AsyncSession,
     settings: Settings,
     search_client: IndependentSearchClient,
+    *,
+    outcome: dict | None = None,
 ) -> tuple[int, int]:
     """Store newly published links and atomically advance channel cursors."""
     await invalidate_excluded_index_entries(session)
@@ -731,11 +733,18 @@ async def prefetch_search_index(
         )
     ).all()
     cursors = {str(channel): message_id for channel, message_id in rows}
+    # No database transaction should remain open while remote channels respond.
+    await session.commit()
     batch = await search_client.prefetch(
         cursors,
         pages_per_channel=3,
         concurrency=max(1, settings.search_index_prefetch_concurrency),
     )
+    if outcome is not None:
+        outcome.update(
+            failed=sum(not probe.ok for probe in batch.probes),
+            succeeded_channels=sum(probe.ok for probe in batch.probes),
+        )
     await record_channel_probes(session, config.provider, batch.probes)
     inserted = await store_candidates(session, batch.candidates)
     return len({candidate.share_url for candidate in batch.candidates}), inserted

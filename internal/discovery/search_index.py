@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from internal.common.logging import redact_text
 from internal.db.models import SearchIndexEntry, SearchIndexTerm
 from internal.discovery.resource_matching import (
     RESOURCE_EXCLUSION_MARKERS,
@@ -200,7 +201,7 @@ async def mark_index_invalid(
     ).scalars().all()
     for row in rows:
         row.status = "invalid"
-        row.last_error = (error or "verified unavailable")[:1000]
+        row.last_error = redact_text(error or "verified unavailable")[:1000]
         row.last_verified_at = datetime.now(timezone.utc)
     await session.flush()
     return len(rows)

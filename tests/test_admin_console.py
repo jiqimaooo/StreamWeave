@@ -117,12 +117,12 @@ async def test_worker_restart_marks_stale_running_tasks_as_interrupted(session):
     await session.commit()
     await session.refresh(state)
 
-    assert state.status == "failed"
-    assert state.phase == "服务重启导致任务中断，等待下次运行"
-    assert state.last_error == "Worker 重启前任务尚未完成"
+    assert state.status == "interrupted"
+    assert state.phase == "任务所有权过期，等待下次运行"
+    assert state.last_error == "Worker 未能续约，任务已中断"
     assert state.last_finished_at is not None
-    assert state.run_requested is False
-    assert state.retry_requested is False
+    assert state.run_requested is True
+    assert state.retry_requested is True
 
 
 @pytest.mark.asyncio

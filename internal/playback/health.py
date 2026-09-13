@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import statistics
 import tempfile
@@ -29,7 +30,7 @@ def _float(value: Any) -> float | None:
         result = float(value)
     except (TypeError, ValueError):
         return None
-    return result if result > 0 else None
+    return result if math.isfinite(result) and result > 0 else None
 
 
 def _rate(value: Any) -> float | None:
@@ -89,7 +90,8 @@ def assess_emby_media_info(info: dict[str, Any] | None) -> dict[str, Any]:
         if duration_deviation_percent >= 1:
             reasons.append("duration_mismatch")
 
-    status = "warning" if reasons else "healthy"
+    enough_metadata = bool((average and real) or (item_ticks and source_ticks))
+    status = "warning" if reasons else "healthy" if enough_metadata else "unknown"
     if "frame_rate_mismatch" in reasons:
         summary = (
             f"平均帧率 {average:.2f}fps，偏离标称帧率 {real:.2f}fps，"
@@ -97,8 +99,10 @@ def assess_emby_media_info(info: dict[str, Any] | None) -> dict[str, Any]:
         )
     elif "duration_mismatch" in reasons:
         summary = "Emby 识别到的音视频时长不一致，建议进一步检查"
+    elif enough_metadata:
+        summary = "未发现明显的帧率或时长异常（仅元数据检查）"
     else:
-        summary = "未发现明显的帧率或时长异常"
+        summary = "视频元数据不足，无法判断帧率或时长是否异常"
 
     return {
         "status": status,
@@ -144,9 +148,10 @@ async def refresh_passive_health(
     if row is None:
         raise ValueError("媒体文件不存在")
     media_file, item = row
+    logical_path, title = media_file.logical_path, item.title
+    await session.commit()
     info = await EmbyClient(settings, transport=emby_transport).get_media_info(
-        media_file.logical_path,
-        item.title,
+        logical_path, title,
     )
     detail = assess_emby_media_info(info)
     media_file.health_status = str(detail["status"])
@@ -169,9 +174,13 @@ async def _read_range(
 ) -> bytes:
     request_headers = dict(headers)
     request_headers["Range"] = f"bytes={start}-{end}"
+    request_headers["Accept-Encoding"] = "identity"
     async with client.stream("GET", url, headers=request_headers) as response:
         if response.status_code != 206:
             raise RuntimeError("网盘播放地址不支持安全的分段探测")
+        content_range = response.headers.get("content-range", "")
+        if not content_range.startswith(f"bytes {start}-{end}/"):
+            raise RuntimeError("网盘返回的视频探测区间与请求不一致")
         expected = end - start + 1
         payload = bytearray()
         async for chunk in response.aiter_bytes():
@@ -179,8 +188,8 @@ async def _read_range(
             if remaining <= 0:
                 break
             payload.extend(chunk[:remaining])
-        if not payload:
-            raise RuntimeError("没有读取到可分析的视频片段")
+        if len(payload) != expected:
+            raise RuntimeError("读取到的视频片段不完整")
         return bytes(payload)
 
 
@@ -192,6 +201,8 @@ async def _run_ffprobe(path: str, *, intervals: str | None = None) -> dict[str, 
         "ffprobe",
         "-v",
         "error",
+        "-select_streams",
+        "v:0",
     ]
     if intervals:
         command.extend(["-read_intervals", intervals, "-show_packets"])
@@ -201,7 +212,7 @@ async def _run_ffprobe(path: str, *, intervals: str | None = None) -> dict[str, 
             (
                 "format=duration:"
                 "stream=index,codec_type,codec_name,width,height,r_frame_rate,"
-                "avg_frame_rate,duration:packet=pts_time,duration_time"
+                "avg_frame_rate,duration:packet=stream_index,pts_time,dts_time,duration_time"
             ),
             "-of",
             "json",
@@ -217,9 +228,11 @@ async def _run_ffprobe(path: str, *, intervals: str | None = None) -> dict[str, 
         stdout, stderr = await asyncio.wait_for(
             process.communicate(), timeout=FFPROBE_TIMEOUT_SECONDS
         )
-    except TimeoutError:
+    except (TimeoutError, asyncio.CancelledError) as exc:
         process.kill()
         await process.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise RuntimeError("视频深入探测超时") from None
     try:
         payload = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
@@ -231,22 +244,54 @@ async def _run_ffprobe(path: str, *, intervals: str | None = None) -> dict[str, 
     return payload
 
 
-def _packet_gap_count(packets: list[dict[str, Any]]) -> tuple[int, float | None]:
-    points = sorted(
-        value
-        for value in (_float(packet.get("pts_time")) for packet in packets)
-        if value is not None
-    )
+def _video_points(packets: list[dict[str, Any]], stream_index: int | None = None) -> list[float]:
+    points = []
+    for packet in packets:
+        if stream_index is not None and packet.get("stream_index") != stream_index:
+            continue
+        try:
+            value = float(packet.get("pts_time"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            points.append(value)
+    return sorted(set(points))
+
+
+def _packet_gap_count(packets: list[dict[str, Any]], stream_index: int | None = None) -> tuple[int, float | None]:
+    # One invocation is exactly one seek window. Audio PTS and jumps between
+    # independent windows must never conceal video discontinuities.
+    points = _video_points(packets, stream_index)
     if len(points) < 3:
         return 0, None
-    deltas = [right - left for left, right in zip(points, points[1:]) if right > left]
-    normal = [value for value in deltas if value < 0.2]
+    deltas = [right - left for left, right in zip(points, points[1:])]
+    normal = [value for value in deltas if 0 < value < 0.2]
     median = statistics.median(normal) if normal else None
-    threshold = max(0.2, (median or 0.04) * 4)
-    # Jumps above five seconds are boundaries between the three sampled
-    # windows, not packet discontinuities inside one window.
-    gaps = [value for value in deltas if threshold < value <= 5]
+    threshold = max(0.075, (median or 0.04) * 1.75)
+    gaps = [value for value in deltas if value > threshold]
     return len(gaps), round(max(gaps), 3) if gaps else None
+
+
+def _assess_packet_windows(windows: list[dict[str, Any]], stream_index: int) -> dict[str, Any]:
+    gap_count = 0
+    max_gap = None
+    sampled_windows = 0
+    for window in windows:
+        packets = window.get("packets") or []
+        points = _video_points(packets, stream_index)
+        if len(points) >= 10 and points[-1] - points[0] >= 0.25:
+            sampled_windows += 1
+        count, gap = _packet_gap_count(packets, stream_index)
+        gap_count += count
+        if gap is not None:
+            max_gap = max(max_gap or 0, gap)
+    return {
+        "timestamp_gap_count": gap_count,
+        "largest_timestamp_gap_seconds": max_gap,
+        "sampled_windows": sampled_windows,
+        "requested_windows": len(windows),
+        "complete": bool(windows) and sampled_windows == len(windows),
+    }
 
 
 async def deep_probe_personal_file(
@@ -286,11 +331,6 @@ async def deep_probe_personal_file(
 
         header = await _run_ffprobe(sample_path)
         duration = _float((header.get("format") or {}).get("duration"))
-        intervals = None
-        if duration and duration > 20:
-            starts_seconds = (0, duration / 2, max(0, duration - 5))
-            intervals = ",".join(f"{value:.3f}%+5" for value in starts_seconds)
-        packets = await _run_ffprobe(sample_path, intervals=intervals) if intervals else header
         video = next(
             (
                 row
@@ -304,23 +344,35 @@ async def deep_probe_personal_file(
         average = _rate(video.get("avg_frame_rate"))
         real = _rate(video.get("r_frame_rate"))
         deviation = abs(average - real) * 100 / real if average and real else None
-        gap_count, max_gap = _packet_gap_count(packets.get("packets") or [])
+        starts_seconds = sorted({0.0, duration / 2, max(0.0, duration - 5)}) if duration and duration > 20 else [0.0]
+        windows = []
+        for start_second in starts_seconds:
+            try:
+                windows.append(await _run_ffprobe(sample_path, intervals=f"{start_second:.3f}%+5"))
+            except RuntimeError:
+                windows.append({"packets": []})
+        sample_result = _assess_packet_windows(windows, int(video.get("index", 0)))
+        gap_count = sample_result["timestamp_gap_count"]
+        max_gap = sample_result["largest_timestamp_gap_seconds"]
         reasons = []
         if deviation is not None and deviation >= 2:
             reasons.append("frame_rate_mismatch")
         if gap_count:
             reasons.append("timestamp_gap")
         return {
-            "status": "warning" if reasons else "healthy",
+            "status": "warning" if reasons else "healthy" if sample_result["complete"] else "unknown",
             "summary": (
                 "抽样检测到帧率或时间戳异常，建议替换片源"
                 if reasons
-                else "抽样检查未发现明显异常"
+                else "视频包抽样检查未发现明显异常" if sample_result["complete"]
+                else "部分探测窗口没有足够的视频包，无法判断媒体健康状态"
             ),
             "source": "bounded_ffprobe",
             "reasons": reasons,
             "sampled_bytes": sampled_bytes,
             "sample_limit_bytes": MAX_SAMPLE_BYTES,
+            "sampled_windows": sample_result["sampled_windows"],
+            "requested_windows": sample_result["requested_windows"],
             "video": {
                 "codec": video.get("codec_name"),
                 "width": video.get("width"),

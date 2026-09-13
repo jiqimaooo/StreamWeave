@@ -90,6 +90,8 @@ class DirectedSearchJobStatus(str, enum.Enum):
     failed = "failed"
     cancelled = "cancelled"
     expired = "expired"
+    partial = "partial"
+    interrupted = "interrupted"
 
 
 class DirectedSearchResultStatus(str, enum.Enum):
@@ -215,12 +217,42 @@ class DirectedSearchJob(Base):
     selected_result_id: Mapped[Optional[str]] = mapped_column(String(64))
     selected_result_ids: Mapped[Optional[str]] = mapped_column(Text)
     confirmation_token: Mapped[Optional[str]] = mapped_column(String(128))
+    run_owner: Mapped[Optional[str]] = mapped_column(String(128))
+    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     results: Mapped[List[DirectedSearchResult]] = relationship(
         back_populates="job", cascade="all, delete-orphan"
+    )
+
+
+class DirectedSearchApplication(Base):
+    """Durable, confirmed application with resumable publication stages."""
+
+    __tablename__ = "directed_search_applications"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("directed_search_jobs.id", ondelete="CASCADE"), index=True
+    )
+    confirmation_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    target_key: Mapped[str] = mapped_column(String(256))
+    active_key: Mapped[Optional[str]] = mapped_column(String(256), unique=True)
+    result_ids: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    run_owner: Mapped[Optional[str]] = mapped_column(String(64))
+    phase: Mapped[str] = mapped_column(String(32), default="prepare")
+    state: Mapped[str] = mapped_column(Text, default="{}")
+    result: Mapped[Optional[str]] = mapped_column(Text)
+    error: Mapped[Optional[str]] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
 
@@ -557,6 +589,7 @@ class PersonalCopy(Base):
         String(64), ForeignKey("media_sources.id", ondelete="SET NULL")
     )
     quark_file_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    cleanup_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     quark_parent_id: Mapped[Optional[str]] = mapped_column(String(256))
     quark_path: Mapped[Optional[str]] = mapped_column(String(1024))
     fingerprint: Mapped[Optional[str]] = mapped_column(String(256), index=True)
@@ -648,6 +681,9 @@ class TaskState(Base):
     task_config: Mapped[Optional[str]] = mapped_column(Text)
     result_detail: Mapped[Optional[str]] = mapped_column(Text)
     run_payload: Mapped[Optional[str]] = mapped_column(Text)
+    run_owner: Mapped[Optional[str]] = mapped_column(String(128))
+    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     paused: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     run_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     retry_requested: Mapped[bool] = mapped_column(Boolean, default=False)

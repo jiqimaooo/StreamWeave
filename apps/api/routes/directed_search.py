@@ -11,8 +11,10 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import selectinload
 
 from apps.api.deps import AppSettings, CurrentAdmin, DbSession
+from internal.common.logging import redact_text, safe_dict
 from internal.db.models import (
     DirectedSearchJob,
+    DirectedSearchApplication,
     DirectedSearchJobStatus,
     DirectedSearchResult,
     DirectedSearchResultStatus,
@@ -26,6 +28,10 @@ from internal.discovery.directed_search import (
     combine_result_coverage,
     recommend_result_combination,
 )
+from internal.discovery.directed_application import (
+    ApplicationDeferred, abandon_application, application_payload, latest_application, retry_application,
+)
+from internal.common.leases import LeaseUnavailable
 
 router = APIRouter(prefix="/directed-search", tags=["directed-search"])
 
@@ -74,7 +80,7 @@ def _episode_map_total_size(value: str | None) -> int:
     )
 
 
-def _job_payload(job: DirectedSearchJob) -> dict:
+def _job_payload(job: DirectedSearchJob, application=None) -> dict:
     results = sorted(
         job.results,
         key=lambda value: (
@@ -107,6 +113,7 @@ def _job_payload(job: DirectedSearchJob) -> dict:
         "created_at": job.created_at,
         "expires_at": job.expires_at,
         "updated_at": job.updated_at,
+        "application": application_payload(application) if application else None,
         "results": [
             {
                 "id": row.id,
@@ -134,7 +141,7 @@ def _job_payload(job: DirectedSearchJob) -> dict:
     }
 
 
-def _job_summary(job: DirectedSearchJob) -> dict:
+def _job_summary(job: DirectedSearchJob, application=None) -> dict:
     """Return the small subset needed by the search-history dropdown."""
     return {
         "id": job.id,
@@ -147,6 +154,7 @@ def _job_summary(job: DirectedSearchJob) -> dict:
         "created_at": job.created_at,
         "updated_at": job.updated_at,
         "expires_at": job.expires_at,
+        "application": application_payload(application) if application else None,
     }
 
 
@@ -238,13 +246,18 @@ async def list_jobs(
             )
         ).scalars()
     )
-    return {"items": [_job_summary(row) for row in rows]}
+    applications = list((await db.scalars(select(DirectedSearchApplication).where(
+        DirectedSearchApplication.job_id.in_([row.id for row in rows])
+    ).order_by(DirectedSearchApplication.created_at, DirectedSearchApplication.id))).all())
+    latest = {row.job_id: row for row in applications}
+    return {"items": [_job_summary(row, latest.get(row.id)) for row in rows]}
 
 
 @router.delete("/jobs/history")
 async def clear_job_history(db: DbSession, admin: CurrentAdmin):
     terminal = {
         DirectedSearchJobStatus.success,
+        DirectedSearchJobStatus.partial,
         DirectedSearchJobStatus.failed,
         DirectedSearchJobStatus.cancelled,
         DirectedSearchJobStatus.expired,
@@ -253,10 +266,20 @@ async def clear_job_history(db: DbSession, admin: CurrentAdmin):
         (
             await db.execute(
                 select(DirectedSearchJob.id).where(DirectedSearchJob.status.in_(terminal))
+                .with_for_update()
             )
         ).scalars()
     )
     if ids:
+        protected = set((await db.scalars(select(DirectedSearchApplication.job_id).where(
+            DirectedSearchApplication.job_id.in_(ids),
+            DirectedSearchApplication.active_key.is_not(None),
+        ))).all())
+        ids = [job_id for job_id in ids if job_id not in protected]
+    if ids:
+        await db.execute(delete(DirectedSearchApplication).where(
+            DirectedSearchApplication.job_id.in_(ids)
+        ))
         await db.execute(
             delete(DirectedSearchResult).where(DirectedSearchResult.job_id.in_(ids))
         )
@@ -265,7 +288,6 @@ async def clear_job_history(db: DbSession, admin: CurrentAdmin):
         await db.scalar(
             select(func.count())
             .select_from(DirectedSearchJob)
-            .where(DirectedSearchJob.status.notin_(terminal))
         )
         or 0
     )
@@ -277,14 +299,18 @@ async def get_job(job_id: str, db: DbSession, admin: CurrentAdmin):
     job = (await db.execute(select(DirectedSearchJob).where(DirectedSearchJob.id == job_id).options(selectinload(DirectedSearchJob.results)))).scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="定向搜索任务不存在")
-    return _job_payload(job)
+    return _job_payload(job, await latest_application(db, job.id))
 
 
 @router.post("/jobs/{job_id}/select-media")
 async def select_media(job_id: str, payload: SelectMedia, db: DbSession, admin: CurrentAdmin):
-    job = await db.get(DirectedSearchJob, job_id)
+    job = await db.scalar(select(DirectedSearchJob).where(
+        DirectedSearchJob.id == job_id
+    ).with_for_update())
     if not job:
         raise HTTPException(status_code=404, detail="定向搜索任务不存在")
+    if job.status != DirectedSearchJobStatus.success or job.tmdb_id:
+        raise HTTPException(status_code=409, detail="当前任务不能重新选择媒体条目，请新建搜索")
     candidates = _json(job.metadata_candidates, [])
     selected = next(
         (
@@ -368,21 +394,31 @@ async def probe_result(job_id: str, result_id: str, db: DbSession, settings: App
                 result.parsed_specs = json.dumps(specs, ensure_ascii=False)
             if not confirmed:
                 data["message"] = "夸克分享接口未返回可确认的媒体参数，已保留文件名推断结果"
-            result.probe_data = json.dumps(data, ensure_ascii=False)
+            result.probe_data = json.dumps(safe_dict(data), ensure_ascii=False)
         except Exception as exc:
             result.probe_status = "failed"
-            result.probe_data = json.dumps({"message": f"探测失败：{str(exc)[:300]}"}, ensure_ascii=False)
+            result.probe_data = json.dumps({"message": f"探测失败：{redact_text(str(exc))[:300]}"}, ensure_ascii=False)
     return {"probe_status": result.probe_status, "probe_data": _json(result.probe_data, {})}
 
 
 @router.post("/jobs/{job_id}/apply-preview")
 async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admin: CurrentAdmin):
-    job = await db.get(DirectedSearchJob, job_id)
+    job = await db.scalar(select(DirectedSearchJob).where(
+        DirectedSearchJob.id == job_id
+    ).with_for_update())
     if not job:
         raise HTTPException(status_code=404, detail="定向搜索任务不存在")
     result_ids = _selection_ids(payload)
-    if job.status == DirectedSearchJobStatus.expired:
+    if job.status not in {DirectedSearchJobStatus.success, DirectedSearchJobStatus.partial}:
+        raise HTTPException(status_code=409, detail="只有已完成且未取消的搜索可以应用")
+    if job.expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
         raise HTTPException(status_code=409, detail="搜索结果已经过期，请重新搜索")
+    pending = await db.scalar(select(DirectedSearchApplication.id).where(
+        DirectedSearchApplication.job_id == job_id,
+        DirectedSearchApplication.active_key.is_not(None),
+    ))
+    if pending:
+        raise HTTPException(status_code=409, detail="已有未完成的资源应用，请先完成或重试原任务")
     if job.scope == "episode" and len(result_ids) != 1:
         raise HTTPException(status_code=409, detail="单集替换只能选择一个候选")
     results = await _selected_results(db, job_id, result_ids)
@@ -474,24 +510,53 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
     }
 
 
-@router.post("/jobs/{job_id}/apply")
+@router.post("/jobs/{job_id}/apply", status_code=202)
 async def apply_result(job_id: str, payload: ApplyRequest, db: DbSession, settings: AppSettings, admin: CurrentAdmin):
     from internal.discovery.directed_search import apply_directed_search
     result_ids = _selection_ids(payload)
     await db.commit()
     try:
         return await apply_directed_search(job_id, result_ids, payload.confirmation_token, settings)
-    except ValueError as exc:
+    except (ValueError, ApplicationDeferred) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/applications/{application_id}/retry", status_code=202)
+async def retry_apply(application_id: str, db: DbSession, admin: CurrentAdmin):
+    await db.commit()
+    try:
+        return await retry_application(application_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/applications/{application_id}/cancel")
+async def cancel_apply(application_id: str, db: DbSession, settings: AppSettings, admin: CurrentAdmin):
+    await db.commit()
+    try:
+        return await abandon_application(application_id, settings)
+    except (ValueError, ApplicationDeferred) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LeaseUnavailable as exc:
+        raise HTTPException(status_code=503, detail="资源协调服务暂时不可用，请稍后重试") from exc
 
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str, db: DbSession, admin: CurrentAdmin):
-    job = await db.get(DirectedSearchJob, job_id)
+    job = await db.scalar(select(DirectedSearchJob).where(
+        DirectedSearchJob.id == job_id
+    ).with_for_update())
     if not job:
         raise HTTPException(status_code=404, detail="定向搜索任务不存在")
-    if job.status in {DirectedSearchJobStatus.success, DirectedSearchJobStatus.failed, DirectedSearchJobStatus.expired}:
+    if await db.scalar(select(DirectedSearchApplication.id).where(
+        DirectedSearchApplication.job_id == job_id,
+        DirectedSearchApplication.active_key.is_not(None),
+    )):
+        raise HTTPException(status_code=409, detail="资源应用已确认，不能取消；失败阶段可安全重试")
+    if job.status in {DirectedSearchJobStatus.failed, DirectedSearchJobStatus.expired}:
         raise HTTPException(status_code=409, detail="任务已经结束")
     job.status = DirectedSearchJobStatus.cancelled
     job.phase = "已取消"
+    job.confirmation_token = None
+    job.selected_result_ids = None
     return {"ok": True}

@@ -236,6 +236,7 @@ async def test_hybrid_search_uses_local_candidate_and_keeps_strm_path(session):
             .where(MediaItem.id == "mi_demo_tv_001")
         )
     ).scalar_one()
+    await session.commit()
     before = await CatalogGenerator(session, settings).generate_all()
     original_path = next(
         path.relative_to(Path(settings.media_library_path))
@@ -312,6 +313,7 @@ async def test_hybrid_search_uses_local_candidate_and_keeps_strm_path(session):
         limit=1,
     )
     assert result.matched == 1
+    await session.commit()
     await CatalogGenerator(session, settings).generate_all()
     after_paths = {
         path.relative_to(Path(settings.media_library_path))

@@ -70,4 +70,6 @@ def settings_fingerprint(settings: Settings) -> tuple[str, ...]:
         settings.quark_api_base,
         settings.quark_cache_root,
         str(settings.mock_quark_cache_path),
+        str(settings.quark_min_video_size_mb),
+        settings.public_api_base,
     )

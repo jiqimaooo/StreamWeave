@@ -18,6 +18,7 @@ from internal.common.paths import (
     sanitize_name,
 )
 from internal.config.settings import get_settings
+from internal.catalog.coordination import catalog_write
 from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
@@ -138,6 +139,7 @@ async def test_douban_hot_views_mirror_only_current_matched_items(session):
     session.add_all([movie_target, tv_target])
     await session.flush()
 
+    await session.commit()
     await CatalogGenerator(session, settings).generate_all()
 
     root = Path(settings.media_library_path) / "STRM"
@@ -157,6 +159,7 @@ async def test_douban_hot_views_mirror_only_current_matched_items(session):
         target.source = "hot_archive"
         target.collection_ranks = None
     await session.flush()
+    await session.commit()
     await CatalogGenerator(session, settings).generate_all()
 
     assert not list((root / "豆瓣热门电影").rglob("*.strm"))
@@ -210,6 +213,7 @@ async def test_strm_content(session):
     importer = DemoCatalogImporter(session, settings.seed_path)
     await importer.import_data()
     gen = CatalogGenerator(session, settings)
+    await session.commit()
     await gen.generate_all()
     await session.commit()
 
@@ -230,6 +234,7 @@ async def test_unchanged_strm_keeps_mtime(session):
     settings = get_settings()
     await DemoCatalogImporter(session, settings.seed_path).import_data()
     gen = CatalogGenerator(session, settings)
+    await session.commit()
     await gen.generate_all()
 
     strm = next((Path(settings.media_library_path) / "STRM" / "电影").rglob("*.strm"))
@@ -256,6 +261,7 @@ async def test_generation_repairs_canonical_strm_symlink_loop(session):
     canonical.unlink(missing_ok=True)
     canonical.symlink_to(canonical.name)
 
+    await session.commit()
     await CatalogGenerator(session, settings).generate_all()
 
     assert canonical.is_file()
@@ -267,6 +273,7 @@ async def test_unchanged_generation_does_not_mark_catalog_dirty(session):
     settings = get_settings()
     await DemoCatalogImporter(session, settings.seed_path).import_data()
     gen = CatalogGenerator(session, settings)
+    await session.commit()
     await gen.generate_all()
     await session.commit()
 
@@ -344,6 +351,7 @@ async def test_incremental_generation_moves_series_and_cleans_old_generated_file
     }
     await ManualJSONImporter(session, payload).import_data()
     generator = CatalogGenerator(session, settings)
+    await session.commit()
     await generator.generate_all(item_ids={"black-mirror", "other-series"})
 
     old_strm = next(
@@ -361,13 +369,14 @@ async def test_incremental_generation_moves_series_and_cleans_old_generated_file
     retained_target = retained_strm.resolve()
     item = await session.get(MediaItem, "black-mirror")
     assert item is not None
-    item.extra_meta = json.dumps(
-        {"metadata_hydrated": True, "region": "英国"}, ensure_ascii=False
-    )
+    async with catalog_write():
+        item.extra_meta = json.dumps(
+            {"metadata_hydrated": True, "region": "英国"}, ensure_ascii=False
+        )
 
-    result = await generator.generate_all(
-        item_ids={item.id}, fetch_episode_metadata=False
-    )
+        result = await generator.generate_all(
+            item_ids={item.id}, fetch_episode_metadata=False
+        )
 
     new_strm = next(
         (tmp_path / "STRM" / "电视剧" / "英国" / "黑镜 (2011)").rglob("*.strm")
@@ -483,6 +492,7 @@ async def test_non_publishable_series_never_enters_strm(
         raw_item["tmdb_id"] = tmdb_id
     await ManualJSONImporter(session, {"items": [raw_item]}).import_data()
 
+    await session.commit()
     result = await CatalogGenerator(session, settings).generate_all(
         item_ids={raw_item["id"]}
     )
@@ -528,15 +538,17 @@ async def test_incremental_generation_unpublishes_series_after_source_failure(
     }
     await ManualJSONImporter(session, payload).import_data()
     generator = CatalogGenerator(session, settings)
+    await session.commit()
     await generator.generate_all(item_ids={"failed-series"})
     old_strm = next((tmp_path / "STRM" / "电视剧").rglob("*.strm"))
     old_show_dir = old_strm.parents[1]
     (old_show_dir / "poster.jpg").write_bytes(b"poster")
     source = await session.get(MediaSource, "failed-series-source")
     assert source is not None
-    source.status = SourceStatus.invalid
+    async with catalog_write():
+        source.status = SourceStatus.invalid
 
-    result = await generator.generate_all(item_ids={"failed-series"})
+        result = await generator.generate_all(item_ids={"failed-series"})
 
     media_file = await session.get(MediaFile, "failed-series-file")
     assert media_file is not None
@@ -590,6 +602,7 @@ async def test_generation_does_not_overwrite_directory_owned_by_another_item(
         },
     ).import_data()
     generator = CatalogGenerator(session, settings)
+    await session.commit()
     first = await generator.generate_all(item_ids={"directory-owner"})
     original_strm = next((tmp_path / "STRM" / "电视剧").rglob("*.strm"))
     original_target = original_strm.resolve()
@@ -618,6 +631,7 @@ async def test_artwork_backfill_caches_local_images_without_rebuilding_strm(sess
         )
     ).scalars().first()
     assert movie is not None
+    await session.commit()
     await CatalogGenerator(session, settings).generate_all(item_ids={movie.id})
     folder = next(
         path.parent
@@ -662,57 +676,58 @@ async def test_series_generation_writes_episode_nfo_and_unique_stills(session):
     await DemoCatalogImporter(session, settings.seed_path).import_data()
     show = await session.get(MediaItem, "mi_demo_tv_001")
     assert show is not None
-    show.tmdb_id = "90001"
-    season_requests = 0
-    image_requests: list[str] = []
+    async with catalog_write():
+        show.tmdb_id = "90001"
+        season_requests = 0
+        image_requests: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal season_requests
-        if request.url.host == "api.themoviedb.org":
-            season_requests += 1
-            assert request.url.path == "/3/tv/90001/season/1"
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal season_requests
+            if request.url.host == "api.themoviedb.org":
+                season_requests += 1
+                assert request.url.path == "/3/tv/90001/season/1"
+                return httpx.Response(
+                    200,
+                    json={
+                        "episodes": [
+                            {
+                                "id": 101,
+                                "episode_number": 1,
+                                "name": "第一集",
+                                "overview": "第一集简介",
+                                "air_date": "2025-01-01",
+                                "still_path": "/episode-1.jpg",
+                            },
+                            {
+                                "id": 102,
+                                "episode_number": 2,
+                                "name": "第二集",
+                                "overview": "第二集简介",
+                                "air_date": "2025-01-08",
+                                "still_path": "/episode-2.jpg",
+                            },
+                            {
+                                "id": 103,
+                                "episode_number": 3,
+                                "name": "第三集",
+                                "overview": "第三集简介",
+                                "air_date": "2025-01-15",
+                                "still_path": None,
+                            },
+                        ]
+                    },
+                )
+            image_requests.append(request.url.path)
             return httpx.Response(
                 200,
-                json={
-                    "episodes": [
-                        {
-                            "id": 101,
-                            "episode_number": 1,
-                            "name": "第一集",
-                            "overview": "第一集简介",
-                            "air_date": "2025-01-01",
-                            "still_path": "/episode-1.jpg",
-                        },
-                        {
-                            "id": 102,
-                            "episode_number": 2,
-                            "name": "第二集",
-                            "overview": "第二集简介",
-                            "air_date": "2025-01-08",
-                            "still_path": "/episode-2.jpg",
-                        },
-                        {
-                            "id": 103,
-                            "episode_number": 3,
-                            "name": "第三集",
-                            "overview": "第三集简介",
-                            "air_date": "2025-01-15",
-                            "still_path": None,
-                        },
-                    ]
-                },
+                content=request.url.path.encode(),
+                headers={"content-type": "image/jpeg"},
             )
-        image_requests.append(request.url.path)
-        return httpx.Response(
-            200,
-            content=request.url.path.encode(),
-            headers={"content-type": "image/jpeg"},
-        )
 
-    generator = CatalogGenerator(
-        session, settings, transport=httpx.MockTransport(handler)
-    )
-    result = await generator.generate_all(item_ids={show.id})
+        generator = CatalogGenerator(
+            session, settings, transport=httpx.MockTransport(handler)
+        )
+        result = await generator.generate_all(item_ids={show.id})
     show_nfo = next(
         path
         for path in (
@@ -739,6 +754,7 @@ async def test_series_generation_writes_episode_nfo_and_unique_stills(session):
     ]
     assert json.loads(show.extra_meta or "{}")["episode_image_size"] == "w780"
 
+    await session.commit()
     await generator.generate_all(item_ids={show.id})
     assert season_requests == 1
 
@@ -754,6 +770,7 @@ async def test_series_generation_writes_episode_nfo_and_unique_stills(session):
         )
     )
     await session.flush()
+    await session.commit()
     featured = await generator.generate_all(item_ids={show.id})
 
     # Persisted still references are sufficient to redownload a different image
@@ -805,6 +822,7 @@ async def test_series_generation_repairs_missing_cached_episode_still(
     generator = CatalogGenerator(
         session, settings, transport=httpx.MockTransport(handler)
     )
+    await session.commit()
     first = await generator.generate_all(
         item_ids={show.id}, fetch_episode_metadata=False
     )
@@ -836,6 +854,7 @@ async def test_featured_rebuild_skips_remote_episode_metadata(session, tmp_path)
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"unexpected remote request: {request.url}")
 
+    await session.commit()
     result = await CatalogGenerator(
         session, settings, transport=httpx.MockTransport(handler)
     ).generate_all(
@@ -859,6 +878,7 @@ async def test_generation_removes_non_strm_files(session):
     stale.write_bytes(b"stale")
     imported.write_bytes(b"imported")
     gen = CatalogGenerator(session, settings)
+    await session.commit()
     await gen.generate_all()
     published = Path(settings.media_library_path) / "STRM"
     assert not stale.exists()
@@ -961,6 +981,7 @@ async def test_disabled_short_drama_stays_in_tv_root(session):
         ]
     }
     await ManualJSONImporter(session, payload).import_data()
+    await session.commit()
     await CatalogGenerator(session, get_settings()).generate_all()
     root = Path(get_settings().media_library_path) / "STRM"
     assert list((root / "电视剧").rglob("*.strm"))

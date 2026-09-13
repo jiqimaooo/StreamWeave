@@ -1,0 +1,38 @@
+"""Serialize filesystem publication across API and worker processes."""
+
+import asyncio
+import fcntl
+import os
+from contextlib import asynccontextmanager
+
+from internal.common.leases import RedisLease
+from internal.common.redis import get_redis_client
+
+
+@asynccontextmanager
+async def publication_lease(settings):
+    lease = RedisLease(await get_redis_client(), "library:publication", ttl=120,
+                       allow_local=settings.app_env in {"test", "development"})
+    async with asyncio.timeout(120):
+        while not await lease.acquire():
+            await asyncio.sleep(0.2)
+    try:
+        async with lease.keepalive():
+            settings.media_library_path.mkdir(parents=True, exist_ok=True)
+            fd = os.open(settings.media_library_path / ".publication.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                # A stopped process cannot renew Redis. Keep its filesystem writes
+                # exclusive until it resumes or exits, even after its TTL expires.
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.1)
+                await lease.assert_owned()
+                yield
+                await lease.assert_owned()
+            finally:
+                os.close(fd)
+    finally:
+        await lease.release()

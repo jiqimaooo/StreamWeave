@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import signal
 import sys
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -39,9 +39,9 @@ from internal.db.models import (
     SourceStatus,
     TaskState,
 )
-from internal.discovery.hot_targets import sync_hot_targets, sync_top250_targets
+from internal.discovery.hot_targets import HotTargetSyncResult, sync_hot_targets, sync_top250_targets
 from internal.discovery.directed_search import expire_directed_jobs, run_directed_search_job
-from internal.discovery.anilist import sync_anime_targets
+from internal.discovery.anilist import AnimeSyncResult, sync_anime_targets
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
 from internal.discovery.resource_audit import (
     RESOURCE_MATCH_AUDIT_KEY,
@@ -74,22 +74,15 @@ from internal.transfer.cache_cleanup import (
 setup_logging()
 logger = get_logger("worker")
 base_settings = get_settings()
-expand_lock = asyncio.Lock()
+from internal.catalog.coordination import CatalogWorkLock
+
+expand_lock = CatalogWorkLock()
 search_index_lock = asyncio.Lock()
 supplement_drain_lock = asyncio.Lock()
-directed_search_lock = asyncio.Lock()
 running_tasks: set[str] = set()
 running_task_handles: dict[str, asyncio.Task] = {}
+background_tasks: set[asyncio.Task] = set()
 
-
-def _directed_search_error(exc: Exception) -> str:
-    """Keep raw tracebacks in logs, but never expose SQL/metadata in the UI."""
-    text = str(exc)
-    if "StringDataRightTruncationError" in text or "value too long for type character varying" in text:
-        return "搜索结果字段过长，已跳过该候选；请重新搜索"
-    if "TimeoutError" in text or "timed out" in text.lower():
-        return "搜索超时，请稍后重试"
-    return "搜索失败，请稍后重试"
 
 Operation = Callable[[], Awaitable[dict]]
 
@@ -114,103 +107,21 @@ async def run_monitored(
     operation: Operation,
     *,
     allow_disabled: bool = False,
+    request_only: bool = False,
 ) -> dict:
-    if key in running_tasks or (not allow_disabled and await _task_paused(key)):
-        return {"skipped": True}
-    running_tasks.add(key)
-    current_task = asyncio.current_task()
-    if current_task is not None:
-        running_task_handles[key] = current_task
-    started = time.monotonic()
-    factory = get_session_factory()
-    try:
-        async with factory() as session:
-            state = await session.get(TaskState, key)
-            if state is None:
-                await ensure_task_states(session)
-                state = await session.get(TaskState, key)
-            assert state is not None
-            if state.paused and not allow_disabled:
-                return {"skipped": True}
-            state.status = "running"
-            state.phase = "正在启动"
-            state.completed = 0
-            state.total = 0
-            state.last_started_at = datetime.now(timezone.utc)
-            state.last_error = None
-            state.run_requested = False
-            state.retry_requested = False
-            state.cancel_requested = False
-            await add_event(
-                session, level="info", module="worker", event_type="task.started",
-                task_key=key, message=f"{state.label}开始运行",
-            )
-            await session.commit()
-        result = await operation()
-        duration = max(0.001, time.monotonic() - started)
-        completed = int(result.get("completed", 0))
-        async with factory() as session:
-            state = await update_task_progress(
-                session, key, status="success", phase=str(result.get("phase") or "已完成"),
-                completed=completed, total=int(result.get("total", completed)),
-                success_count=int(result.get("success", completed)),
-                failure_count=int(result.get("failed", 0)), duration_seconds=duration,
-                finished=True,
-            )
-            if key == "catalog_supplement" and state.rate_per_hour:
-                queue_remaining = int(result.get("queue_remaining", 0))
-                state.eta_seconds = int(queue_remaining * 3600 / state.rate_per_hour)
-            await add_event(
-                session, level="info", module="worker", event_type="task.completed",
-                task_key=key, message=f"{state.label if state else key}运行完成",
-                detail={**result, "duration_seconds": round(duration, 1)},
-            )
-            await session.commit()
-        return result
-    except asyncio.CancelledError:
-        async with factory() as session:
-            state = await session.get(TaskState, key)
-            if state is not None:
-                state.status = "idle"
-                state.phase = "已停止"
-                state.run_requested = False
-                state.retry_requested = False
-                state.cancel_requested = False
-                state.last_finished_at = datetime.now(timezone.utc)
-                await add_event(
-                    session,
-                    level="warning",
-                    module="worker",
-                    event_type="task.stopped",
-                    task_key=key,
-                    message=f"{state.label}已停止",
-                )
-                await session.commit()
-        raise
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("task failed key=%s", key)
-        async with factory() as session:
-            await update_task_progress(
-                session, key, status="failed", phase="运行失败", last_error=str(exc), finished=True,
-            )
-            state = await session.get(TaskState, key)
-            await add_event(
-                session, level="error", module="worker", event_type="task.failed",
-                task_key=key, message=f"{state.label if state else key}运行失败", detail=str(exc),
-            )
-            await session.commit()
-        return {"failed": 1, "error": str(exc)}
-    finally:
-        running_tasks.discard(key)
-        if running_task_handles.get(key) is current_task:
-            running_task_handles.pop(key, None)
+    from internal.task_execution import execute_monitored
+
+    return await execute_monitored(
+        key, operation, running=running_tasks, handles=running_task_handles,
+        allow_disabled=allow_disabled, request_only=request_only,
+    )
 
 
 async def op_tmdb_sync() -> dict:
     settings = await _settings()
     client = TMDBClient(settings)
     if not client.configured:
-        return {"completed": 0, "total": 0}
+        return {"status": "skipped", "skipped": True, "phase": "未配置 TMDB，无法同步媒体信息"}
     factory = get_session_factory()
     async with expand_lock:
         async with factory() as progress_session:
@@ -221,16 +132,28 @@ async def op_tmdb_sync() -> dict:
                 phase="正在抓取并解析热门榜单",
             )
             await progress_session.commit()
-        async with factory() as session:
-            result = await sync_hot_targets(session, settings, client)
-            top250 = await sync_top250_targets(session, settings, client)
-            anime = await sync_anime_targets(session, settings, client)
-            source = (
-                "douban_hot"
-                if settings.trending_source == "douban"
-                else "tmdb_trending"
-            )
-            await session.commit()
+        source_failures = []
+
+        async def sync_source(operation, default):
+            async with factory() as session:
+                try:
+                    result = await operation(session, settings, client)
+                    await session.commit()
+                    return result
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    await session.rollback()
+                    source_failures.append(operation.__name__)
+                    logger.exception("target source synchronization failed source=%s", operation.__name__)
+                    return default
+
+        result = await sync_source(sync_hot_targets, HotTargetSyncResult())
+        top250 = await sync_source(sync_top250_targets, HotTargetSyncResult())
+        anime = await sync_source(sync_anime_targets, AnimeSyncResult())
+        if len(source_failures) == 3:
+            return {"status": "failed", "failed": 3, "phase": "所有榜单来源均同步失败"}
+        source = "douban_hot" if settings.trending_source == "douban" else "tmdb_trending"
 
         async with factory() as progress_session:
             await update_task_progress(
@@ -344,6 +267,9 @@ async def op_tmdb_sync() -> dict:
             "migration_dry_run": anime.legacy_migration,
             "migration_report": anime.migration_report,
         },
+        "failed": len(source_failures) + len(generated.errors) + int(not refresh.get("ok")) + int(not anime_library.get("ok")),
+        "status": "partial" if source_failures or generated.errors or not refresh.get("ok") or not anime_library.get("ok") else "success",
+        "source_failures": source_failures,
         "generated": generated.strm_files,
         "removed": generated.removed,
         "refresh": refresh,
@@ -352,6 +278,7 @@ async def op_tmdb_sync() -> dict:
 
 
 async def op_search_index() -> dict:
+    sync_failed = False
     settings = await _settings()
     factory = get_session_factory()
     async with factory() as channel_session:
@@ -359,19 +286,21 @@ async def op_search_index() -> dict:
             await sync_pansou_if_due(channel_session)
             await channel_session.commit()
         except Exception:  # noqa: BLE001
-            await channel_session.commit()
+            await channel_session.rollback()
+            sync_failed = True
             logger.exception("PanSou channel synchronization failed; using stored channels")
         channels = await enabled_search_channels(channel_session)
     client = IndependentSearchClient(settings, channels=channels)
     if not client.configured:
-        return {"completed": 0, "total": 0}
-    if search_index_lock.locked() or expand_lock.locked():
-        return {"completed": 0, "total": 0}
+        return {"status": "skipped", "skipped": True, "phase": "没有启用的搜索频道"}
+    # Wait for catalog work; returning here used to silently consume this cron run.
     async with search_index_lock, expand_lock:
         async with factory() as session:
-            seen, inserted = await prefetch_search_index(session, settings, client)
+            outcome = {}
+            seen, inserted = await prefetch_search_index(session, settings, client, outcome=outcome)
             await session.commit()
-            return {"completed": seen, "total": seen, "success": inserted}
+            outcome["failed"] = int(outcome.get("failed") or 0) + int(sync_failed)
+            return {"completed": seen, "total": seen, "success": outcome.get("succeeded_channels", 0), "inserted": inserted, **outcome}
 
 
 async def op_supplement() -> dict:
@@ -383,9 +312,7 @@ async def op_supplement() -> dict:
     tmdb = TMDBClient(settings)
     adapter = get_quark_adapter(settings)
     if not isinstance(adapter, DirectQuarkAdapter):
-        return {"completed": 0, "total": 0}
-    if expand_lock.locked():
-        return {"completed": 0, "total": 0}
+        return {"status": "skipped", "skipped": True, "phase": "资源补库需要 direct 网盘模式"}
     now = datetime.now(timezone.utc)
     async with factory() as counter_session:
         ready_total = int((await counter_session.execute(
@@ -458,6 +385,8 @@ async def op_supplement() -> dict:
                 progress_callback=expansion_progress,
             )
             expansion_attempted = expanded.items_scanned
+            # Persist expanded shares before beginning the next remote-search phase.
+            await session.commit()
             result = None
             if search_enabled:
                 quark = DirectQuarkAdapter(settings, authenticated=False)
@@ -499,8 +428,11 @@ async def op_supplement() -> dict:
                     )
                     await progress_session.commit()
                 await session.commit()
+            refresh = None
             if affected_item_ids:
-                await EmbyClient(settings).notify_media_updated(generated.paths)
+                refresh = await EmbyClient(settings).notify_media_updated(generated.paths)
+            generation_errors = len(generated.errors) if affected_item_ids else 0
+            refresh_failed = int(refresh is not None and not refresh.get("ok"))
             target_processed = (
                 result.matched + result.not_found + result.skipped if result else 0
             )
@@ -517,7 +449,16 @@ async def op_supplement() -> dict:
                 "ready_at_start": ready_total,
                 "success": expanded.items_expanded + matched,
                 "work_progressed": work_progressed,
-                "failed": len(expanded.errors) + len(search_errors),
+                "failed": len(expanded.errors) + len(search_errors) + generation_errors + refresh_failed,
+                "status": "partial" if ready_total and not search_enabled else (
+                    "partial" if generation_errors or refresh_failed else (
+                        "partial" if (expanded.errors or search_errors) and work_progressed else
+                        "failed" if expanded.errors or search_errors else "success"
+                    )
+                ),
+                "phase": "搜索依赖未配置，仅完成分享展开" if ready_total and not search_enabled else None,
+                "generation_errors": generation_errors,
+                "refresh": refresh,
                 "not_found": result.not_found if result else 0,
                 "shares_scanned": expanded.items_scanned,
                 "shares_expanded": expanded.items_expanded,
@@ -529,7 +470,7 @@ async def op_catalog_metadata() -> dict:
     settings = await _settings()
     tmdb = TMDBClient(settings)
     if not tmdb.configured:
-        raise RuntimeError("TMDB credentials are not configured")
+        return {"status": "skipped", "skipped": True, "phase": "未配置 TMDB，无法补全元数据"}
     factory = get_session_factory()
     async with factory() as count_session:
         item_ids = list(
@@ -563,7 +504,7 @@ async def op_catalog_metadata() -> dict:
     batch_size = 100
     for offset in range(0, len(item_ids), batch_size):
         batch_ids = item_ids[offset : offset + batch_size]
-        async with factory() as session:
+        async with expand_lock, factory() as session:
             items = list(
                 (
                     await session.execute(
@@ -647,7 +588,7 @@ async def op_catalog_metadata() -> dict:
     total_work = len(item_ids) + len(artwork_item_ids)
     for offset in range(0, len(artwork_item_ids), artwork_batch_size):
         batch_ids = artwork_item_ids[offset : offset + artwork_batch_size]
-        async with factory() as session:
+        async with expand_lock, factory() as session:
             artwork = await CatalogGenerator(session, settings).backfill_artwork(
                 set(batch_ids)
             )
@@ -712,7 +653,7 @@ async def op_catalog_metadata() -> dict:
 async def op_catalog_cleanup() -> dict:
     settings = await _settings()
     factory = get_session_factory()
-    async with factory() as repair_session:
+    async with expand_lock, factory() as repair_session:
         repair_target_ids, unsearchable = await _queue_orphan_repairs(
             repair_session
         )
@@ -779,6 +720,7 @@ async def op_catalog_cleanup() -> dict:
                 "repair_queued": len(repair_target_ids),
                 "repair_unresolved": unresolved,
                 "repair_unsearchable": unsearchable,
+                "status": "partial",
                 "phase": "补搜未完成，本轮未执行删除",
             }
     async with expand_lock:
@@ -902,6 +844,8 @@ async def sync_featured_library_order() -> None:
 async def op_quark_cache_cleanup() -> dict:
     settings = await _settings()
     adapter = get_quark_adapter(settings)
+    if not isinstance(adapter, DirectQuarkAdapter):
+        return {"status": "skipped", "skipped": True, "phase": "缓存清理需要 direct 网盘模式"}
     factory = get_session_factory()
     async with factory() as session:
         await ensure_task_states(session)
@@ -950,29 +894,13 @@ async def op_quark_cache_cleanup() -> dict:
                 raise RuntimeError("清理预览已失效，请重新 dry-run")
             candidate_ids = set(previous.get("_candidate_copy_ids") or [])
 
-        redis_client = None
-        try:
-            import redis.asyncio as redis_async
+        from internal.common.redis import get_redis_client
 
-            redis_client = redis_async.from_url(
-                settings.redis_url, decode_responses=True
-            )
-            await redis_client.ping()
-        except Exception:  # noqa: BLE001
-            redis_client = None
-        try:
-            result = await cleanup_quark_cache(
-                session,
-                adapter,
-                cache_root=settings.quark_cache_root,
-                config=config,
-                dry_run=dry_run,
-                candidate_copy_ids=candidate_ids,
-                redis=redis_client,
-            )
-        finally:
-            if redis_client is not None:
-                await redis_client.aclose()
+        result = await cleanup_quark_cache(
+            session, adapter, cache_root=settings.quark_cache_root, config=config,
+            dry_run=dry_run, candidate_copy_ids=candidate_ids,
+            redis=await get_redis_client(),
+        )
 
         stored = result.public_dict()
         if dry_run:
@@ -1062,7 +990,7 @@ async def op_resource_match_audit() -> dict:
     finding_ids = payload.get("finding_ids")
     if finding_ids is not None and not isinstance(finding_ids, list):
         raise RuntimeError("审计修复条目格式无效")
-    async with factory() as session:
+    async with expand_lock, factory() as session:
         repaired = await repair_resource_match_audit(
             session,
             previous_report,
@@ -1197,6 +1125,7 @@ async def reset_catalog_supplement_idle_schedule(
 async def run_catalog_supplement(
     *,
     allow_disabled: bool = False,
+    request_only: bool = False,
     after_batch: Callable[[dict], Awaitable[None]] | None = None,
 ) -> dict:
     """Drain productive supplement batches, then return to the idle schedule."""
@@ -1204,7 +1133,7 @@ async def run_catalog_supplement(
         return {"skipped": True}
     async with supplement_drain_lock:
         return await _drain_catalog_supplement(
-            allow_disabled=allow_disabled,
+            allow_disabled=allow_disabled, request_only=request_only,
             after_batch=after_batch,
         )
 
@@ -1212,6 +1141,7 @@ async def run_catalog_supplement(
 async def _drain_catalog_supplement(
     *,
     allow_disabled: bool = False,
+    request_only: bool = False,
     after_batch: Callable[[dict], Awaitable[None]] | None = None,
 ) -> dict:
     first_batch = True
@@ -1226,7 +1156,7 @@ async def _drain_catalog_supplement(
         result = await run_monitored(
             "catalog_supplement",
             op_supplement,
-            allow_disabled=allow_disabled,
+            allow_disabled=allow_disabled, request_only=request_only and first_batch,
         )
         if result.get("skipped"):
             return result
@@ -1244,14 +1174,27 @@ async def _drain_catalog_supplement(
         await asyncio.sleep(0)
 
 
-async def execute_task(key: str, *, allow_disabled: bool = False) -> dict:
+async def execute_task(key: str, *, allow_disabled: bool = False, request_only: bool = False) -> dict:
     if key == "catalog_supplement":
-        return await run_catalog_supplement(allow_disabled=allow_disabled)
+        return await run_catalog_supplement(allow_disabled=allow_disabled, request_only=request_only)
     return await run_monitored(
         key,
         OPERATIONS[key],
-        allow_disabled=allow_disabled,
+        allow_disabled=allow_disabled, request_only=request_only,
     )
+
+
+def spawn_background(coroutine) -> asyncio.Task:
+    task = asyncio.create_task(coroutine)
+    background_tasks.add(task)
+
+    def finished(done):
+        background_tasks.discard(done)
+        if not done.cancelled() and done.exception() is not None:
+            logger.error("background task failed", exc_info=done.exception())
+
+    task.add_done_callback(finished)
+    return task
 
 
 async def control_loop() -> None:
@@ -1259,33 +1202,29 @@ async def control_loop() -> None:
         factory = get_session_factory()
         async with factory() as session:
             await ensure_task_states(session)
-            rows = (
-                await session.execute(
-                    select(TaskState).where(TaskState.run_requested.is_(True))
-                )
-            ).scalars().all()
+            await recover_interrupted_tasks(session)
+            rows = (await session.execute(select(TaskState).where(
+                TaskState.run_requested.is_(True), TaskState.cancel_requested.is_(False),
+            ))).scalars().all()
             keys = [row.key for row in rows if row.key not in running_tasks]
-            stop_rows = (
-                await session.execute(
-                    select(TaskState).where(TaskState.cancel_requested.is_(True))
-                )
-            ).scalars().all()
+            stop_rows = (await session.execute(select(TaskState).where(
+                TaskState.cancel_requested.is_(True),
+            ))).scalars().all()
             for row in stop_rows:
                 handle = running_task_handles.get(row.key)
                 if handle is not None and not handle.done():
                     handle.cancel()
-                elif row.key not in running_tasks:
-                    row.status = "idle"
+                elif row.run_owner is None and row.status != "running":
+                    row.status = "interrupted"
                     row.phase = "已停止"
                     row.cancel_requested = False
                     row.run_requested = False
                     row.retry_requested = False
+                # Another process owns running work; only that owner may stop it.
             await session.commit()
         for key in keys:
             if key in OPERATIONS:
-                asyncio.create_task(execute_task(key, allow_disabled=True))
-        # 手动运行/停止的领取延迟直接决定控制台的响应体感；
-        # 查询只扫 6 行 TaskState，1 秒轮询开销可忽略。
+                spawn_background(execute_task(key, allow_disabled=True, request_only=True))
         await asyncio.sleep(1)
 
 
@@ -1408,42 +1347,80 @@ async def cleanup() -> None:
 
 
 async def directed_search_loop() -> None:
-    """Drain user-created searches without exposing another scheduled task."""
+    """Drain queued searches; the execution module owns claims and recovery."""
+    from internal.directed_search_execution import recover_directed_searches
+
     factory = get_session_factory()
     while True:
-        try:
-            async with factory() as session:
-                await expire_directed_jobs(session)
-                job_id = (await session.execute(select(DirectedSearchJob.id).where(DirectedSearchJob.status == DirectedSearchJobStatus.queued).order_by(DirectedSearchJob.created_at).limit(1))).scalar_one_or_none()
-                await session.commit()
-            if job_id and not directed_search_lock.locked():
-                async with directed_search_lock:
-                    try:
-                        await asyncio.wait_for(run_directed_search_job(job_id, await _settings()), timeout=180)
-                    except asyncio.TimeoutError:
-                        async with factory() as session:
-                            job = await session.get(DirectedSearchJob, job_id)
-                            if job and job.status == DirectedSearchJobStatus.running:
-                                job.status = DirectedSearchJobStatus.failed
-                                job.phase = "搜索超时"
-                                job.error = "搜索超过 3 分钟，已安全停止"
-                                await session.commit()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.exception("directed search failed id=%s", job_id)
-                        async with factory() as session:
-                            job = await session.get(DirectedSearchJob, job_id)
-                            if job and job.status not in {DirectedSearchJobStatus.cancelled, DirectedSearchJobStatus.expired}:
-                                job.status = DirectedSearchJobStatus.failed
-                                job.phase = "搜索失败"
-                                job.error = _directed_search_error(exc)
-                                await session.commit()
-        except Exception:  # noqa: BLE001
-            logger.exception("directed search polling failed")
+        async with factory() as session:
+            await recover_directed_searches(session)
+            await expire_directed_jobs(session)
+            job_id = (await session.execute(select(DirectedSearchJob.id).where(
+                DirectedSearchJob.status == DirectedSearchJobStatus.queued,
+            ).order_by(DirectedSearchJob.created_at).limit(1))).scalar_one_or_none()
+            await session.commit()
+        if job_id:
+            try:
+                await run_directed_search_job(job_id, await _settings())
+            except Exception:
+                logger.exception("directed search failed id=%s", job_id)
         await asyncio.sleep(2)
+
+
+async def directed_application_loop() -> None:
+    from internal.discovery.directed_application import recover_pending_directed_applications
+
+    while True:
+        await recover_pending_directed_applications(await _settings(), limit=5)
+        await asyncio.sleep(2)
+
+
+async def supervise_loop(name: str, operation: Callable[[], Awaitable[None]]) -> None:
+    """Restart failed pollers so one transient database error cannot disable work."""
+    while True:
+        try:
+            await operation()
+            raise RuntimeError(f"Worker loop {name} returned unexpectedly")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("worker loop failed name=%s; restarting", name)
+            await asyncio.sleep(1)
 
 
 async def run_scheduled(key: str) -> None:
     await execute_task(key)
+
+
+async def run_maintenance(operation: Callable[[], Awaitable[None]]) -> None:
+    task = asyncio.current_task()
+    background_tasks.add(task)
+    try:
+        await operation()
+    finally:
+        background_tasks.discard(task)
+
+
+async def shutdown_worker(scheduler, pollers: list[asyncio.Task]) -> None:
+    from adapters.quark.factory import shutdown_quark_adapters
+    from internal.common.redis import close_redis_client
+    from internal.db.base import close_db
+
+    try:
+        scheduler.shutdown(wait=False)
+    finally:
+        await asyncio.sleep(0)
+        tasks = {*pollers, *background_tasks, *running_task_handles.values()}
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await shutdown_quark_adapters()
+        finally:
+            try:
+                await close_redis_client()
+            finally:
+                await close_db()
 
 
 async def main() -> None:
@@ -1457,19 +1434,36 @@ async def main() -> None:
     if interrupted:
         logger.warning("Recovered interrupted task states count=%s", interrupted)
     scheduler = AsyncIOScheduler(timezone=TASK_TIMEZONE)
-    scheduler.add_job(heartbeat, "interval", minutes=5, id="heartbeat")
-    scheduler.add_job(
-        sync_featured_library_order,
-        "interval",
-        minutes=5,
-        id="featured_library_order",
-        max_instances=1,
-        coalesce=True,
-    )
-    scheduler.add_job(cleanup, "interval", hours=6, id="cleanup")
+    scheduler.add_job(run_maintenance, "interval", args=[heartbeat], minutes=5, id="heartbeat")
+    scheduler.add_job(run_maintenance, "interval", args=[sync_featured_library_order], minutes=5,
+                      id="featured_library_order", max_instances=1, coalesce=True)
+    scheduler.add_job(run_maintenance, "interval", args=[cleanup], hours=6, id="cleanup")
     scheduler.start()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    signals = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+            signals.append(sig)
+        except NotImplementedError:
+            pass
+    pollers = [
+        asyncio.create_task(supervise_loop("control", control_loop)),
+        asyncio.create_task(supervise_loop("schedules", lambda: schedule_monitor(scheduler))),
+        asyncio.create_task(supervise_loop("directed-search", directed_search_loop)),
+        asyncio.create_task(supervise_loop("directed-application", directed_application_loop)),
+    ]
     logger.info("StreamWeave worker started")
-    await asyncio.gather(control_loop(), schedule_monitor(scheduler), directed_search_loop())
+    try:
+        await stop.wait()
+    finally:
+        try:
+            await shutdown_worker(scheduler, pollers)
+        finally:
+            for sig in signals:
+                loop.remove_signal_handler(sig)
+
 
 
 if __name__ == "__main__":

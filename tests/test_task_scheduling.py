@@ -342,7 +342,7 @@ async def test_manual_run_is_immediately_visible_and_can_be_cancelled(
         headers=auth_headers,
     )
     assert stopped.status_code == 200, stopped.text
-    assert stopped.json()["status"] == "idle"
+    assert stopped.json()["status"] == "interrupted"
     assert stopped.json()["phase"] == "已停止"
     await session.refresh(state)
     assert state.run_requested is False
@@ -380,7 +380,7 @@ async def test_worker_records_cancelled_task_as_stopped(session):
     state = await session.get(TaskState, "catalog_cleanup")
     assert state is not None
     await session.refresh(state)
-    assert state.status == "idle"
+    assert state.status == "interrupted"
     assert state.phase == "已停止"
     assert state.cancel_requested is False
     assert state.last_finished_at is not None

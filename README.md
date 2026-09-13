@@ -4,6 +4,8 @@
 
 ## 项目状态
 
+项目正在按开源项目的规范整理，是否公开以及采用哪种许可证尚未决定。本仓库目前未授予开源许可；发布前的必要检查见[发布清单](docs/release-checklist.md)。
+
 项目目前处于可运行的早期版本，核心闭环已经实现：
 
 - 豆瓣或 TMDB 热门榜单与本地目标库驱动的电影、剧集发现；
@@ -109,7 +111,7 @@ data/media-library/
     └── 纪录片/
 ```
 
-`{tmdb-ID}` 子目录便于 Emby 稳定识别和刮削。两个豆瓣热门目录是动态精选视图，只收录完整榜单中已经搜索成功并生成 STRM 的资源；一级目录的三位序号保留豆瓣原始名次。它们复用 `.strm-links` 正本，不复制视频或重复转存。榜单退出的项目会从热门目录移除，但仍保留在原分类库中。公开 STRM 内容只包含 Playback Resolver 地址，不包含 Cookie、分享密码或云盘临时直链。`.strm-links` 是内部链接池，必须保留；OpenList 的 Local 存储默认关闭“显示隐藏文件”，因此普通目录列表不会展示它。
+`{tmdb-ID}` 子目录便于 Emby 稳定识别和刮削。两个豆瓣热门目录是动态精选视图，只收录完整榜单中已经搜索成功并生成 STRM 的资源；一级目录的三位序号保留豆瓣原始名次。它们复用 `.strm-links` 正本，不复制视频或重复转存。榜单退出的项目会从热门目录移除，但仍保留在原分类库中。STRM 内容包含 Playback Resolver 地址和播放令牌，不包含 Cookie、分享密码或云盘临时直链。持有 STRM 即可能获得播放权限，应限制 OpenList/WebDAV 的访问并避免分享文件内容。`.strm-links` 是内部链接池，必须保留；OpenList 的 Local 存储默认关闭“显示隐藏文件”，因此普通目录列表不会展示它。
 
 生成器采用增量更新：内容和路径未变化时不会重写文件或修改 mtime，从而避免 Emby 反复全库扫描。失效资源换源时只更新底层来源，规范化 STRM 路径保持不变；公开目录中的图片、NFO、广告索引和其他非预期文件会被清理。
 
@@ -139,15 +141,16 @@ data/media-library/
 | `streamweave-api` | `sw-api` | `8080` | 管理 API、认证、Playback Resolver |
 | `streamweave-worker` | `sw-worker` | 无 | 补库、搜索预抓取、目录生成 |
 | `streamweave-web` | `sw-web` | `3001` | React 管理后台 |
-| `postgres` | `sw-postgres` | `5432` | Catalog、索引和任务数据 |
-| `redis` | `sw-redis` | `6379` | 转存锁和短期缓存 |
-| `openlist` | `sw-openlist` | `5244` | 公开 STRM 目录及 WebDAV |
+| `postgres` | `sw-postgres` | 容器网络内 `5432` | Catalog、索引和任务数据，不默认发布宿主机端口 |
+| `redis` | `sw-redis` | 容器网络内 `6379` | 转存锁和短期缓存，不默认发布宿主机端口 |
+| `openlist` | `sw-openlist` | `5244` | STRM 目录及 WebDAV，需自行配置访问权限 |
 | `emby` | `sw-emby` | `8096` | 可选的官方 Emby Server，需启用 `bundled-emby` profile |
 
 ## 环境要求
 
 - Docker Engine 24+；
-- Docker Compose v2，旧版 `docker-compose` 也可运行；
+- Docker Compose v2；旧版 Compose 不在推荐部署路径内；
+- Python 3.12+，用于首次生成本地配置；
 - 至少 2 GB 可用内存；
 - 一个有效的 TMDB API Read Access Token；
 - 一个可用的个人夸克网盘账号；
@@ -159,17 +162,16 @@ data/media-library/
 ### 1. 获取代码和配置
 
 ```bash
-git clone <your-repository-url>
+git clone https://github.com/jiqimaooo/StreamWeave.git
 cd StreamWeave
-cp .env.example .env
+python3.12 scripts/init_env.py
 ```
 
-至少修改以下配置，禁止直接使用示例密钥部署到公网：
+仓库未公开时，克隆需要已有访问权限。初始化脚本从 `.env.example` 创建 `.env`，为管理员密码、JWT、加密、播放令牌和数据库密码生成独立随机值；已有 `.env` 时拒绝覆盖。用本地编辑器查看初始登录信息并完成服务配置，不要把 `.env` 内容粘贴到日志、Issue 或聊天中。
+
+接入真实服务时，按需编辑以下变量；默认 `mock` 模式不使用真实网盘账号：
 
 ```dotenv
-SECRET_KEY=请生成足够长的随机值
-ADMIN_PASSWORD=管理后台密码
-PLAY_TOKEN=独立的STRM播放令牌
 PUBLIC_API_BASE=http://局域网IP或域名:8080
 
 QUARK_ADAPTER_MODE=direct
@@ -184,9 +186,14 @@ PLAYBACK_PROXY_CHUNK_SIZE_MB=256
 
 完整变量和默认值见 [`.env.example`](.env.example)。
 
+### 2. 启动服务
+
+首次在 Linux 部署时，先按[数据目录权限说明](docs/deployment.md#首次安装的数据目录权限)准备 API/Worker 的可写目录。健康检查通过不代表目录具有写入权限。
+
 使用已有 Emby：
 
 ```bash
+docker compose config -q
 docker compose up -d --build
 ```
 
@@ -210,7 +217,7 @@ curl http://127.0.0.1:8080/health
 - OpenList：<http://localhost:5244>
 - Emby：<http://localhost:8096>
 
-README 不提供可用于生产的默认账号密码。首次部署前请在 `.env` 中完成修改。
+使用 `.env` 中的 `ADMIN_USERNAME` 和生成的 `ADMIN_PASSWORD` 登录。该密码只在首次创建管理员时使用，修改环境变量不会自动重置已存在的数据库账号。网络访问、升级与凭据轮换见[部署说明](docs/deployment.md)。
 
 ### 3. 配置 OpenList
 
@@ -222,7 +229,7 @@ Compose 已将 `./data/media-library` 只读映射到 OpenList 容器的 `/srv/m
 | 根文件夹路径 | `/srv/media-library` |
 | WebDAV 地址 | `http://<host>:5244/dav/` |
 
-只公开 `/Media/STRM`。不要把夸克个人缓存或包含 Cookie 的配置目录挂载到 OpenList。
+只向获授权的媒体客户端提供 `/Media/STRM`。不要把夸克个人缓存或包含 Cookie 的配置目录挂载到 OpenList。
 
 ### 4. 配置 Emby
 
@@ -251,22 +258,9 @@ EMBY_API_KEY=<api-key>
 
 ### 5. 验证播放链路
 
-先确认 STRM 内容中的 `PUBLIC_API_BASE` 对 Emby 可达：
+确认 `.env` 中的 `PUBLIC_API_BASE` 对 Emby 可达，再通过 Emby 播放一条已入库资源，检查开始播放、跳转进度和继续播放是否正常。健康接口返回成功只说明 API 已响应，不代表真实转存与播放成功。
 
-```bash
-find data/media-library/STRM -name '*.strm' -print0 -quit | xargs -0 head -1
-```
-
-然后从 Emby 容器探测某条 STRM：
-
-```bash
-docker exec sw-emby /bin/ffprobe -v error \
-  -show_entries format=format_name,duration \
-  -of default=noprint_wrappers=1 \
-  "$(head -1 /path/to/example.strm)"
-```
-
-预期数秒内识别格式和时长。若长时间无响应，参见[故障排查](#故障排查)。
+STRM URL 包含播放令牌。诊断时不要直接输出 STRM 内容，也不要把完整播放 URL 放入命令行、截图或问题报告。若播放失败，参见[故障排查](#故障排查)。
 
 ## 运行模式
 
@@ -316,7 +310,7 @@ docker exec sw-emby /bin/ffprobe -v error \
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PUBLIC_API_BASE` | `http://localhost:8080` | 写入 STRM 的 API 地址，必须能被 Emby 访问 |
-| `PLAY_TOKEN` | 示例值 | STRM 独立播放令牌，生产环境必须更换 |
+| `PLAY_TOKEN` | 无部署默认值 | 初始化脚本生成的独立播放令牌；更换后需重新生成 STRM |
 | `PLAYBACK_MODE` | `redirect` | 推荐生产环境显式设为 `proxy` |
 | `PLAYBACK_PROXY_CHUNK_MODE` | `manual` | `manual` 使用指定大小；`auto` 按码率自动选择 64/128/256/512 MB |
 | `PLAYBACK_PROXY_CHUNK_SIZE_MB` | `256` | 手动代理分段大小；自动模式下作为元数据缺失时的安全兜底 |
@@ -336,11 +330,14 @@ docker exec sw-emby /bin/ffprobe -v error \
 
 ## 管理后台
 
-后台默认通过 `http://服务器地址:3001` 访问，仅保留三个入口：
+后台默认通过 `http://服务器地址:3001` 访问，侧栏包含以下入口：
 
 - **仪表盘**：按实际 STRM 目录统计电影、剧集、短剧、动漫和纪录片的剧目数量，并显示服务健康状态与计划任务进度；
+- **搜索来源**：导入或同步频道、选择启用来源并查看健康度；
+- **定向搜索**：搜索指定影视、查看候选覆盖情况、检测或替换单集资源，并保留搜索历史；
 - **系统设置**：配置夸克、TMDB、Emby、OpenList、播放链路和后台任务参数；
-- **系统日志**：查询任务、配置变更、播放异常和服务事件。普通事件保留 30 天，警告与错误保留 90 天。
+
+顶栏日志按钮打开实时日志面板，`/logs` 保留完整日志页面。普通事件保留 30 天，警告与错误保留 90 天。
 
 ## 管理 API
 
@@ -375,29 +372,33 @@ StreamWeave/
 ├── apps/api/                # FastAPI 应用和路由
 ├── apps/web/                # React/Vite 管理后台
 ├── apps/worker/             # 调度器与持续补库进程
+├── docs/                    # 部署、备份与发布说明
 ├── internal/catalog/        # 媒体目标和目录分享展开
 ├── internal/discovery/      # TMDB、混合搜索、索引和补库
 ├── internal/generator/      # STRM 命名与增量生成
 ├── internal/playback/       # 播放解析
 ├── internal/transfer/       # 转存、锁和副本复用
-├── migrations/              # Alembic 基础结构
+├── migrations/              # 版本化迁移、旧库兼容与串行升级
 ├── scripts/                 # 运维和可选数据工具
 ├── seed/                    # 搜索源和自动化测试数据
 ├── tests/                   # 自动化测试
+├── .github/                 # CI 与问题/贡献模板
+├── pyproject.toml           # Python 依赖声明
+├── requirements.lock        # 锁定的生产依赖
+├── requirements-dev.lock    # 锁定的开发依赖
 ├── docker-compose.yml
 └── .env.example
 ```
 
 ## 本地开发
 
-后端：
+后端测试（Python 3.12）：
 
 ```bash
-python -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pytest -q
-uvicorn apps.api.main:app --reload --port 8080
+python -m pip install --require-hashes -r requirements-dev.lock
+PYTHONPATH=. python -m pytest -q
 ```
 
 前端：
@@ -406,9 +407,12 @@ uvicorn apps.api.main:app --reload --port 8080
 cd apps/web
 npm ci
 npm run dev
+npm run build
 ```
 
 项目当前测试覆盖媒体目录生成、路径清洗、短剧分类、TMDB 过滤、搜索索引、本地优先/实时兜底、候选失效、夸克转存、并发锁、Range 代理、STRM mtime 稳定和日志脱敏等关键路径。
+
+完整开发环境、依赖更新与贡献流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 数据与备份
 
@@ -417,17 +421,20 @@ npm run dev
 - PostgreSQL 数据库；
 - `data/openlist/`；
 - `data/emby/`（使用内置 Emby 时）；
+- 媒体目录、Redis 持久化数据和其他实际启用的服务状态；
 - `.env` 与外部 Secret；
 - 通过管理后台导出的自定义频道 JSON（如有）。
 
 STRM 可以由数据库重新生成，但数据库和个人副本映射不能只靠 STRM 恢复。
+
+必须保留与数据库配套的 `ENCRYPTION_KEY`；丢失或直接替换它会导致后台已保存凭据无法解密。当前数据库升级使用建表和幂等 SQL，尚无通用自动降级路径。升级前的备份与恢复步骤见[部署说明](docs/deployment.md#备份升级与回滚)。
 
 ## 故障排查
 
 ### Emby 能看到影片但不能播放
 
 1. 检查 STRM 中的 `PUBLIC_API_BASE` 是否能从 Emby 容器访问；
-2. 使用 `ffprobe` 直接探测 STRM URL；
+2. 在 Emby 中重试播放，记录失败时间、媒体 ID 和已脱敏的状态码；
 3. 查看 `docker logs sw-api` 中是否返回 `206 Partial Content`；
 4. 查看系统日志中的播放失败、超时或切源事件；
 5. 确认 `PLAYBACK_MODE=proxy` 和代理块大小配置已生效；
@@ -454,7 +461,7 @@ stat 'data/media-library/STRM/.../example.strm'
 
 - 管理密码使用哈希存储；
 - 管理 JWT 与播放 Token 相互独立；
-- API 不返回夸克 Cookie；
+- 常规配置接口隐藏秘密值；已认证管理员的凭据编辑接口会返回对应明文，响应禁止缓存；
 - 日志对 Cookie、Token、密码等常见字段脱敏；
 - 生成路径有越界检查；
 - OpenList 只读挂载媒体目录；
@@ -462,15 +469,19 @@ stat 'data/media-library/STRM/.../example.strm'
 
 如果凭据曾出现在公开提交、Issue 或截图中，应立即轮换，而不是仅删除文本。
 
+漏洞报告、日志和浏览器凭据的注意事项见 [SECURITY.md](SECURITY.md)。
+
 ## 已知限制
 
 1. 夸克 `direct` 模式依赖网页端接口，接口升级可能导致适配失效；
 2. 公开搜索页面结构和访问策略可能变化；
 3. 当前默认按单个个人夸克账号设计；
 4. 搜索源质量取决于部署者合法配置的公开来源；
-5. Alembic 目录已建立，但运行时仍包含少量兼容性建表逻辑；
+5. 数据库升级必须先备份并执行版本化迁移，自动降级会丢失恢复状态，因此回滚使用一致备份；
 6. 管理后台仍属于早期版本，部分高级调度参数需通过 `.env` 修改；
-7. 项目不会保证任意目标都能找到可用资源。
+7. 项目不会保证任意目标都能找到可用资源；
+8. 单集资源应用会同步等待转存、目录生成和刷新，可能耗时或超时；有 Emby 播放会话时会阻止替换；
+9. 媒体健康检测仅覆盖当前规则，不能代替实际播放，也不能保证发现所有局部时间戳异常。
 
 ## 合规说明
 
@@ -478,14 +489,8 @@ stat 'data/media-library/STRM/.../example.strm'
 
 ## 贡献
 
-欢迎通过 Issue 报告可复现问题，或通过 Pull Request 提交小而明确的改动。提交前请：
-
-1. 不提交 Cookie、Token、密码、真实分享密码和个人媒体数据；
-2. 为行为变化添加或更新测试；
-3. 运行 `pytest -q`；
-4. 在 PR 中说明问题、实现方式和验证结果；
-5. 保持资源来源与合规边界清晰。
+已有仓库访问权限的协作者可按 [CONTRIBUTING.md](CONTRIBUTING.md) 报告问题和提交改动。安全问题请遵循 [SECURITY.md](SECURITY.md)，不要在公共 Issue 中提供利用细节或真实凭据。
 
 ## 许可证
 
-仓库当前尚未包含正式 `LICENSE` 文件。在选择并添加许可证之前，代码不自动获得开源使用授权。正式公开仓库前建议根据预期选择 MIT、Apache-2.0 或其他合适许可证，并同步更新本节。
+许可证由项目所有者决定，当前尚未添加 `LICENSE`，也未授予开源使用许可。第三方依赖和独立服务各自保留其许可及使用条款，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。公开仓库或分发制品前必须完成[发布清单](docs/release-checklist.md)。

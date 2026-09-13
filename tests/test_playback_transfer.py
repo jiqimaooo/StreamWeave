@@ -2021,3 +2021,89 @@ async def test_emby_client_unconfigured():
     assert st.ok is False
     ref = await client.refresh_library()
     assert ref["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_cached_playback_session_is_bound_to_ready_copy_identity(session):
+    settings = get_settings().model_copy(update={"playback_mode": "proxy"})
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+    cache = {}
+    resolver = PlaybackResolver(session, settings=settings, playback_cache=cache)
+    original = resolver.adapter.get_playback_url
+    calls = []
+    async def playback_url(ctx, file_id):
+        calls.append(file_id)
+        return await original(ctx, file_id)
+    resolver.adapter.get_playback_url = playback_url
+    assert (await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")).status_code == 302
+    await session.commit()
+    old = (await session.execute(select(PersonalCopy).where(
+        PersonalCopy.media_file_id == "mf_test_001", PersonalCopy.status == CopyStatus.ready,
+    ))).scalar_one()
+    old.status = CopyStatus.missing
+    await session.flush()
+    replacement = PersonalCopy(media_file_id=old.media_file_id, source_id=old.source_id,
+                               quark_file_id=old.quark_file_id, quark_path=old.quark_path,
+                               fingerprint=old.fingerprint, file_size=old.file_size,
+                               status=CopyStatus.ready)
+    session.add(replacement)
+    await session.commit()
+    assert (await resolver.resolve("mf_test_001", "TEST_PLAY_TOKEN")).status_code == 302
+    assert len(calls) == 2
+    assert cache["mf_test_001"].copy_version[0] == replacement.id
+
+
+@pytest.mark.asyncio
+async def test_transfer_renews_across_remote_waits_without_database_transaction(session, monkeypatch):
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+    service = TransferService(session, settings=settings)
+    acquire = service.lock.acquire
+    async def short_lease(media_id, ttl=120):
+        return await acquire(media_id, ttl=0.09)
+    monkeypatch.setattr(service.lock, "acquire", short_lease)
+    calls = []
+    for method in ("transfer", "get_transfer_status", "get_personal_file", "validate_personal_file"):
+        original = getattr(service.adapter, method)
+        async def remote(*args, _method=method, _original=original, **kwargs):
+            assert not session.in_transaction(), f"{_method} held a transaction"
+            calls.append(_method)
+            await asyncio.sleep(0.1)
+            competitor = TransferLock(None)
+            assert not await competitor.acquire("mf_test_001", ttl=0.09)
+            return await _original(*args, **kwargs)
+        monkeypatch.setattr(service.adapter, method, remote)
+    copy, job, error = await service.ensure_transferred("mf_test_001")
+    assert error is None and copy is not None and job.status == JobStatus.success
+    assert "transfer" in calls and "get_personal_file" in calls
+    assert not await service.lock.is_locked("mf_test_001")
+
+
+@pytest.mark.asyncio
+async def test_cdn_403_validation_does_not_delete_copy_or_invalidate_source(session, monkeypatch):
+    from unittest.mock import AsyncMock
+    from adapters.quark.base import PlaybackURL
+    from adapters.quark.direct import DirectQuarkAdapter
+    settings = get_settings()
+    await DemoCatalogImporter(session, settings.seed_path).import_data()
+    await session.commit()
+    service = TransferService(session, settings=settings)
+    direct = DirectQuarkAdapter(settings.model_copy(update={"quark_cookie": "synthetic-cookie"}),
+                                transport=httpx.MockTransport(lambda request: httpx.Response(403)))
+    monkeypatch.setattr(direct, "get_playback_url", AsyncMock(return_value=PlaybackURL(
+        "https://example.invalid/expired-playback", headers={},
+    )))
+    monkeypatch.setattr(service.adapter, "validate_personal_file", direct.validate_personal_file)
+    delete = AsyncMock()
+    monkeypatch.setattr(service.adapter, "delete_personal_file", delete)
+    try:
+        copy, job, error = await service.ensure_transferred("mf_test_001")
+        assert error is None and copy is not None and copy.status == CopyStatus.ready
+        assert job.status == JobStatus.success
+        source = await session.get(MediaSource, copy.source_id)
+        assert source.status == SourceStatus.available
+        delete.assert_not_awaited()
+    finally:
+        await direct.aclose()

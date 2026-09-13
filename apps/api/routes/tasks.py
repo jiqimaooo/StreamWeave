@@ -77,6 +77,7 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "last_finished_at": row.last_finished_at,
         "next_run_at": row.next_run_at,
         "updated_at": row.updated_at,
+        "heartbeat_at": row.heartbeat_at,
         "catalog": catalog,
         "cache_cleanup": cache_cleanup,
     }
@@ -350,7 +351,7 @@ async def _command(key: str, command: str, db: DbSession) -> dict:
             state.phase = "正在停止"
         else:
             state.cancel_requested = False
-            state.status = "idle"
+            state.status = "interrupted"
             state.phase = "已停止"
     await add_event(
         db, level="info", module="tasks", event_type=f"task.{command}",

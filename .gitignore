@@ -1,4 +1,16 @@
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
+*.db
+*.strm
+.codex-backups/
+.deployment-backups/
 LOCAL_ACCESS.md
 .venv/
 venv/

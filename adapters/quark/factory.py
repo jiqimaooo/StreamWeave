@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from adapters.quark.base import QuarkTransferAdapter
 from adapters.quark.direct import DirectQuarkAdapter
 from adapters.quark.mock import MockQuarkAdapter
@@ -14,6 +16,32 @@ logger = get_logger(__name__)
 
 _adapter: QuarkTransferAdapter | None = None
 _adapter_fingerprint: tuple[str, ...] | None = None
+_closing_tasks: set[asyncio.Task] = set()
+
+
+def _retire(adapter: QuarkTransferAdapter | None) -> None:
+    if adapter is None or not hasattr(adapter, "aclose"):
+        return
+    if hasattr(adapter, "retire"):
+        adapter.retire()
+    task = asyncio.get_running_loop().create_task(adapter.aclose())
+    _closing_tasks.add(task)
+    task.add_done_callback(_closed)
+
+
+def _closed(task: asyncio.Task) -> None:
+    _closing_tasks.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("Retired Quark client could not close", exc_info=task.exception())
+
+
+async def shutdown_quark_adapters() -> None:
+    global _adapter, _adapter_fingerprint
+    adapter, _adapter = _adapter, None
+    _adapter_fingerprint = None
+    _retire(adapter)
+    if _closing_tasks:
+        await asyncio.gather(*list(_closing_tasks), return_exceptions=True)
 
 
 def get_quark_adapter(settings: Settings | None = None) -> QuarkTransferAdapter:
@@ -41,6 +69,7 @@ def get_quark_adapter(settings: Settings | None = None) -> QuarkTransferAdapter:
         adapter = MockQuarkAdapter(settings)
         adapter._mode = "mock"  # type: ignore[attr-defined]
 
+    _retire(_adapter)
     _adapter = adapter
     _adapter_fingerprint = fingerprint
     logger.info("Quark adapter mode: %s", getattr(adapter, "_mode", mode))
@@ -49,5 +78,6 @@ def get_quark_adapter(settings: Settings | None = None) -> QuarkTransferAdapter:
 
 def reset_quark_adapter() -> None:
     global _adapter, _adapter_fingerprint
+    _retire(_adapter)
     _adapter = None
     _adapter_fingerprint = None

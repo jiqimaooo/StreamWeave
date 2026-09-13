@@ -7,7 +7,7 @@
 
 services:
   rclone-mount:
-    image: rclone/rclone:latest
+    image: rclone/rclone:latest@sha256:45401ad7410db1d67ffdb58e19059ad20b0d8e0285a60e38bbec55cc1019c7a5
     container_name: sw-rclone
     profiles: ["fuse"]
     cap_add:

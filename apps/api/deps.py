@@ -9,7 +9,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from internal.config.settings import Settings, get_settings
+from internal.config.settings import Settings
+from internal.config.runtime import get_effective_settings
+from internal.common.redis import get_redis_client
 from internal.db.base import get_db
 from internal.db.models import AdminUser
 from internal.security.auth import AuthError, require_token_payload
@@ -17,19 +19,16 @@ from internal.security.auth import AuthError, require_token_payload
 security = HTTPBearer(auto_error=False)
 
 DbSession = Annotated[AsyncSession, Depends(get_db)]
-AppSettings = Annotated[Settings, Depends(get_settings)]
+
+async def get_app_settings(db: DbSession) -> Settings:
+    return await get_effective_settings(db)
+
+
+AppSettings = Annotated[Settings, Depends(get_app_settings)]
 
 
 async def get_redis():
-    settings = get_settings()
-    try:
-        import redis.asyncio as redis
-
-        client = redis.from_url(settings.redis_url, decode_responses=True)
-        await client.ping()
-        return client
-    except Exception:
-        return None
+    return await get_redis_client()
 
 
 async def get_current_admin(

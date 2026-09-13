@@ -11,6 +11,7 @@ import httpx
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from internal.common.logging import redact_text
 from internal.db.models import SearchSourceChannel, SearchSourceConfig
 
 
@@ -159,7 +160,7 @@ async def sync_pansou_channels(
             "removed": removed,
         }
     except Exception as exc:
-        config.last_sync_error = str(exc) or type(exc).__name__
+        config.last_sync_error = redact_text(str(exc) or type(exc).__name__)
         await session.flush()
         raise
 
@@ -275,7 +276,7 @@ async def record_channel_probes(
                 row.last_message_id = probe_message_id
         else:
             row.consecutive_failures += 1
-            row.last_error = (str(probe.error) or "频道抓取失败")[:1000]
+            row.last_error = redact_text(str(probe.error) or "频道抓取失败")[:1000]
         row.health_score = _health_score(row)
         row.health_status = (
             "healthy"

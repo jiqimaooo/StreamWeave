@@ -32,6 +32,8 @@ from internal.common.paths import (
     season_folder,
 )
 from internal.config.settings import Settings, get_settings
+from internal.generator.publication import publication_lease
+from internal.catalog.coordination import catalog_transaction
 from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
@@ -376,6 +378,21 @@ class CatalogGenerator:
         cleanup_hot: bool = False,
         fetch_episode_metadata: bool = True,
     ) -> GenerateResult:
+        async with catalog_transaction(self.session), publication_lease(self.settings):
+            result = await self._generate_all(
+                include_inactive=include_inactive, item_ids=item_ids,
+                cleanup_hot=cleanup_hot, fetch_episode_metadata=fetch_episode_metadata,
+            )
+            return result
+
+    async def _generate_all(
+        self,
+        *,
+        include_inactive: bool = False,
+        item_ids: set[str] | None = None,
+        cleanup_hot: bool = False,
+        fetch_episode_metadata: bool = True,
+    ) -> GenerateResult:
         self.root.mkdir(parents=True, exist_ok=True)
         self.link_root.mkdir(parents=True, exist_ok=True)
         for sub in (
@@ -628,9 +645,9 @@ class CatalogGenerator:
             if relative not in result.paths:
                 result.paths.append(relative)
 
-        if cleanup_hot:
+        if cleanup_hot and not result.errors:
             result.removed += self._remove_stale_hot_files(expected_files)
-        elif item_ids is None:
+        elif item_ids is None and not result.errors:
             result.removed += self._remove_stale_published_files(expected_files)
             # Remove orphaned active-looking folders only under known roots (safe cleanup)
             result.removed += self._cleanup_orphans(expected_dirs)

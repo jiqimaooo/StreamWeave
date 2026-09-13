@@ -261,6 +261,24 @@ async def repair_resource_match_audit(
 
             source.status = SourceStatus.invalid
             invalid_urls.add(source.share_url or "")
+            remaining_sources = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(MediaSource)
+                        .where(
+                            MediaSource.media_file_id == media_file.id,
+                            MediaSource.id != source.id,
+                            MediaSource.status == SourceStatus.available,
+                            MediaSource.share_file_id.is_not(None),
+                            MediaSource.share_file_id != "",
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
+            if remaining_sources == 0:
+                media_file.status = ItemStatus.invalid
             await session.execute(
                 update(PersonalCopy)
                 .where(

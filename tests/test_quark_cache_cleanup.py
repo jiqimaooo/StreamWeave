@@ -175,3 +175,113 @@ async def test_after_playback_cleanup_selects_elapsed_copy(session):
         now=now,
     )
     assert result.candidates == 1
+
+
+@pytest.mark.asyncio
+async def test_active_stream_lease_prevents_deleting_old_copy(session):
+    from internal.common.leases import ActivityLease
+    now = datetime.now(timezone.utc)
+    copy = await _copy(session, suffix="streaming", path="/QuarkMediaCache/streaming.mkv",
+                       created_at=now - timedelta(hours=80))
+    activity = ActivityLease(None, f"playback:active:{copy.media_file_id}", allow_local=True)
+    await activity.acquire()
+    adapter = DeleteRecorder()
+    try:
+        result = await cleanup_quark_cache(session, adapter, cache_root="/QuarkMediaCache",
+                                           config=CacheCleanupConfig(), dry_run=False, now=now)
+        assert result.deleted == 0
+        assert result.skip_reasons == {"active_playback": 1}
+        assert adapter.deleted == []
+        assert copy.status == CopyStatus.ready
+    finally:
+        await activity.release()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_rechecks_retention_after_external_session_check(session, monkeypatch):
+    from internal.emby.client import EmbyClient
+    now = datetime.now(timezone.utc)
+    copy = await _copy(session, suffix="recheck", path="/QuarkMediaCache/recheck.mkv",
+                       created_at=now - timedelta(hours=80))
+    async def playback_started(_self, logical_paths=None):
+        copy.last_played_at = now
+        await session.commit()
+        return False
+    monkeypatch.setattr(EmbyClient, "has_active_playback", playback_started)
+    adapter = DeleteRecorder()
+    result = await cleanup_quark_cache(session, adapter, cache_root="/QuarkMediaCache",
+                                       config=CacheCleanupConfig(), dry_run=False, now=now)
+    assert result.deleted == 0
+    assert result.skip_reasons == {"within_retention": 1}
+    assert adapter.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_cleanup_does_not_delete_shared_quark_object(session):
+    now = datetime.now(timezone.utc)
+    first = await _copy(session, suffix="shared-old", path="/QuarkMediaCache/shared.mkv",
+                        created_at=now - timedelta(hours=80))
+    second = await _copy(session, suffix="shared-current", path="/QuarkMediaCache/shared.mkv",
+                         created_at=now)
+    second.quark_file_id = first.quark_file_id
+    await session.commit()
+    adapter = DeleteRecorder()
+    result = await cleanup_quark_cache(session, adapter, cache_root="/QuarkMediaCache",
+                                       config=CacheCleanupConfig(), dry_run=False, now=now)
+    assert result.deleted == 0
+    assert result.skip_reasons["shared_copy"] == 1
+    assert adapter.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_failed_cleanup_is_durable_and_retried_without_republishing_copy(session):
+    now = datetime.now(timezone.utc)
+    copy = await _copy(session, suffix="retry-delete", path="/QuarkMediaCache/retry.mkv",
+                       created_at=now - timedelta(hours=80))
+    copy_id = copy.id
+    class FailsOnce(DeleteRecorder):
+        async def delete_personal_file(self, ctx, file_id):
+            assert not session.in_transaction()
+            raise TimeoutError("provider response lost")
+    first = await cleanup_quark_cache(session, FailsOnce(), cache_root="/QuarkMediaCache",
+                                      config=CacheCleanupConfig(), dry_run=False, now=now)
+    assert first.deleted == 0 and first.failed == 1
+    await session.refresh(copy)
+    assert copy.status == CopyStatus.missing and copy.cleanup_pending
+    # Retry works after restart with a fresh session and a tighter policy. A
+    # committed delete request remains actionable without republishing the URL.
+    from internal.db.base import get_session_factory
+    async with get_session_factory()() as retry_session:
+        adapter = DeleteRecorder()
+        second = await cleanup_quark_cache(retry_session, adapter, cache_root="/QuarkMediaCache",
+                                            config=CacheCleanupConfig(retention_hours=720),
+                                            dry_run=False, now=now)
+        assert second.deleted == 1 and adapter.deleted == ["quark-retry-delete"]
+        row = await retry_session.get(PersonalCopy, copy_id)
+        assert row.status == CopyStatus.missing and not row.cleanup_pending
+
+
+@pytest.mark.asyncio
+async def test_cleanup_recovers_abandoned_transfer_only_when_lease_is_free(session):
+    from internal.transfer.locks import TransferLock
+    now = datetime.now(timezone.utc)
+    copy = await _copy(session, suffix="crashed-transfer", path="/QuarkMediaCache/crashed.mkv",
+                       created_at=now - timedelta(hours=80))
+    job = TransferJob(media_file_id=copy.media_file_id, status=JobStatus.running,
+                       started_at=now - timedelta(hours=4))
+    session.add(job)
+    await session.commit()
+    live_lock = TransferLock(None)
+    assert await live_lock.acquire(copy.media_file_id)
+    adapter = DeleteRecorder()
+    try:
+        first = await cleanup_quark_cache(session, adapter, cache_root="/QuarkMediaCache",
+                                          config=CacheCleanupConfig(), dry_run=False, now=now)
+        assert first.deleted == 0
+        assert job.status == JobStatus.running
+    finally:
+        await live_lock.release(copy.media_file_id)
+    second = await cleanup_quark_cache(session, adapter, cache_root="/QuarkMediaCache",
+                                       config=CacheCleanupConfig(), dry_run=False, now=now)
+    assert second.deleted == 1
+    assert job.status == JobStatus.failed and job.error_code == "lease_expired"

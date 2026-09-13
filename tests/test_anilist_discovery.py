@@ -437,6 +437,7 @@ async def test_new_anime_is_published_only_under_new_or_classic(session, tmp_pat
     await session.flush()
     settings = get_settings().model_copy(update={"media_library_path": tmp_path})
 
+    await session.commit()
     await CatalogGenerator(session, settings).generate_all(item_ids={item.id})
 
     assert list((tmp_path / "STRM" / "动漫" / "新番").rglob("*.strm"))

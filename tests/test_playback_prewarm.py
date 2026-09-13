@@ -172,3 +172,47 @@ async def test_emby_prewarm_matches_path_and_requests_playback_info():
 
     assert ready is True
     assert seen == ["/Users", "/Items", "/Items/episode-2/PlaybackInfo"]
+
+
+@pytest.mark.asyncio
+async def test_successful_prewarm_can_run_again_after_cooldown(monkeypatch):
+    import asyncio
+    from internal.playback import prewarm
+    await prewarm.shutdown_prewarm_tasks()
+    calls = []
+    async def warm(media_id):
+        calls.append(media_id)
+        return True
+    monkeypatch.setattr(prewarm, "_delayed_prewarm", warm)
+    monkeypatch.setattr(prewarm, "monotonic", lambda: 100.0)
+    prewarm.schedule_next_episode_prewarm("ttl-episode")
+    await asyncio.gather(*prewarm._tasks)
+    await asyncio.sleep(0)
+    prewarm.schedule_next_episode_prewarm("ttl-episode")
+    assert calls == ["ttl-episode"]
+    monkeypatch.setattr(prewarm, "monotonic", lambda: 100.0 + prewarm._PREWARM_COOLDOWN_SECONDS + 1)
+    prewarm.schedule_next_episode_prewarm("ttl-episode")
+    await asyncio.gather(*prewarm._tasks)
+    assert calls == ["ttl-episode", "ttl-episode"]
+    await prewarm.shutdown_prewarm_tasks()
+
+
+@pytest.mark.asyncio
+async def test_prewarm_shutdown_cancels_and_joins_tasks(monkeypatch):
+    import asyncio
+    from internal.playback import prewarm
+    await prewarm.shutdown_prewarm_tasks()
+    entered = asyncio.Event()
+    closed = asyncio.Event()
+    async def warm(media_id):
+        entered.set()
+        try:
+            await asyncio.sleep(300)
+        finally:
+            closed.set()
+    monkeypatch.setattr(prewarm, "_delayed_prewarm", warm)
+    prewarm.schedule_next_episode_prewarm("shutdown-episode")
+    await entered.wait()
+    await prewarm.shutdown_prewarm_tasks()
+    assert closed.is_set()
+    assert not prewarm._tasks and not prewarm._scheduled

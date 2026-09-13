@@ -558,9 +558,16 @@ async def test_upgrade_replaces_old_catalog_rows_and_republishes_complete_series
     monkeypatch.setattr(tmdb, "hydrate_tmdb_metadata", fake_hydrate)
     monkeypatch.setattr(catalog_generator, "CatalogGenerator", FakeGenerator)
 
-    applied = await directed_search.apply_directed_search(
-        job.id, [result_one.id, result_two.id], "replace-token", get_settings()
+    from internal.discovery.directed_application import run_application
+
+    settings = get_settings().model_copy(update={"quark_adapter_mode": "direct"})
+    queued = await directed_search.apply_directed_search(
+        job.id, [result_one.id, result_two.id], "replace-token", settings
     )
+    assert queued["status"] == "queued"
+    completed = await run_application(queued["id"], settings)
+    assert completed["status"] == "success", completed
+    applied = completed["result"]
     assert applied["generated"] == 2
 
     factory = get_session_factory()
@@ -831,10 +838,12 @@ async def test_episode_apply_stages_new_copy_and_keeps_other_episodes_unchanged(
             return copy, transfer, None
 
     class FakeEmby:
+        enabled = True
+
         def __init__(self, *_args, **_kwargs):
             pass
 
-        async def has_active_playback(self):
+        async def has_active_playback(self, logical_paths=None):
             return False
 
         async def notify_media_updated(self, _paths):
@@ -856,12 +865,16 @@ async def test_episode_apply_stages_new_copy_and_keeps_other_episodes_unchanged(
     monkeypatch.setattr(catalog_generator, "CatalogGenerator", FakeGenerator)
     monkeypatch.setattr(transfer_service, "TransferService", FakeTransferService)
 
-    applied = await directed_search.apply_directed_search(
-        job.id,
-        result.id,
-        "episode-token",
-        get_settings(),
+    from internal.discovery.directed_application import run_application
+
+    settings = get_settings().model_copy(update={"quark_adapter_mode": "direct"})
+    queued = await directed_search.apply_directed_search(
+        job.id, result.id, "episode-token", settings,
     )
+    assert queued["status"] == "queued"
+    completed = await run_application(queued["id"], settings)
+    assert completed["status"] == "success", completed
+    applied = completed["result"]
 
     assert applied["scope"] == "episode"
     assert applied["episode_id"] == target_episode.id

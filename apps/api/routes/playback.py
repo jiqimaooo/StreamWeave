@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from contextlib import suppress
 from pathlib import Path
 import re
 from typing import Optional
@@ -15,6 +16,9 @@ from starlette.responses import StreamingResponse
 
 from apps.api.deps import DbSession, get_redis
 from internal.common.logging import get_logger
+from internal.common.leases import ActivityLease, LeaseUnavailable
+from internal.security.auth import verify_play_token
+from internal.transfer.locks import TransferLock
 from internal.config.settings import get_settings
 from internal.config.runtime import get_effective_settings
 from internal.db.models import MediaEpisode, MediaFile, MediaItem
@@ -390,6 +394,49 @@ def _is_open_ended_range(value: str | None) -> bool:
     )
 
 
+class _PlaybackResponseCleanup:
+    """Close an opened upstream even if its response never enters ASGI sending."""
+    def __init__(self, response: Response):
+        self.response = response
+        self.background = response.background
+        self.closed = False
+        response.background = BackgroundTask(self)
+
+    async def __call__(self):
+        if self.closed:
+            return
+        self.closed = True
+        body = getattr(self.response, "body_iterator", None)
+        try:
+            if body is not None and hasattr(body, "aclose"):
+                with suppress(Exception):
+                    await body.aclose()
+        finally:
+            if self.background is not None:
+                await self.background()
+
+
+class _ActivePlaybackResponse(Response):
+    """Keep the activity lease alive through ASGI streaming and disconnect cleanup."""
+    def __init__(self, response: Response, activity: ActivityLease, cleanup=None):
+        super().__init__(status_code=response.status_code)
+        self.response = response
+        self.activity = activity
+        self.cleanup = cleanup or _PlaybackResponseCleanup(response)
+        self.raw_headers = response.raw_headers
+
+    async def __call__(self, scope, receive, send):
+        try:
+            async with self.activity.keepalive():
+                await self.response(scope, receive, send)
+        finally:
+            try:
+                await self.cleanup()
+            finally:
+                with suppress(LeaseUnavailable):
+                    await self.activity.release()
+
+
 @router.api_route("/play/{media_file_id}", methods=["GET", "HEAD"])
 async def play(
     media_file_id: str,
@@ -398,6 +445,55 @@ async def play(
     token: Optional[str] = None,
     redis=Depends(get_redis),
 ):
+    if not verify_play_token(token or request.query_params.get("token")):
+        return await _play_response(media_file_id, request, db, token, redis)
+    settings = await get_effective_settings(db)
+    await db.commit()
+    lock = TransferLock(redis, allow_local=settings.app_env in {"development", "test"})
+    activity = None
+    cleanup = None
+    acquired = False
+    try:
+        deadline = asyncio.get_running_loop().time() + settings.transfer_wait_timeout
+        while not acquired:
+            acquired = await lock.acquire(media_file_id)
+            if acquired:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                return JSONResponse(status_code=503, content={"detail": "Resource is busy"},
+                                    headers={"Retry-After": "2"})
+            await asyncio.sleep(settings.transfer_poll_interval)
+        activity = ActivityLease(await lock.backend(), f"playback:active:{media_file_id}",
+                                 ttl=90, allow_local=lock.allow_local)
+        await activity.acquire()
+        await lock.release(media_file_id)
+        acquired = False
+        async with activity.keepalive():
+            response = await _play_response(media_file_id, request, db, token, await lock.backend())
+            cleanup = _PlaybackResponseCleanup(response)
+        return _ActivePlaybackResponse(response, activity, cleanup)
+    except LeaseUnavailable:
+        if cleanup is not None:
+            await cleanup()
+        if activity is not None:
+            with suppress(LeaseUnavailable):
+                await activity.release()
+        return JSONResponse(status_code=503, content={"detail": "Playback coordination unavailable"},
+                            headers={"Retry-After": "5"})
+    except BaseException:
+        if cleanup is not None:
+            await cleanup()
+        if activity is not None:
+            with suppress(LeaseUnavailable):
+                await activity.release()
+        raise
+    finally:
+        if acquired:
+            with suppress(LeaseUnavailable):
+                await lock.release(media_file_id)
+
+
+async def _play_response(media_file_id, request, db, token, redis):
     # Also accept token from query already via param; header optional
     if token is None:
         token = request.query_params.get("token")

@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from time import monotonic
 
 import httpx
 from sqlalchemy import and_, or_, select
@@ -24,6 +25,10 @@ logger = get_logger(__name__)
 _scheduled: set[str] = set()
 _suppress_scheduling: set[str] = set()
 _tasks: set[asyncio.Task] = set()
+_completed_until: dict[str, float] = {}
+_PREWARM_COOLDOWN_SECONDS = 600
+_PREWARM_TIMEOUT_SECONDS = 300
+_MAX_PREWARM_TASKS = 4
 
 
 @dataclass
@@ -200,7 +205,6 @@ async def prewarm_next_episode(
         session = get_session_factory()()
 
     redis_client = redis
-    owns_redis = False
     try:
         if settings is None:
             settings = await get_effective_settings(session)
@@ -213,21 +217,10 @@ async def prewarm_next_episode(
             episode,
         )
 
-        if redis_client is None:
-            try:
-                import redis.asyncio as redis_async
-
-                redis_client = redis_async.from_url(
-                    settings.redis_url,
-                    decode_responses=True,
-                )
-                await redis_client.ping()
-                owns_redis = True
-            except Exception:  # noqa: BLE001
-                if redis_client is not None:
-                    await redis_client.aclose()
-                redis_client = None
-                owns_redis = False
+        await session.commit()
+        if redis_client is None and settings.app_env not in {"test", "development"}:
+            from internal.common.redis import get_redis_client
+            redis_client = await get_redis_client()
 
         service = TransferService(session, redis=redis_client, settings=settings)
         copy, _, error = await service.ensure_transferred(
@@ -290,19 +283,23 @@ async def prewarm_next_episode(
         )
         return False
     finally:
-        if owns_redis and redis_client is not None:
-            await redis_client.aclose()
         if owns_session:
             await session.close()
 
 
 async def _delayed_prewarm(media_file_id: str) -> bool:
-    await asyncio.sleep(10)
-    return await prewarm_next_episode(media_file_id)
+    async with asyncio.timeout(_PREWARM_TIMEOUT_SECONDS):
+        await asyncio.sleep(10)
+        return await prewarm_next_episode(media_file_id)
 
 
 def schedule_next_episode_prewarm(media_file_id: str) -> None:
-    if media_file_id in _scheduled or _suppress_scheduling:
+    now = monotonic()
+    for key in list(_completed_until):
+        if _completed_until[key] <= now:
+            _completed_until.pop(key, None)
+            _scheduled.discard(key)
+    if media_file_id in _scheduled or _suppress_scheduling or len(_tasks) >= _MAX_PREWARM_TASKS:
         return
     _scheduled.add(media_file_id)
     task = asyncio.create_task(_delayed_prewarm(media_file_id))
@@ -311,7 +308,9 @@ def schedule_next_episode_prewarm(media_file_id: str) -> None:
     def done(completed: asyncio.Task) -> None:
         _tasks.discard(completed)
         try:
-            if not completed.result():
+            if completed.result():
+                _completed_until[media_file_id] = monotonic() + _PREWARM_COOLDOWN_SECONDS
+            else:
                 _scheduled.discard(media_file_id)
         except asyncio.CancelledError:
             _scheduled.discard(media_file_id)
@@ -323,3 +322,16 @@ def schedule_next_episode_prewarm(media_file_id: str) -> None:
             )
 
     task.add_done_callback(done)
+
+
+async def shutdown_prewarm_tasks() -> None:
+    """Cancel and join application-owned tasks before closing shared clients."""
+    tasks = list(_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _tasks.clear()
+    _scheduled.clear()
+    _completed_until.clear()
+    _suppress_scheduling.clear()

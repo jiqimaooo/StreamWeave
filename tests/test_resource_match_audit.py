@@ -78,20 +78,76 @@ async def test_audit_rejects_description_only_match_and_requeues_source(session)
     assert report.suspects == 1
     assert report.findings[0].title == "群体"
 
+    alternate = MediaSource(
+        id="audit-source-alternate",
+        media_file_id=media_file.id,
+        share_url="https://pan.quark.cn/s/audit-correct",
+        share_file_id="correct-file",
+        status=SourceStatus.available,
+    )
+    session.add(alternate)
+    await session.flush()
+
     repaired = await repair_resource_match_audit(session, report.as_dict())
     assert repaired.repaired == 1
     await session.flush()
     await session.refresh(source)
     await session.refresh(copy)
     await session.refresh(target)
+    await session.refresh(media_file)
     assert source.status == SourceStatus.invalid
     assert copy.status == CopyStatus.missing
     assert target.status == CatalogTargetStatus.pending
     assert target.next_search_at is not None
+    assert media_file.status == ItemStatus.active
 
     stored_index = await session.get(SearchIndexEntry, index.id)
     assert stored_index is not None
     assert stored_index.status == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_audit_rejects_short_title_embedded_in_first_line_prose(session):
+    item = MediaItem(
+        id="earth-mother-item", media_type=MediaType.movie, title="地母",
+        original_title="Ibu Bhumi", year=2025, tmdb_id="1367555",
+        status=ItemStatus.active,
+    )
+    media_file = MediaFile(
+        id="earth-mother-file", media_item_id=item.id, filename="04.mp4",
+        status=ItemStatus.active,
+    )
+    source = MediaSource(
+        id="earth-mother-source", media_file_id=media_file.id,
+        share_url="https://pan.quark.cn/s/the-rumour", share_file_id="04",
+        status=SourceStatus.available,
+    )
+    target = CatalogTarget(
+        id="earth-mother-target", source="douban_hot",
+        media_type=MediaType.movie, title="地母", year=2025,
+        tmdb_id="1367555", status=CatalogTargetStatus.matched,
+        matched_media_item_id=item.id,
+    )
+    index = SearchIndexEntry(
+        id="earth-mother-index", share_url=source.share_url,
+        raw_title="乔安娜很快卷入当地母亲的生活和社区动态。\n#谣言 #英国 #剧情",
+        normalized_text="乔安娜很快卷入当地母亲的生活和社区动态谣言英国剧情",
+        status="available",
+    )
+    session.add_all([item, media_file, source, target, index])
+    await session.flush()
+
+    report = await scan_resource_match_audit(session)
+
+    assert report.checked == 1
+    assert report.suspects == 1
+    assert report.findings[0].title == "地母"
+
+    repaired = await repair_resource_match_audit(session, report.as_dict())
+    assert repaired.repaired == 1
+    await session.flush()
+    await session.refresh(media_file)
+    assert media_file.status == ItemStatus.invalid
 
 
 @pytest.mark.asyncio
