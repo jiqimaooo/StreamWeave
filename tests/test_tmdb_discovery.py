@@ -55,3 +55,25 @@ async def test_tmdb_trending_matches_existing_quark_catalog(session):
     assert result.matched == 1
     assert item.tmdb_id == "123"
     assert item.title == "流浪地球"
+
+
+@pytest.mark.asyncio
+async def test_trending_match_preserves_unicode_identity_and_media_type(session, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import internal.discovery.tmdb as tmdb
+    item = MediaItem(id="unicode-title", media_type=MediaType.tv,
+                     title="รักหลับ กับ ออฟ - กัน season 2", year=2019)
+    wrong_type = MediaItem(id="movie-title", media_type=MediaType.movie, title="同名作品", year=2019)
+    session.add_all([item, wrong_type])
+    await session.flush()
+    client = SimpleNamespace(trending=AsyncMock(side_effect=[[], [
+        {"title": "อื่น season 2", "tmdb_id": "wrong-thai", "media_type": "tv", "year": 2019},
+        {"title": "同名作品", "tmdb_id": "wrong-type", "media_type": "tv", "year": 2019},
+    ]]))
+    hydrate = AsyncMock()
+    monkeypatch.setattr(tmdb, "hydrate_tmdb_metadata", hydrate)
+    result = await match_trending_catalog(session, client)
+    assert result.matched == 0
+    assert item.tmdb_id is None and wrong_type.tmdb_id is None
+    hydrate.assert_not_awaited()

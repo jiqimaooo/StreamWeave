@@ -23,9 +23,10 @@ from internal.db.base import get_session_factory
 from internal.db.models import (
     CopyStatus, DirectedSearchApplication, DirectedSearchJob, DirectedSearchJobStatus,
     DirectedSearchResult, DirectedSearchResultStatus, ItemStatus, MediaEpisode, MediaFile,
-    MediaItem, MediaSource, MediaType, PersonalCopy, SourceStatus, TransferJob,
+    MediaItem, MediaSource, MediaType, PersonalCopy, SourceStatus, TransferJob, ResourceRejection,
 )
 from internal.discovery import directed_search as discovery
+from internal.discovery.resource_matching import movie_video_is_serialized
 
 logger = get_logger("directed_application")
 PHASE_LABELS = {
@@ -133,6 +134,11 @@ def _validate_coverage(job, results):
         raise ValueError("单集替换只能选择一个候选")
     if job.media_type == MediaType.movie and len(results) != 1:
         raise ValueError("电影只能应用一个已验证候选")
+    if job.media_type == MediaType.movie and movie_video_is_serialized(
+        results[0].candidate_title,
+        {"file_name": results[0].filename, "relative_path": results[0].relative_path},
+    ):
+        raise ValueError("电影候选包含短剧或分集文件，请重新搜索电影正片")
     if len(results) == 1:
         if (results[0].coverage_status != "complete" or results[0].status not in {
             DirectedSearchResultStatus.verified, DirectedSearchResultStatus.applied,
@@ -142,6 +148,16 @@ def _validate_coverage(job, results):
         coverage, _ = discovery.combine_result_coverage(results)
         if not coverage.get("expected_total") or coverage.get("missing_total"):
             raise ValueError("候选组合后仍有缺集")
+
+
+async def _validate_rejections(session, job, results):
+    rejected = await session.scalar(select(ResourceRejection.id).where(
+        ResourceRejection.media_type == job.media_type,
+        ResourceRejection.tmdb_id == job.tmdb_id,
+        ResourceRejection.share_url.in_([row.share_url for row in results]),
+    ).limit(1))
+    if rejected is not None:
+        raise ValueError("候选分享已被人工确认为此作品的错误资源，请重新搜索")
 
 
 async def enqueue_application(job_id, result_ids, token, settings: Settings):
@@ -177,7 +193,9 @@ async def enqueue_application(job_id, result_ids, token, settings: Settings):
             raise ValueError("确认凭证无效或已过期")
         if json.loads(job.selected_result_ids or "[]") != ids:
             raise ValueError("搜索结果与预览确认内容不一致")
-        _validate_coverage(job, await _results(session, job_id, ids))
+        results = await _results(session, job_id, ids)
+        _validate_coverage(job, results)
+        await _validate_rejections(session, job, results)
         if settings.quark_adapter_mode != "direct":
             raise ValueError("当前夸克适配器不支持入库")
         item = await _existing_item(session, job)
@@ -459,6 +477,12 @@ async def _publish(session, row, settings):
             refresh = {"ok": True, "updated": 0}
         if not refresh.get("ok"):
             raise ApplicationDeferred("目录已更新，Emby 刷新未确认，等待重试")
+        if state.get("scope") == "episode" and getattr(client, "enabled", False):
+            file = await session.get(MediaFile, state["canonical_file_id"])
+            item = await session.get(MediaItem, state["media_item_id"])
+            stream_refresh = await client.refresh_stream_info(file.logical_path, item.title)
+            if not stream_refresh.get("ok"):
+                raise ApplicationDeferred("目录已更新，等待 Emby 更新码流信息重试")
         state["emby_refresh"] = safe_dict(refresh)
         row.state = json.dumps(state)
         row.phase = "cleanup"
@@ -572,6 +596,7 @@ async def run_application(application_id: str, settings: Settings):
                         await _transfer_episode(session, row, settings, adapter, redis)
                     if row.phase == "catalog":
                         async with _catalog_phase(session, row):
+                            await _validate_rejections(session, job, results)
                             if job.scope == "episode":
                                 await _switch_episode(session, row, settings, redis)
                             else:

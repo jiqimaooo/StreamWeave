@@ -31,6 +31,9 @@ from apps.api.routes import (
     dashboard,
     directed_search,
     maintenance,
+    media_management,
+    watchlist,
+    incidents,
     playback,
     search_sources,
     settings as settings_routes,
@@ -119,6 +122,9 @@ app.include_router(auth.router, prefix="/api/v1")
 app.include_router(dashboard.router, prefix="/api/v1")
 app.include_router(directed_search.router, prefix="/api/v1")
 app.include_router(maintenance.router, prefix="/api/v1")
+app.include_router(media_management.router, prefix="/api/v1")
+app.include_router(watchlist.router, prefix="/api/v1")
+app.include_router(incidents.router, prefix="/api/v1")
 app.include_router(catalog.router, prefix="/api/v1")
 app.include_router(playback.router, prefix="/api/v1")
 app.include_router(search_sources.router, prefix="/api/v1")

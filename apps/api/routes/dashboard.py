@@ -45,6 +45,7 @@ class DashboardResponse(BaseModel):
     emby: dict
     webdav_mount: dict
     media_library: dict
+    worker: dict
 
 
 def _scan_catalog(root: Path) -> tuple[list[dict], int]:
@@ -144,10 +145,12 @@ async def dashboard(db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
     lib = Path(settings.media_library_path)
     strm_root = lib / "STRM"
-    (categories, strm_count), openlist, emby = await asyncio.gather(
+    from internal.worker_health import worker_status
+    (categories, strm_count), openlist, emby, worker = await asyncio.gather(
         _catalog_stats(strm_root),
         OpenListClient(settings).ping(),
         EmbyClient(settings).test_connection(),
+        worker_status(),
     )
     mount = Path(settings.webdav_mount_path)
     mount_ok = mount.exists() and any(mount.iterdir()) if mount.exists() else False
@@ -155,6 +158,7 @@ async def dashboard(db: DbSession, admin: CurrentAdmin):
         category_count=sum(1 for category in categories if category["count"] > 0),
         categories=categories,
         strm_count=strm_count,
+        worker=worker,
         openlist={"ok": openlist.ok, "message": openlist.message},
         emby={
             "ok": emby.ok,

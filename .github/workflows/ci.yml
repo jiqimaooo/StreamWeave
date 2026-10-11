@@ -54,6 +54,7 @@ jobs:
           docker build -f Dockerfile.api -t streamweave-api:ci .
           docker build -f Dockerfile.worker -t streamweave-worker:ci .
           docker run --rm --entrypoint python -e APP_ENV=test streamweave-api:ci -c 'import apps.api.main'
+          docker run --rm --entrypoint python -e APP_ENV=test streamweave-api:ci -m scripts.check_interval_probe
           docker run --rm -e APP_ENV=test streamweave-worker:ci python -c 'import apps.worker.main'
 
   frontend:

@@ -22,6 +22,30 @@ from internal.discovery.resource_audit import (
 
 
 @pytest.mark.asyncio
+async def test_audit_detects_same_title_movie_bound_to_short_series(session):
+    item = MediaItem(id="kungfu", media_type=MediaType.movie, title="功夫女足",
+                     year=2026, tmdb_id="1491920", status=ItemStatus.active)
+    media_file = MediaFile(id="episode", media_item_id=item.id, filename="1.mp4")
+    source = MediaSource(id="short-series", media_file_id=media_file.id,
+                         share_url="https://pan.quark.cn/s/short-series", share_file_id="first")
+    index = SearchIndexEntry(share_url=source.share_url,
+                             raw_title="剧名- 功夫女足 （62集）徐绍航&唐齐遥",
+                             normalized_text="功夫女足62集")
+    copy = PersonalCopy(media_file_id=media_file.id, source_id=source.id,
+                         quark_file_id="cached-short", status=CopyStatus.ready)
+    session.add_all([item, media_file, source, index, copy])
+    await session.flush()
+
+    report = await scan_resource_match_audit(session)
+    assert report.suspects == 1
+    assert "分集" in report.findings[0].reason
+    result = await repair_resource_match_audit(session, report.as_dict())
+    assert result.repaired == 1
+    assert copy.status == CopyStatus.missing
+    assert source.status == SourceStatus.invalid
+
+
+@pytest.mark.asyncio
 async def test_audit_rejects_description_only_match_and_requeues_source(session):
     item = MediaItem(
         id="audit-item",
@@ -103,7 +127,7 @@ async def test_audit_rejects_description_only_match_and_requeues_source(session)
 
     stored_index = await session.get(SearchIndexEntry, index.id)
     assert stored_index is not None
-    assert stored_index.status == "invalid"
+    assert stored_index.status == "available"
 
 
 @pytest.mark.asyncio
@@ -174,3 +198,16 @@ async def test_audit_is_manual_and_hidden_from_scheduled_tasks(client, auth_head
     )
     assert stopped.status_code == 200, stopped.text
     assert stopped.json()["phase"] == "已停止"
+
+
+@pytest.mark.asyncio
+async def test_audit_detects_old_episode_even_under_matching_new_series_heading(session):
+    item = MediaItem(id="nine-new", media_type=MediaType.tv, title="九门", year=2026, tmdb_id="271016")
+    file = MediaFile(id="nine-wrong", media_item_id=item.id, filename="The.Mystic.Nine.2016.S01E02.mp4")
+    source = MediaSource(id="nine-source", media_file_id=file.id, provider="quark", share_url="https://pan.quark.cn/s/mixed", share_file_id="old-2", status=SourceStatus.available)
+    index = SearchIndexEntry(share_url=source.share_url, raw_title="九门2026 内附第一季", normalized_text="九门2026内附第一季")
+    session.add_all([item, file, source, index])
+    await session.flush()
+    report = await scan_resource_match_audit(session)
+    assert report.suspects == 1
+    assert "年份" in report.findings[0].reason

@@ -196,11 +196,13 @@ def test_video_header_accepts_normal_matroska_header():
 
 
 @pytest.mark.asyncio
-async def test_direct_personal_file_probe_reads_only_a_bounded_prefix():
+@pytest.mark.parametrize("retired", [False, True])
+async def test_direct_personal_file_probe_reads_only_a_bounded_prefix(retired):
     seen_ranges: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/file/download"):
+            assert request.headers.get("content-type") == "application/json"
             return httpx.Response(
                 200,
                 json={
@@ -216,6 +218,9 @@ async def test_direct_personal_file_probe_reads_only_a_bounded_prefix():
             )
         if request.url.host == "download.example":
             seen_ranges.append(request.headers.get("range"))
+            # OSS signs Content-Type too: an API default invalidates CDN GETs.
+            if "content-type" in request.headers:
+                return httpx.Response(403, content=b"SignatureDoesNotMatch")
             return httpx.Response(
                 206,
                 content=b"\x1a\x45\xdf\xa3" + b"\x00" * 60,
@@ -229,6 +234,8 @@ async def test_direct_personal_file_probe_reads_only_a_bounded_prefix():
 
     settings = get_settings().model_copy(update={"quark_cookie": "test-cookie"})
     adapter = DirectQuarkAdapter(settings, transport=httpx.MockTransport(handler))
+    if retired:
+        adapter.retire()
     result = await adapter.validate_personal_file(None, "personal-1", "Example.mkv")
     assert result.status == "valid"
     assert seen_ranges == ["bytes=0-63"]

@@ -6,8 +6,9 @@ import re
 
 
 _PERMANENT_SOURCE_ERROR = re.compile(
-    r"(?:分享.*(?:失效|取消|不存在|删除)|文件.*(?:不存在|删除)|"
+    r"(?:分享.*(?:失效|取消|不存在|删除)|(?:取消|删除).*分享|文件.*(?:不存在|删除)|"
     r"share.*(?:expired|invalid|cancelled|deleted|not\s+found|unavailable)|"
+    r"file.*(?:deleted|not\s+found)|"
     r"no verified video file found|demo share marked invalid|"
     r"^\s*(?:expired|invalid|not\s+found)\s*$|"
     r"(?:^|\D)404(?:\D|$))",

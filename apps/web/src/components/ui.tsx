@@ -740,7 +740,7 @@ export function Modal({
         role={role}
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`flex max-h-[92vh] w-full animate-sheet flex-col overflow-hidden rounded-t-panel border border-line bg-raised shadow-modal outline-none sm:rounded-panel ${widths}`}
+        className={`flex max-h-[92vh] w-full animate-sheet flex-col overflow-hidden rounded-t-panel border border-line bg-raised shadow-modal outline-hidden sm:rounded-panel ${widths}`}
       >
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-5 py-4">
           <div className="flex min-w-0 items-start gap-3">
@@ -810,7 +810,7 @@ export function Drawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="flex h-full w-full max-w-xl animate-slide-left flex-col border-l border-line bg-raised shadow-modal outline-none"
+        className="flex h-full w-full max-w-xl animate-slide-left flex-col border-l border-line bg-raised shadow-modal outline-hidden"
       >
         <div className="shrink-0 border-b border-line px-5 py-4">
           <div className="flex items-start justify-between gap-3">

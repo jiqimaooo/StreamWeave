@@ -131,14 +131,14 @@ async def test_tasks_api_translates_legacy_worker_restart_error(
 ):
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     assert listed.status_code == 200
-    state = await session.get(TaskState, "catalog_metadata")
+    state = await session.get(TaskState, "resource_availability")
     assert state is not None
     state.last_error = "worker restarted before the task completed"
     await session.commit()
 
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     metadata = next(
-        row for row in listed.json() if row["key"] == "catalog_metadata"
+        row for row in listed.json() if row["key"] == "resource_availability"
     )
     assert metadata["last_error"] == "Worker 重启前任务尚未完成"
 
@@ -285,39 +285,12 @@ async def test_existing_chunk_size_defaults_to_manual_mode(
 async def test_task_commands_are_persistent(client, auth_headers, session):
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     assert listed.status_code == 200
-    assert len(listed.json()) == 6
-    assert [row["key"] for row in listed.json()] == [
-        "tmdb_sync",
-        "catalog_supplement",
-        "catalog_metadata",
-        "search_index_prefetch",
-        "catalog_cleanup",
-        "quark_cache_cleanup",
-    ]
-    assert all(row["key"] != "quark_share_expand" for row in listed.json())
-    assert all(row["key"] != "emby_refresh" for row in listed.json())
-    cleanup = next(row for row in listed.json() if row["key"] == "catalog_cleanup")
-    assert cleanup["label"] == "全库孤儿清理"
-    assert cleanup["description"]
-    assert cleanup["enabled"] is True
-    assert cleanup["status"] == "idle"
-    assert cleanup["schedule_type"] == "daily"
-    assert cleanup["schedule_start_at"] is not None
-    assert cleanup["cron_expression"] is None
-    assert cleanup["timezone"] == "Asia/Shanghai"
-    supplement = next(row for row in listed.json() if row["key"] == "catalog_supplement")
-    assert supplement["schedule_type"] == "cron"
-    assert supplement["cron_expression"] == "0 * * * *"
-    assert supplement["catalog"] == {
-        "total": 0,
-        "matched": 0,
-        "pending": 0,
-        "not_found": 0,
-        "processed": 0,
-        "ready": 0,
-        "unresolved_shares": 0,
-        "waiting_retry": 0,
-    }
+    assert [row["key"] for row in listed.json()] == ["resource_availability", "tmdb_sync", "quark_cache_cleanup"]
+    maintenance = listed.json()[0]
+    assert maintenance["label"] == "全库维护"
+    assert maintenance["enabled"] is True
+    assert maintenance["timezone"] == "Asia/Shanghai"
+    assert listed.json()[1]["catalog_update"] == {"auto_catalog": False}
     cache_cleanup = next(
         row for row in listed.json() if row["key"] == "quark_cache_cleanup"
     )
@@ -329,13 +302,13 @@ async def test_task_commands_are_persistent(client, auth_headers, session):
         "playback_grace_hours": 2,
     }
     paused = await client.post(
-        "/api/v1/tasks/catalog_supplement/pause", headers=auth_headers
+        "/api/v1/tasks/tmdb_sync/pause", headers=auth_headers
     )
     assert paused.status_code == 200
     assert paused.json()["status"] == "idle"
     assert paused.json()["enabled"] is False
     assert paused.json()["next_run_at"] is None
-    state = await session.get(TaskState, "catalog_supplement")
+    state = await session.get(TaskState, "tmdb_sync")
     assert state is not None and state.paused
 
 
@@ -413,16 +386,8 @@ async def test_cleanup_exposes_linked_supplement_progress(
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
 
     assert listed.status_code == 200
-    cleanup_payload = next(
-        row for row in listed.json() if row["key"] == "catalog_cleanup"
-    )
-    assert cleanup_payload["phase"] == (
-        "正在补搜失效资源 · 正在验证本批资源 55/100"
-    )
-    assert cleanup_payload["completed"] == 55
-    assert cleanup_payload["total"] == 100
-    assert cleanup_payload["rate_per_hour"] == 600
-    assert cleanup_payload["eta_seconds"] == 5106
+    assert all(row["key"] not in {"catalog_cleanup", "catalog_supplement"} for row in listed.json())
+    assert (await session.get(TaskState, "catalog_cleanup")).phase == cleanup.phase
 
 
 @pytest.mark.asyncio

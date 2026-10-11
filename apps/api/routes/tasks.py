@@ -6,26 +6,23 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, StrictBool
-from sqlalchemy import func, or_, select
+from sqlalchemy import select
 
 from apps.api.deps import CurrentAdmin, DbSession
-from internal.db.models import (
-    CatalogTarget,
-    CatalogTargetStatus,
-    MediaSource,
-    SourceStatus,
-    TaskState,
-)
+from internal.db.models import TaskState
+
 from internal.monitoring import (
     TASK_DEFINITIONS,
     TASK_LABELS,
     TASK_TIMEZONE_NAME,
+    SCHEDULED_TASK_KEYS,
     add_event,
     ensure_task_states,
     request_task_run,
     task_next_run_at,
 )
 from internal.transfer.cache_cleanup import CacheCleanupConfig
+from internal.playback.resource_check import ResourceCheckConfig
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -52,6 +49,20 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
                 if not str(key).startswith("_")
             }
         cache_cleanup = {"config": config, "result": result}
+    resource_check = None
+    if row.key == "resource_availability":
+        result = json.loads(row.result_detail or "null")
+        resource_check = {
+            "config": ResourceCheckConfig.model_validate_json(row.task_config or "{}").model_dump(),
+            "result": {key: value for key, value in result.items() if not key.startswith("_")} if isinstance(result, dict) else None,
+        }
+    detail = json.loads(row.result_detail or "{}")
+    workflow = detail.get("_workflow", {})
+    stages = [{"key": key, **{field: stage[field] for field in (
+        "label", "status", "message", "completed", "failed") if field in stage},
+        "summary": {field: value for field, value in stage.get("result", {}).items()
+                    if field in {"removed", "protected", "pending", "repair_queued", "not_found"}},
+    } for key, stage in workflow.get("stages", {}).items()]
     return {
         "key": row.key,
         "label": row.label,
@@ -80,6 +91,9 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "heartbeat_at": row.heartbeat_at,
         "catalog": catalog,
         "cache_cleanup": cache_cleanup,
+        "resource_check": resource_check,
+        "stages": stages,
+        "catalog_update": {"auto_catalog": bool(json.loads(row.task_config or "{}").get("auto_catalog"))} if row.key == "tmdb_sync" else None,
     }
 
 
@@ -91,13 +105,15 @@ class TaskSchedulePatch(BaseModel):
     schedule_start_at: datetime | None = None
     cron_expression: str | None = None
     confirm_destructive: StrictBool | None = None
+    resource_check: ResourceCheckConfig | None = None
+    auto_catalog: StrictBool | None = None
 
 
 def _validate_schedule_patch(
     key: str,
     payload: TaskSchedulePatch,
 ) -> set[str]:
-    if key not in TASK_DEFINITIONS:
+    if key not in SCHEDULED_TASK_KEYS:
         raise HTTPException(status_code=404, detail="计划任务不存在")
     fields = payload.model_fields_set
     if not fields:
@@ -106,6 +122,10 @@ def _validate_schedule_patch(
         raise HTTPException(status_code=422, detail="enabled 必须是布尔值")
     if "confirm_destructive" in fields and key != "quark_cache_cleanup":
         raise HTTPException(status_code=422, detail="当前任务不接受清理确认")
+    if "resource_check" in fields and (key != "resource_availability" or payload.resource_check is None):
+        raise HTTPException(status_code=422, detail="仅资源巡检任务接受有效的巡检设置")
+    if "auto_catalog" in fields and (key != "tmdb_sync" or payload.auto_catalog is None):
+        raise HTTPException(status_code=422, detail="仅影视更新任务接受有效的自动入库设置")
 
     schedule_fields = {
         "schedule_type",
@@ -141,106 +161,9 @@ def _validate_schedule_patch(
 @router.get("")
 async def list_tasks(db: DbSession, admin: CurrentAdmin):
     await ensure_task_states(db)
-    rows = (await db.execute(select(TaskState))).scalars().all()
+    rows = (await db.execute(select(TaskState).where(TaskState.key.in_(TASK_LABELS)))).scalars().all()
     by_key = {row.key: row for row in rows}
-    status_rows = (
-        await db.execute(
-            select(CatalogTarget.status, func.count()).group_by(CatalogTarget.status)
-        )
-    ).all()
-    counts = {status.value: int(count) for status, count in status_rows}
-    repair_status_rows = (
-        await db.execute(
-            select(CatalogTarget.status, func.count())
-            .where(CatalogTarget.source == "repair")
-            .group_by(CatalogTarget.status)
-        )
-    ).all()
-    repair_counts = {
-        status.value: int(count) for status, count in repair_status_rows
-    }
-    now = datetime.now(timezone.utc)
-    ready = int(
-        (
-            await db.execute(
-                select(func.count()).select_from(CatalogTarget).where(
-                    CatalogTarget.status.in_([
-                        CatalogTargetStatus.pending,
-                        CatalogTargetStatus.not_found,
-                    ]),
-                    or_(
-                        CatalogTarget.next_search_at.is_(None),
-                        CatalogTarget.next_search_at <= now,
-                    ),
-                )
-            )
-        ).scalar()
-        or 0
-    )
-    unresolved_shares = int(
-        (
-            await db.execute(
-                select(func.count()).select_from(MediaSource).where(
-                    MediaSource.provider == "quark",
-                    MediaSource.status != SourceStatus.invalid,
-                    MediaSource.share_url.is_not(None),
-                    or_(
-                        MediaSource.share_file_id.is_(None),
-                        MediaSource.share_file_id == "",
-                    ),
-                )
-            )
-        ).scalar()
-        or 0
-    )
-    processed = counts.get("matched", 0) + counts.get("not_found", 0)
-    catalog = {
-        "total": sum(counts.values()),
-        "matched": counts.get("matched", 0),
-        "pending": counts.get("pending", 0),
-        "not_found": counts.get("not_found", 0),
-        "processed": processed,
-        "ready": ready,
-        "unresolved_shares": unresolved_shares,
-        "waiting_retry": max(0, (counts.get("pending", 0) + counts.get("not_found", 0)) - ready),
-    }
-    payloads = []
-    supplement = by_key["catalog_supplement"]
-    for key in TASK_LABELS:
-        payload = _serialize(
-            by_key[key], catalog if key == "catalog_supplement" else None
-        )
-        cleanup_waiting_for_supplement = (
-            key == "catalog_cleanup"
-            and payload["status"] == "running"
-            and payload["total"] == 0
-            and supplement.status == "running"
-        )
-        if cleanup_waiting_for_supplement:
-            repair_total = sum(repair_counts.values())
-            repair_completed = (
-                repair_counts.get("matched", 0)
-                + repair_counts.get("not_found", 0)
-            )
-            repair_phase = (
-                f"正在补搜失效资源 {repair_completed}/{repair_total}"
-                if repair_total
-                else "正在补搜失效资源"
-            )
-            payload.update(
-                phase=(
-                    f"{repair_phase} · "
-                    f"{supplement.phase or '正在处理'}"
-                ),
-                completed=(
-                    repair_completed if repair_total else supplement.completed
-                ),
-                total=repair_total or supplement.total,
-                rate_per_hour=supplement.rate_per_hour,
-                eta_seconds=supplement.eta_seconds,
-            )
-        payloads.append(payload)
-    return payloads
+    return [_serialize(by_key[key]) for key in TASK_LABELS]
 
 
 @router.patch("/{key}/schedule")
@@ -298,6 +221,11 @@ async def update_task_schedule(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    if payload.resource_check is not None:
+        state.task_config = payload.resource_check.model_dump_json()
+    if payload.auto_catalog is not None:
+        state.task_config = json.dumps({"auto_catalog": payload.auto_catalog})
+
     if state.paused:
         state.next_run_at = None
     elif changed or state.next_run_at is None:
@@ -329,7 +257,7 @@ async def update_task_schedule(
 
 async def _command(key: str, command: str, db: DbSession) -> dict:
     if key not in TASK_LABELS:
-        raise HTTPException(status_code=404, detail="计划任务不存在")
+        raise HTTPException(status_code=404, detail="此任务已合并，请使用主任务的阶段重试")
     await ensure_task_states(db)
     state = await db.get(TaskState, key)
     assert state is not None
@@ -360,6 +288,20 @@ async def _command(key: str, command: str, db: DbSession) -> dict:
     await db.flush()
     await db.refresh(state)
     return _serialize(state)
+
+
+@router.post("/{key}/stages/{stage}/retry")
+async def retry_stage(key: str, stage: str, db: DbSession, admin: CurrentAdmin):
+    from internal.library_maintenance import WORKFLOW_STAGES
+
+    if stage not in WORKFLOW_STAGES.get(key, {}):
+        raise HTTPException(status_code=404, detail="任务阶段不存在")
+    await ensure_task_states(db)
+    state = await db.get(TaskState, key)
+    if state.status in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="任务正在执行，请完成或停止后再重试阶段")
+    state.run_payload = json.dumps({"stage": stage})
+    return await _command(key, "retry", db)
 
 
 @router.post("/{key}/run")

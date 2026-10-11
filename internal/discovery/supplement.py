@@ -31,6 +31,9 @@ from internal.db.models import (
     MediaType,
     SearchSourceChannel,
     SourceStatus,
+    ResourceRejection,
+    WatchlistEntry,
+    PlaybackRepairJob,
 )
 from internal.discovery.tmdb import (
     TMDBClient,
@@ -50,19 +53,24 @@ from internal.discovery.search_index import (
 )
 from internal.discovery.resource_matching import (
     contains_excluded_marker,
+    candidate_has_excluded_content,
     match_movie_video,
     resource_text_contains_alias,
     select_movie_videos,
+    series_video_matches,
+    tmdb_title_aliases,
+    normalize_resource_text,
 )
 from internal.discovery.search_sources import (
     get_search_source_config,
     record_channel_probes,
 )
 from internal.discovery.source_health import is_permanent_source_error
+from internal.discovery.media_quality import video_quality_rank, is_uhd_original
 
 
 def _key(value: str) -> str:
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())
+    return normalize_resource_text(value)
 
 
 _CANDIDATE_TITLE_STOP_MARKERS = (
@@ -116,12 +124,7 @@ def _candidate_matches_aliases(
 
 
 def _target_aliases(target: CatalogTarget, details: dict | None) -> set[str]:
-    aliases = {target.title}
-    for key in ("title", "name", "original_title", "original_name"):
-        value = details.get(key) if details else None
-        if value:
-            aliases.add(str(value))
-    return aliases
+    return set(tmdb_title_aliases(details or {}, fallback_title=target.title))
 
 
 def _stable_id(prefix: str, value: str) -> str:
@@ -278,7 +281,7 @@ class IndependentSearchClient:
         )
         for candidate in page_candidates:
             text = candidate.title
-            if contains_excluded_marker(text):
+            if candidate_has_excluded_content(text):
                 continue
             if target_key not in _key(text):
                 continue
@@ -320,13 +323,7 @@ class IndependentSearchClient:
             seen.add(candidate.share_url)
             unique_candidates.append(candidate)
         candidates = unique_candidates
-        def quality(candidate: SearchCandidate) -> tuple[int, int]:
-            name = candidate.title.lower()
-            resolution = 4 if ("2160" in name or "4k" in name) else 3 if "1080" in name else 0
-            hdr = int(any(tag in name for tag in ("hdr", "dolby", "杜比", "dv")))
-            return resolution, hdr
-
-        return sorted(candidates, key=quality, reverse=True)
+        return sorted(candidates, key=lambda row: video_quality_rank({"file_name": row.title}), reverse=True)
 
     async def prefetch(
         self,
@@ -481,22 +478,21 @@ class TargetSearchOutcome:
 def _candidate_quality_rank(
     adapter: DirectQuarkAdapter,
     videos: list[dict],
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Rank verified files by technical quality, then by size.
 
     Semantic matching is evaluated separately and always remains the primary
     safety gate.  This rank is only used after a candidate has been confirmed
     as the requested title, so a large companion video cannot win by size
-    alone.  ``video_quality_score`` orders resolution first, HDR second and
-    file size third; when the filename has no quality tags, size becomes the
-    useful fallback signal.
+    alone. Resolution, disc/REMUX source, HDR and lossless audio take precedence
+    over file size.
     """
     return max(
         (
             adapter.video_quality_score(video)
             for video in videos
         ),
-        default=(0, 0, 0),
+        default=(0, 0, 0, 0, 0),
     )
 
 
@@ -514,6 +510,7 @@ async def _search_and_verify_target(
     candidate_semaphore: asyncio.Semaphore,
     candidates_per_target: int,
     local_candidates: list[SearchCandidate],
+    rejected_share_urls: set[str] | None = None,
 ) -> TargetSearchOutcome:
     async with target_semaphore:
         try:
@@ -539,19 +536,21 @@ async def _search_and_verify_target(
                 else {}
             )
             invalid_urls: set[str] = set()
-            rejected_urls: set[str] = set()
+            verification_errors: list[str] = []
 
             async def inspect(candidate: SearchCandidate):
                 async with candidate_semaphore:
                     try:
-                        if contains_excluded_marker(candidate.title):
-                            rejected_urls.add(candidate.share_url)
+                        if candidate.share_url in (rejected_share_urls or set()):
+                            return None
+                        if not _candidate_matches_aliases(candidate, aliases):
+                            return None
+                        if candidate_has_excluded_content(candidate.title):
                             return None
                         videos = await quark.list_share_video_files(
                             Source(share_url=candidate.share_url)
                         )
                         if not videos:
-                            rejected_urls.add(candidate.share_url)
                             return None
                         if target.media_type == MediaType.movie:
                             valid_videos = select_movie_videos(
@@ -562,7 +561,6 @@ async def _search_and_verify_target(
                                 videos=videos,
                             )
                             if not valid_videos:
-                                rejected_urls.add(candidate.share_url)
                                 return None
                             best_score = max(
                                 match_movie_video(
@@ -587,7 +585,6 @@ async def _search_and_verify_target(
                         has_out_of_range_episode = False
                         for index, video in enumerate(videos, start=1):
                             if contains_excluded_marker(
-                                candidate.title,
                                 video.get("file_name"),
                                 video.get("relative_path"),
                             ):
@@ -595,6 +592,11 @@ async def _search_and_verify_target(
                             season, episode = episode_numbers(
                                 video["relative_path"], index
                             )
+                            if not series_video_matches(
+                                details, fallback_title=target.title, fallback_year=target.year,
+                                candidate_context=candidate.title, video=video, season=season,
+                            ):
+                                continue
                             if season == 0:
                                 continue
                             limit = episode_limits.get(season)
@@ -607,7 +609,6 @@ async def _search_and_verify_target(
                                 valid_videos.append(video)
                                 episodes.add((season, episode))
                         if not valid_videos:
-                            rejected_urls.add(candidate.share_url)
                             return None
                         return (
                             candidate,
@@ -620,10 +621,12 @@ async def _search_and_verify_target(
                     except Exception as exc:
                         if is_permanent_source_error(exc):
                             invalid_urls.add(candidate.share_url)
+                        else:
+                            verification_errors.append(str(exc) or type(exc).__name__)
                         return None
 
             async def verify(candidates: list[SearchCandidate]):
-                chunk = candidates[: max(1, candidates_per_target)]
+                chunk = sorted(candidates, key=lambda row: video_quality_rank({"file_name": row.title}), reverse=True)[: max(1, candidates_per_target)]
                 tasks = [asyncio.create_task(inspect(row)) for row in chunk]
                 try:
                     inspected = [
@@ -649,10 +652,8 @@ async def _search_and_verify_target(
                 ]
                 if not complete:
                     return None
-                # Semantic confidence stays ahead of technical quality. Once
-                # the title/year/path are confirmed, prefer the best verified
-                # resolution/HDR and use file size as the final tie-breaker.
-                complete.sort(key=lambda row: (row[4], row[5]), reverse=True)
+                # Identity/coverage are gates; quality orders accepted releases.
+                complete.sort(key=lambda row: (row[5], row[4]), reverse=True)
                 candidate, videos, _, _, _, _ = complete[0]
                 return candidate, videos
 
@@ -662,11 +663,11 @@ async def _search_and_verify_target(
                 if _candidate_matches_aliases(candidate, aliases)
             ]
             local_verified = await verify(local_candidates) if local_candidates else None
-            if local_verified:
+            if local_verified and all(is_uhd_original(video) for video in local_verified[1]):
                 return TargetSearchOutcome(
                     target=target,
                     verified=local_verified,
-                    invalid_urls=(invalid_urls | rejected_urls).difference(
+                    invalid_urls=invalid_urls.difference(
                         {local_verified[0].share_url}
                     ),
                     used_local_index=True,
@@ -674,35 +675,44 @@ async def _search_and_verify_target(
                     expected_episodes=expected_episodes,
                 )
 
-            # Local miss or stale local candidates: query sources once, then cache them.
-            remote_candidates = await search_client.search_remote(target.title, target.year)
+            # Search higher quality before falling back to a local encode/1080p.
+            remote_candidates = await search_client.search_remote(target.title, None)
             remote_candidates = [
                 candidate
                 for candidate in remote_candidates
                 if _candidate_matches_aliases(candidate, aliases)
             ]
             remote_verified = await verify(remote_candidates)
-            if not remote_verified:
-                aliases = details.get("original_title") or details.get("original_name")
-                if aliases and _key(str(aliases)) != _key(target.title):
+            if not remote_verified or not all(is_uhd_original(video) for video in remote_verified[1]):
+                original_name = details.get("original_title") or details.get("original_name")
+                if original_name and _key(str(original_name)) != _key(target.title):
                     remote_candidates = list(remote_candidates)
                     remote_candidates.extend(
-                        await search_client.search_remote(str(aliases), target.year)
+                        await search_client.search_remote(str(original_name), None)
                     )
                     deduped: dict[str, SearchCandidate] = {
                         row.share_url: row for row in remote_candidates
                     }
-                    remote_candidates = list(deduped.values())
+                    remote_candidates = [
+                        candidate for candidate in deduped.values()
+                        if _candidate_matches_aliases(candidate, aliases)
+                    ]
                     remote_verified = await verify(remote_candidates)
-            if remote_verified:
-                invalid_urls.difference_update({remote_verified[0].share_url})
-                rejected_urls.difference_update({remote_verified[0].share_url})
+            choices = [row for row in (local_verified, remote_verified) if row]
+            verified = max(choices, key=lambda row: _candidate_quality_rank(quark, row[1])) if choices else None
+            if verified:
+                invalid_urls.difference_update({verified[0].share_url})
             return TargetSearchOutcome(
                 target=target,
-                verified=remote_verified,
+                verified=verified,
                 discovered=remote_candidates,
-                invalid_urls=invalid_urls | rejected_urls,
+                invalid_urls=invalid_urls,
+                error=(
+                    RuntimeError("资源验证暂时失败：" + "; ".join(verification_errors[:3]))
+                    if not verified and verification_errors else None
+                ),
                 remote_searched=True,
+                used_local_index=bool(verified and verified is local_verified),
                 tmdb_details=details,
                 expected_episodes=expected_episodes,
             )
@@ -759,6 +769,8 @@ async def supplement_catalog(
     *,
     limit: int,
     progress_callback: Callable[[int, int], Awaitable[None]] | None = None,
+    include_catalog: bool = True,
+    target_ids: set[str] | None = None,
 ) -> SupplementResult:
     result = SupplementResult()
     failures = FailureRegistry(settings)
@@ -769,7 +781,22 @@ async def supplement_catalog(
             CatalogTargetStatus.not_found,
         ]),
         or_(CatalogTarget.next_search_at.is_(None), CatalogTarget.next_search_at <= now),
+        ~select(WatchlistEntry.id).where(
+            WatchlistEntry.target_id == CatalogTarget.id,
+            WatchlistEntry.paused.is_(True),
+        ).exists(),
+        ~select(PlaybackRepairJob.id).join(MediaFile, MediaFile.id == PlaybackRepairJob.media_file_id).where(
+            MediaFile.media_item_id == CatalogTarget.matched_media_item_id,
+            PlaybackRepairJob.status != "success",
+        ).exists(),
     )
+    if target_ids is not None:
+        eligible += (CatalogTarget.id.in_(target_ids),)
+    elif not include_catalog:
+        eligible += (or_(CatalogTarget.source == "repair", CatalogTarget.matched_media_item_id.is_not(None), select(WatchlistEntry.id).where(
+            WatchlistEntry.target_id == CatalogTarget.id,
+            WatchlistEntry.paused.is_(False),
+        ).exists()),)
 
     async def load_targets(media_type: MediaType, count: int) -> list[CatalogTarget]:
         query = (
@@ -781,6 +808,10 @@ async def supplement_catalog(
                 ~CatalogTarget.title.ilike("%short%drama%"),
             )
             .order_by(
+                case((select(WatchlistEntry.id).where(
+                    WatchlistEntry.target_id == CatalogTarget.id,
+                    WatchlistEntry.paused.is_(False),
+                ).exists(), 0), else_=1),
                 case(
                     (CatalogTarget.source == "anilist_seasonal", 0),
                     (CatalogTarget.source.in_(["douban_hot", "tmdb_trending"]), 1),
@@ -839,6 +870,13 @@ async def supplement_catalog(
         for target in targets
     }
 
+    rejections = {}
+    for media_type, tmdb_id, share_url in (await session.execute(
+        select(ResourceRejection.media_type, ResourceRejection.tmdb_id, ResourceRejection.share_url)
+        .where(ResourceRejection.tmdb_id.in_([target.tmdb_id for target in targets]))
+    )).all():
+        rejections.setdefault((media_type, tmdb_id), set()).add(share_url)
+
     search_tasks = [
         asyncio.create_task(
             _search_and_verify_target(
@@ -850,6 +888,7 @@ async def supplement_catalog(
                 candidate_semaphore,
                 settings.quark_candidates_per_target,
                 local_candidates[target.id],
+                rejections.get((target.media_type, target.tmdb_id), set()),
             )
         )
         for target in targets
@@ -921,126 +960,147 @@ async def supplement_catalog(
             continue
 
         try:
-            candidate, videos = outcome.verified
+            async with session.begin_nested():
+                candidate, videos = outcome.verified
+                await mark_index_verified(session, candidate.share_url)
+                item = (
+                    await session.execute(
+                        select(MediaItem).where(
+                            MediaItem.media_type == target.media_type,
+                            MediaItem.tmdb_id == target.tmdb_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                item_created = item is None
+                if item_created:
+                    item_id = _stable_id("qmi", f"{target.media_type.value}:{target.tmdb_id}")
+                    initial_meta = {"source": "targeted_search_quark"}
+                    if target.media_type == MediaType.anime:
+                        try:
+                            ranks = json.loads(target.collection_ranks or "{}")
+                        except (TypeError, ValueError):
+                            ranks = {}
+                        initial_meta.update(
+                            {
+                                "anime_directory_v1": True,
+                                "anime_collection": (
+                                    "新番" if "anilist_seasonal" in ranks else "经典"
+                                ),
+                            }
+                        )
+                    item = MediaItem(
+                        id=item_id,
+                        media_type=target.media_type,
+                        title=target.title,
+                        year=target.year,
+                        tmdb_id=target.tmdb_id,
+                        status=ItemStatus.active,
+                        extra_meta=json.dumps(
+                            initial_meta, ensure_ascii=False, separators=(",", ":")
+                        ),
+                    )
+                    session.add(item)
+                    await session.flush()
+                existing_candidate_source = (
+                    await session.execute(
+                        select(MediaSource)
+                        .join(MediaFile, MediaFile.id == MediaSource.media_file_id)
+                        .where(
+                            MediaFile.media_item_id == item.id,
+                            MediaSource.share_url == candidate.share_url,
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if existing_candidate_source:
+                    placeholder = await session.get(
+                        MediaFile, existing_candidate_source.media_file_id
+                    )
+                    assert placeholder is not None
+                    await materialize_verified_share(
+                        session,
+                        quark,
+                        item,
+                        placeholder,
+                        existing_candidate_source,
+                        videos,
+                    )
+                else:
+                    source_key = f"{item.id}:{candidate.share_url}"
+                    placeholder_id = _stable_id("qmf", source_key)
+                    if await session.get(MediaFile, placeholder_id) is not None:
+                        # Single-episode replacement preserves published file IDs.
+                        # A removed source must not make that ID reusable.
+                        placeholder_id = None
+                    source_id = _stable_id("qms", source_key)
+                    if await session.get(MediaSource, source_id) is not None:
+                        source_id = None
+                    placeholder = MediaFile(
+                        id=placeholder_id,
+                        media_item_id=item.id,
+                        filename=videos[0]["file_name"],
+                        file_size=videos[0].get("size"),
+                        status=ItemStatus.active,
+                    )
+                    session.add(placeholder)
+                    await session.flush()
+                    media_source = MediaSource(
+                        id=source_id,
+                        media_file_id=placeholder.id,
+                        provider="quark",
+                        share_url=candidate.share_url,
+                        priority=10,
+                        status=SourceStatus.available,
+                    )
+                    session.add(media_source)
+                    await session.flush()
+                    await materialize_verified_share(
+                        session,
+                        quark,
+                        item,
+                        placeholder,
+                        media_source,
+                        videos,
+                    )
+                usable_source = await session.scalar(
+                    select(MediaSource.id).join(MediaFile).where(
+                        MediaFile.media_item_id == item.id,
+                        MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
+                        MediaSource.share_url == candidate.share_url,
+                        MediaSource.status == SourceStatus.available,
+                        MediaSource.share_file_id.is_not(None),
+                        MediaSource.share_file_id != "",
+                    ).limit(1)
+                )
+                if usable_source is None:
+                    raise ValueError("该分享的已有文件或来源已失效，需要人工确认后恢复")
+                if outcome.tmdb_details:
+                    episode_errors = await hydrate_tmdb_metadata(
+                        session, tmdb, item, details=outcome.tmdb_details
+                    )
+                    result.errors.extend(episode_errors)
+                try:
+                    item_metadata = json.loads(item.extra_meta or "{}")
+                except (TypeError, ValueError):
+                    item_metadata = {}
+                item_metadata["publishable"] = True
+                item.extra_meta = json.dumps(
+                    item_metadata, ensure_ascii=False, separators=(",", ":")
+                )
+                target.status = CatalogTargetStatus.matched
+                target.matched_media_item_id = item.id
+                target.next_search_at = None
             if outcome.used_local_index:
                 result.local_matches += 1
-            await mark_index_verified(session, candidate.share_url)
-            item = (
-                await session.execute(
-                    select(MediaItem).where(
-                        MediaItem.media_type == target.media_type,
-                        MediaItem.tmdb_id == target.tmdb_id,
-                    )
-                )
-            ).scalar_one_or_none()
-            item_created = item is None
-            if item_created:
-                item_id = _stable_id("qmi", f"{target.media_type.value}:{target.tmdb_id}")
-                initial_meta = {"source": "targeted_search_quark"}
-                if target.media_type == MediaType.anime:
-                    try:
-                        ranks = json.loads(target.collection_ranks or "{}")
-                    except (TypeError, ValueError):
-                        ranks = {}
-                    initial_meta.update(
-                        {
-                            "anime_directory_v1": True,
-                            "anime_collection": (
-                                "新番" if "anilist_seasonal" in ranks else "经典"
-                            ),
-                        }
-                    )
-                item = MediaItem(
-                    id=item_id,
-                    media_type=target.media_type,
-                    title=target.title,
-                    year=target.year,
-                    tmdb_id=target.tmdb_id,
-                    status=ItemStatus.active,
-                    extra_meta=json.dumps(
-                        initial_meta, ensure_ascii=False, separators=(",", ":")
-                    ),
-                )
-                session.add(item)
-                await session.flush()
-            existing_candidate_source = (
-                await session.execute(
-                    select(MediaSource)
-                    .join(MediaFile, MediaFile.id == MediaSource.media_file_id)
-                    .where(
-                        MediaFile.media_item_id == item.id,
-                        MediaSource.share_url == candidate.share_url,
-                    )
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if existing_candidate_source:
-                placeholder = await session.get(
-                    MediaFile, existing_candidate_source.media_file_id
-                )
-                assert placeholder is not None
-                placeholder.status = ItemStatus.active
-                existing_candidate_source.status = SourceStatus.available
-                await materialize_verified_share(
-                    session,
-                    quark,
-                    item,
-                    placeholder,
-                    existing_candidate_source,
-                    videos,
-                )
-            else:
-                source_key = f"{item.id}:{candidate.share_url}"
-                placeholder_id = _stable_id("qmf", source_key)
-                placeholder = MediaFile(
-                    id=placeholder_id,
-                    media_item_id=item.id,
-                    filename=videos[0]["file_name"],
-                    file_size=videos[0].get("size"),
-                    status=ItemStatus.active,
-                )
-                session.add(placeholder)
-                await session.flush()
-                media_source = MediaSource(
-                    id=_stable_id("qms", source_key),
-                    media_file_id=placeholder.id,
-                    provider="quark",
-                    share_url=candidate.share_url,
-                    priority=10,
-                    status=SourceStatus.available,
-                )
-                session.add(media_source)
-                await session.flush()
-                await materialize_verified_share(
-                    session,
-                    quark,
-                    item,
-                    placeholder,
-                    media_source,
-                    videos,
-                )
-            if outcome.tmdb_details:
-                episode_errors = await hydrate_tmdb_metadata(
-                    session, tmdb, item, details=outcome.tmdb_details
-                )
-                result.errors.extend(episode_errors)
-            try:
-                item_metadata = json.loads(item.extra_meta or "{}")
-            except (TypeError, ValueError):
-                item_metadata = {}
-            item_metadata["publishable"] = True
-            item.extra_meta = json.dumps(
-                item_metadata, ensure_ascii=False, separators=(",", ":")
-            )
-            target.status = CatalogTargetStatus.matched
-            target.matched_media_item_id = item.id
-            target.next_search_at = None
             result.matched += 1
             result.media_item_ids.add(item.id)
             failures.resolve("resource", f"catalog_target:{target.id}")
         except Exception as exc:
-            target.status = CatalogTargetStatus.not_found
-            target.next_search_at = _retry_at(max(1, target.search_attempts))
+            # A failed flush rolls back only this target's savepoint. Refresh
+            # expired ORM state before reporting it and continue the batch.
+            await session.refresh(target)
+            target.status = CatalogTargetStatus.pending
+            target.next_search_at = now + timedelta(minutes=5)
             result.errors.append(f"{target.title}: {exc}")
             failures.record(
                 "resource",

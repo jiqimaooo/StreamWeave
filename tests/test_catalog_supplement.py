@@ -197,7 +197,9 @@ async def test_target_miss_searches_remote_and_caches_with_prefetch_disabled(ses
 
 
 @pytest.mark.asyncio
-async def test_movie_candidate_description_mention_cannot_steal_resource(session):
+async def test_movie_candidate_description_mention_cannot_steal_resource(session, monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(IndependentSearchClient, "search_remote", AsyncMock(return_value=[]))
     settings = get_settings().model_copy(
         update={"quark_cookie": "cookie", "tmdb_api_key": "tmdb"}
     )
@@ -472,3 +474,60 @@ async def test_candidate_exceeding_tmdb_episode_limit_is_rejected(session):
     assert target.status == CatalogTargetStatus.not_found
     assert result.media_item_ids == {existing_item.id}
     assert list((await session.execute(select(MediaItem))).scalars()) == [existing_item]
+
+
+@pytest.mark.asyncio
+async def test_original_name_fallback_obeys_title_gate_and_does_not_poison_share():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from internal.discovery.supplement import _search_and_verify_target
+    target = CatalogTarget(media_type=MediaType.tv, title="目标剧集", tmdb_id="99", year=2025)
+    wrong = SearchCandidate(title="另一部剧集 2025", share_url="https://pan.quark.cn/s/other-show")
+    search = SimpleNamespace(search_remote=AsyncMock(side_effect=[[], [wrong]]))
+    quark = SimpleNamespace(list_share_video_files=AsyncMock())
+    tmdb = SimpleNamespace(configured=True, details=AsyncMock(return_value={
+        "name": "目标剧集", "original_name": "Original Show", "seasons": [],
+    }))
+    result = await _search_and_verify_target(target, search, quark, tmdb,
+                                             asyncio.Semaphore(1), asyncio.Semaphore(1), 3, [])
+    assert result.verified is None
+    assert result.invalid_urls == set()
+    assert result.discovered == []
+    quark.list_share_video_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_transient_share_validation_failure_is_not_reported_as_not_found():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from internal.discovery.supplement import _search_and_verify_target
+    target = CatalogTarget(media_type=MediaType.tv, title="目标剧集", tmdb_id="99", year=2025)
+    candidate = SearchCandidate(title="目标剧集 2025", share_url="https://pan.quark.cn/s/target-show")
+    search = SimpleNamespace(search_remote=AsyncMock(return_value=[candidate]))
+    quark = SimpleNamespace(list_share_video_files=AsyncMock(side_effect=TimeoutError("Quark timed out")))
+    tmdb = SimpleNamespace(configured=True, details=AsyncMock(return_value={"name": "目标剧集", "seasons": []}))
+    result = await _search_and_verify_target(target, search, quark, tmdb,
+                                             asyncio.Semaphore(1), asyncio.Semaphore(1), 3, [])
+    assert result.verified is None and result.error is not None
+    assert "Quark timed out" in str(result.error)
+    assert result.invalid_urls == set()
+
+
+@pytest.mark.asyncio
+async def test_manually_rejected_share_is_not_revalidated_for_same_title():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from internal.discovery.supplement import _search_and_verify_target
+    target = CatalogTarget(media_type=MediaType.tv, title="目标剧集", tmdb_id="99", year=2025)
+    candidate = SearchCandidate(title="目标剧集 2025", share_url="https://pan.quark.cn/s/rejected")
+    search = SimpleNamespace(search_remote=AsyncMock(return_value=[candidate]))
+    quark = SimpleNamespace(list_share_video_files=AsyncMock())
+    tmdb = SimpleNamespace(configured=True, details=AsyncMock(return_value={"name": "目标剧集", "seasons": []}))
+    result = await _search_and_verify_target(target, search, quark, tmdb,
+        asyncio.Semaphore(1), asyncio.Semaphore(1), 3, [], {candidate.share_url})
+    assert result.verified is None and result.error is None
+    assert result.invalid_urls == set()
+    quark.list_share_video_files.assert_not_awaited()

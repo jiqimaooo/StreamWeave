@@ -22,7 +22,9 @@ from internal.db.models import (
     MediaFile,
     MediaSource,
     PersonalCopy,
+    PlaybackLog,
     SourceStatus,
+    SystemEvent,
     TransferJob,
 )
 from internal.playback.resolver import PlaybackResolver, ResolveResult
@@ -293,6 +295,27 @@ async def test_resolver_bad_token(session):
     resolver = PlaybackResolver(session, redis=None, settings=settings)
     result = await resolver.resolve("mf_test_001", "BAD", client_ip="1.1.1.1")
     assert result.status_code == 401
+    assert await session.scalar(select(func.count()).select_from(PlaybackLog)) == 0
+    assert await session.scalar(select(func.count()).select_from(SystemEvent)) == 0
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("token", [None, "BAD"])
+async def test_unauthenticated_playback_does_not_resolve_or_write_logs(
+    client, session, monkeypatch, method, token,
+):
+    from apps.api.routes import playback
+
+    async def unexpected_resolution(*args, **kwargs):
+        pytest.fail("Unauthenticated playback must be rejected before resolution")
+
+    monkeypatch.setattr(playback, "_play_response", unexpected_resolution)
+    response = await client.request(
+        method, "/api/v1/play/nonexistent-file", params={"token": token} if token else {},
+    )
+    assert response.status_code == 401
+    assert await session.scalar(select(func.count()).select_from(PlaybackLog)) == 0
+    assert await session.scalar(select(func.count()).select_from(SystemEvent)) == 0
 
 
 @pytest.mark.asyncio
@@ -303,6 +326,8 @@ async def test_invalid_resource(session):
     resolver = PlaybackResolver(session, redis=None, settings=settings)
     result = await resolver.resolve("mf_test_invalid_001", "TEST_PLAY_TOKEN")
     assert result.status_code == 410
+    assert await session.scalar(select(func.count()).select_from(PlaybackLog)) == 1
+    assert await session.scalar(select(func.count()).select_from(SystemEvent)) == 1
 
 
 @pytest.mark.asyncio

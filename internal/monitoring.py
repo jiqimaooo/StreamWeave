@@ -36,8 +36,8 @@ TASK_DEFINITIONS = {
     for definition in (
         TaskDefinition(
             key="tmdb_sync",
-            label="热门影视同步",
-            description="同步热门电影、剧集与豆瓣 Top250 目标，并更新精选目录。",
+            label="影视更新与补库",
+            description="同步热门榜单，按需更新搜索索引，并按入库设置补充资源和更新精选目录。",
             schedule_type="daily",
             default_schedule_time="14:00",
         ),
@@ -70,6 +70,13 @@ TASK_DEFINITIONS = {
             default_schedule_time="03:30",
         ),
         TaskDefinition(
+            key="resource_availability",
+            label="全库维护",
+            description="全库检查资源、资料和缺集，统一补源后校准目录并清理孤儿入口；待修复和状态不明的作品保留。",
+            schedule_type="cron",
+            default_cron_expression="0 * * * *",
+        ),
+        TaskDefinition(
             key="quark_cache_cleanup",
             label="夸克缓存清理",
             description="按保留时间或播放后宽限期清理 StreamWeave 转存的夸克缓存副本。",
@@ -80,9 +87,9 @@ TASK_DEFINITIONS = {
     )
 }
 
-TASK_LABELS = {
-    key: definition.label for key, definition in TASK_DEFINITIONS.items()
-}
+SCHEDULED_TASK_KEYS = ("resource_availability", "tmdb_sync", "quark_cache_cleanup")
+INTERNAL_TASK_KEYS = set(TASK_DEFINITIONS) - set(SCHEDULED_TASK_KEYS)
+TASK_LABELS = {key: TASK_DEFINITIONS[key].label for key in SCHEDULED_TASK_KEYS}
 
 MANUAL_TASK_KEY = "resource_match_audit"
 MANUAL_TASK_LABEL = "历史资源匹配审计"
@@ -258,6 +265,10 @@ async def ensure_task_states(session: AsyncSession) -> None:
         state.key: state
         for state in (await session.execute(select(TaskState))).scalars().all()
     }
+    update_state = states.get("tmdb_sync")
+    if update_state is not None and not update_state.task_config:
+        supplement = states.get("catalog_supplement")
+        update_state.task_config = json.dumps({"auto_catalog": bool(supplement and not supplement.paused)})
     for key, definition in TASK_DEFINITIONS.items():
         state = states.get(key)
         if state is None:
@@ -274,6 +285,13 @@ async def ensure_task_states(session: AsyncSession) -> None:
                 separators=(",", ":"),
             )
         apply_task_defaults(state, definition)
+        if key == "tmdb_sync" and not state.task_config:
+            state.task_config = '{"auto_catalog":false}'
+        if key in INTERNAL_TASK_KEYS:
+            state.paused = True
+            state.next_run_at = None
+            if key != "catalog_supplement":
+                state.run_requested = False
     await ensure_manual_task_state(session)
     await session.flush()
 

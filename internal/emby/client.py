@@ -611,6 +611,64 @@ class EmbyClient:
             logger.exception("Emby incremental update failed")
             return {"ok": False, "updated": 0, "message": str(exc)}
 
+    async def refresh_stream_info(self, logical_path: str, title: str) -> dict[str, Any]:
+        """Invalidate stale STRM stream metadata and trigger Emby's own probe."""
+        if not self.enabled:
+            return {"ok": True, "updated": 0}
+        root = self.settings.media_library_path.resolve()
+        expected = (root / logical_path).resolve()
+        if not expected.is_relative_to(root):
+            return {"ok": False, "message": "media path is outside library"}
+        try:
+            async with httpx.AsyncClient(timeout=60, transport=self.transport) as client:
+                url = self.settings.emby_url.rstrip("/")
+                response = await client.get(url + "/Items", headers=self._headers(), params={
+                    "Recursive": "true", "IncludeItemTypes": "Movie,Episode", "SearchTerm": title,
+                    "Fields": "Path", "Limit": 200,
+                })
+                response.raise_for_status()
+                entries = []
+                for item in response.json().get("Items", []):
+                    path = str(item.get("Path") or "").replace("\\", "/")
+                    if "/STRM/" in path:
+                        relative = "STRM/" + path.split("/STRM/", 1)[1]
+                        if (root / relative).resolve() == expected:
+                            entries.append(item)
+                if not entries:
+                    return {"ok": False, "message": "Emby item not indexed yet"}
+                for item in entries:
+                    response = await client.post(url + "/Items/" + item["Id"] + "/Refresh", headers=self._headers(), params={
+                        "Recursive": "false", "MetadataRefreshMode": "FullRefresh", "ImageRefreshMode": "ValidationOnly",
+                        "ReplaceAllMetadata": "false", "ReplaceAllImages": "false",
+                    })
+                    response.raise_for_status()
+                # Refresh requests are asynchronous. Wait until the old stream
+                # information has been cleared before opening the STRM again.
+                for _ in range(10):
+                    response = await client.get(url + "/Items", headers=self._headers(), params={
+                        "Ids": ",".join(item["Id"] for item in entries), "Fields": "MediaStreams",
+                    })
+                    response.raise_for_status()
+                    if all(not item.get("MediaStreams") for item in response.json().get("Items", [])):
+                        break
+                    await asyncio.sleep(0.5)
+                else:
+                    return {"ok": False, "message": "Emby stream refresh still pending"}
+                for item in entries:
+                    async with client.stream("GET", url + "/videos/" + item["Id"] + "/stream.strm",
+                                             headers={**self._headers(), "Range": "bytes=0-4095"}, params={"static": "true"}) as response:
+                        response.raise_for_status()
+                        received = 0
+                        async for chunk in response.aiter_bytes():
+                            received += len(chunk)
+                            if received >= 1024:
+                                break
+                        if received < 1024:
+                            return {"ok": False, "message": "Emby probe returned insufficient video data"}
+                return {"ok": True, "updated": len(entries)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "message": "Emby stream refresh failed: " + type(exc).__name__}
+
     async def _refresh_changed_series(
         self,
         client: httpx.AsyncClient,

@@ -40,21 +40,21 @@ from internal.db.models import (
     MediaType,
     PersonalCopy,
     SourceStatus,
+    ResourceRejection,
     TransferJob,
 )
 from internal.catalog.quark_expand import episode_numbers
 from internal.discovery.resource_matching import (
-    contains_excluded_marker,
-    extract_years,
+    series_video_matches,
     match_movie_video,
-    resource_text_contains_alias,
     select_movie_videos,
     tmdb_title_aliases,
 )
 from internal.discovery.search_index import SearchCandidate, search_local_candidates
 from internal.discovery.search_sources import enabled_search_channels
-from internal.discovery.supplement import IndependentSearchClient
+from internal.discovery.supplement import IndependentSearchClient, _candidate_matches_aliases
 from internal.discovery.tmdb import TMDBClient, aired_episode_limits
+from internal.discovery.media_quality import parse_specs, video_quality_rank, is_uhd_original
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".webm"}
 logger = get_logger("directed_search")
@@ -74,34 +74,6 @@ def _share_id(url: str) -> str | None:
 def _bounded(value: Any, limit: int) -> str | None:
     text = str(value or "").strip()
     return text[:limit] if text else None
-
-
-def parse_specs(filename: str, relative_path: str = "", size: int | None = None) -> dict[str, Any]:
-    text = f"{filename} {relative_path}".lower()
-    if "2160" in text or re.search(r"(?:^|[^0-9])4k(?:[^a-z0-9]|$)", text):
-        resolution = "2160p / 4K"
-    elif "1440" in text or "2k" in text:
-        resolution = "1440p"
-    elif "1080" in text:
-        resolution = "1080p"
-    elif "720" in text:
-        resolution = "720p"
-    elif "480" in text:
-        resolution = "480p"
-    else:
-        resolution = "未知"
-    hdr = "Dolby Vision" if re.search(r"dolby.?vision|\bdv\b", text) else "HDR10" if "hdr10" in text else "HDR" if "hdr" in text else "SDR" if "sdr" in text else "未知"
-    codec = "H.265/HEVC" if re.search(r"hevc|x265|h265", text) else "AV1" if "av1" in text else "H.264" if re.search(r"x264|h264|avc", text) else "未知"
-    source = "REMUX" if "remux" in text else "BluRay" if re.search(r"blu.?ray|bdrip", text) else "WEB-DL" if "web-dl" in text else "WEBRip" if "webrip" in text else "未知"
-    audio = [tag.upper() for tag in ("atmos", "ddp", "dts", "aac", "truehd") if tag in text]
-    subtitles = [tag for tag in ("中字", "双语", "简", "繁", "内封") if tag in text]
-    specs = {"resolution": resolution, "hdr": hdr, "codec": codec, "source": source, "audio": audio, "subtitles": subtitles, "file_size": size, "confidence": "文件名推断"}
-    specs["sort_score"] = _score_specs(specs, size)
-    return specs
-
-
-def _score_specs(specs: dict[str, Any], size: int | None) -> int:
-    return {"2160p / 4K": 500, "1440p": 400, "1080p": 300, "720p": 200, "480p": 100}.get(specs.get("resolution"), 0) + (20 if specs.get("hdr") not in {None, "未知", "SDR"} else 0) + min(30, int((size or 0) / (1024**3)))
 
 
 def _episode_map(videos: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -130,7 +102,7 @@ def _episode_inventory(
             current = result.get(key)
             if current is not None:
                 duplicates.add(key)
-                if int(current.get("size") or 0) >= int(value.get("size") or 0):
+                if video_quality_rank(current) >= video_quality_rank(value):
                     continue
             result[key] = value
         elif path:
@@ -249,19 +221,13 @@ def combine_result_coverage(
                 for season, count in candidate_expected.items()
                 if int(count or 0) > 0
             }
-        specs = _json_object(result.parsed_specs)
-        result_score = int(specs.get("sort_score") or 0)
         for key, video in _json_object(result.episode_map).items():
             current = assignments.get(key)
-            score = (result_score, int(video.get("size") or 0))
+            score = video_quality_rank(video)
             if current is None:
                 assignments[key] = (result, video)
                 continue
-            current_specs = _json_object(current[0].parsed_specs)
-            current_score = (
-                int(current_specs.get("sort_score") or 0),
-                int(current[1].get("size") or 0),
-            )
+            current_score = video_quality_rank(current[1])
             if score > current_score:
                 assignments[key] = (result, video)
     merged = {key: video for key, (_, video) in assignments.items()}
@@ -502,7 +468,15 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
             remote = await IndependentSearchClient(settings, channels=channels).search_remote(job.title, job.year) if channels else []
             seen = {row.share_url for row in candidates}
             candidates.extend(row for row in remote if row.share_url not in seen)
-        candidates = candidates[:16]
+        rejected_urls = set((await session.scalars(select(ResourceRejection.share_url).where(
+            ResourceRejection.media_type == job.media_type,
+            ResourceRejection.tmdb_id == job.tmdb_id,
+        ))).all())
+        aliases = set(tmdb_title_aliases(details, fallback_title=job.title))
+        candidates = sorted([candidate for candidate in candidates
+                      if candidate.share_url not in rejected_urls
+                      and _candidate_matches_aliases(candidate, aliases)],
+                      key=lambda row: video_quality_rank({"file_name": row.title}), reverse=True)[:16]
         job.total = len(candidates)
         await commit_search(session, job)
         # Public share enumeration does not need the user's Cookie.  Keep the
@@ -530,11 +504,11 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                                 specs = parse_specs(video.get("file_name") or "", video.get("relative_path") or "", video.get("size"))
                                 rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(video.get("file_name"), 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": match.score, "coverage_status": "complete", "status": DirectedSearchResultStatus.verified})
                         else:
-                            safe_videos = [video for video in videos if not contains_excluded_marker(candidate.title, video.get("file_name"), video.get("relative_path"))]
-                            searchable = " ".join([candidate.title, *(str(video.get("relative_path") or video.get("file_name") or "") for video in safe_videos)])
-                            years = extract_years(candidate.title, *(video.get("relative_path") for video in safe_videos))
-                            if not any(resource_text_contains_alias(searchable, alias) for alias in aliases) or (job.year and years and job.year not in years):
-                                return [], None
+                            safe_videos = [video for video in videos if series_video_matches(
+                                details, fallback_title=job.title, fallback_year=job.year,
+                                candidate_context=context, video=video,
+                                season=episode_numbers(video.get("relative_path") or video.get("file_name") or "", 0)[0],
+                            )]
                             episodes, duplicates, unrecognized = _episode_inventory(safe_videos)
                             if target_key:
                                 target_video = episodes.get(target_key)
@@ -593,6 +567,33 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                         return [], "候选验证失败"
 
             outcomes = await asyncio.gather(*(inspect_candidate(candidate) for candidate in candidates))
+            if not any(row["coverage_status"] == "complete" and all(is_uhd_original(video) for video in
+                       (_json_object(row.get("episode_map")).values() or [{"filename": row["filename"], "relative_path": row.get("relative_path"), "size": row.get("file_size")}]))
+                       for rows, _ in outcomes for row in rows):
+                # A local 1080p/encode hit must not suppress a search for UHD REMUX.
+                channels = await enabled_search_channels(session)
+                await commit_search(session, job)
+                search = IndependentSearchClient(settings, channels=channels)
+                queries = [job.title]
+                original = details.get("original_title") or details.get("original_name")
+                if original:
+                    queries.append(str(original))
+                alternatives = (details.get("alternative_titles") or {}).get("results") or (details.get("alternative_titles") or {}).get("titles") or []
+                queries.extend(str(row["title"]) for row in alternatives[:2] if row.get("title"))
+                remote = []
+                for title in dict.fromkeys(queries):
+                    if channels:
+                        remote.extend(await search.search_remote(title, None))
+                seen = {candidate.share_url for candidate in candidates}
+                remote = sorted({candidate.share_url: candidate for candidate in remote
+                               if candidate.share_url not in seen
+                               and candidate.share_url not in rejected_urls
+                               and _candidate_matches_aliases(candidate, set(aliases))}.values(),
+                               key=lambda row: video_quality_rank({"file_name": row.title}), reverse=True)[:32]
+                candidates.extend(remote)
+                job.total = len(candidates)
+                await commit_search(session, job)
+                outcomes.extend(await asyncio.gather(*(inspect_candidate(candidate) for candidate in remote)))
             for index, (rows, error) in enumerate(outcomes, 1):
                 await session.refresh(job)
                 if job.status == DirectedSearchJobStatus.cancelled:

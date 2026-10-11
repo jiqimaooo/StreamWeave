@@ -43,6 +43,7 @@ import {
 } from "../components/icons";
 
 type Dash = {
+  worker?: { ok: boolean; message: string; age_seconds: number | null };
   category_count: number;
   categories: Array<{ key: string; label: string; count: number }>;
   strm_count: number;
@@ -58,7 +59,13 @@ type Task = {
   last_error?: string; last_started_at?: string; last_finished_at?: string; next_run_at?: string;
   description: string; enabled: boolean; schedule_type: ScheduleType;
   schedule_start_at?: string | null; cron_expression?: string | null; timezone: string;
+  stages?: Array<{ key: string; label: string; status: string; message?: string; summary?: { removed?: number; protected?: number; pending?: number } }>;
+  catalog_update?: { auto_catalog: boolean } | null;
   catalog?: { total: number; matched: number; pending: number; not_found: number; processed: number; ready: number; unresolved_shares: number; waiting_retry: number };
+  resource_check?: {
+    config: { batch_size: number; concurrency: number; auto_repair: boolean; check_saved_copies: boolean };
+    result?: { checked_shares: number; cycle_checked_shares: number; share_total: number; checked_copies: number; invalid_sources: number; invalid_copies: number; repair_queued: number; unknown: number; share_cycle_complete: boolean } | null;
+  } | null;
   cache_cleanup?: {
     config: { mode: "time" | "after_playback"; retention_hours: 24 | 72 | 168 | 720; playback_grace_hours: number };
     result?: {
@@ -119,6 +126,7 @@ const taskVisuals: Record<string, { icon: React.ComponentType<{ className?: stri
   catalog_metadata: { icon: DatabaseIcon, tone: "default" },
   search_index_prefetch: { icon: RadarIcon, tone: "default" },
   catalog_cleanup: { icon: BroomIcon, tone: "warning" },
+  resource_availability: { icon: WrenchIcon, tone: "info" },
   quark_cache_cleanup: { icon: HardDriveIcon, tone: "warning" },
 };
 
@@ -501,6 +509,45 @@ function TaskCard({ task }: { task: Task }) {
           {quarkCleanup && <MetricPill label="删除" value={(cleanupResult?.deleted || 0).toLocaleString()} tone="success" />}
           {quarkCleanup && <MetricPill label="失败" value={(cleanupResult?.failed || 0).toLocaleString()} tone={cleanupResult?.failed ? "danger" : "default"} />}
         </div>
+        {task.resource_check && (
+          <div className="mt-3 space-y-2 rounded-field bg-fill px-3 py-2.5">
+            <p className="text-2xs leading-5 text-ink-soft">
+              每次运行维护全库，中断后可续跑；补源后统一校准目录并清理孤儿入口。
+              {task.resource_check.config.auto_repair ? "失效后自动补源" : "仅检查，不自动补源"}。
+            </p>
+            {task.resource_check.result && <>
+              <Progress label="全库分享巡检" completed={Math.min(task.resource_check.result.cycle_checked_shares, task.resource_check.result.share_total)} total={task.resource_check.result.share_total} tone="positive" active={active} />
+              <div className="flex flex-wrap gap-1.5">
+              <MetricPill label="失效来源" value={task.resource_check.result.invalid_sources.toLocaleString()} tone="warning" />
+              <MetricPill label="失效副本" value={task.resource_check.result.invalid_copies.toLocaleString()} tone="warning" />
+              <MetricPill label="已安排补源" value={task.resource_check.result.repair_queued.toLocaleString()} tone="success" />
+              <MetricPill label="待验证" value={task.resource_check.result.unknown.toLocaleString()} />
+            </div></>}
+          </div>
+        )}
+        {Boolean(task.stages?.length) && (
+          <details className="mt-3 rounded-field border border-line px-3 py-2 text-xs">
+            <summary className="sw-focus min-h-11 cursor-pointer py-3 text-ink-soft">查看各阶段结果</summary>
+            <div className="mt-2 space-y-3">
+              {task.stages?.map((stage) => (
+                <div key={stage.key}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>{stage.label}</span>
+                    <div className="flex items-center gap-2">
+                      <TaskBadge status={stage.status} />
+                      {!active && ["failed", "partial"].includes(stage.status) && (
+                        <Button variant="secondary" size="sm" className="min-h-11" disabled={command.isPending} onClick={() => command.mutate(`stages/${stage.key}/retry`)}>重试此阶段</Button>
+                      )}
+                    </div>
+                  </div>
+                  {stage.message && <p className="mt-1 break-words text-ink-faint">{stage.message}</p>}
+                  {stage.summary?.pending !== undefined && <p className="mt-1 text-ink-faint">待补源 {stage.summary.pending} 部 · 已保护 {stage.summary.protected || 0} 部 · 已清理 {stage.summary.removed || 0} 项</p>}
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+        {task.catalog_update && <p className="mt-3 text-2xs leading-5 text-ink-soft">{task.catalog_update.auto_catalog ? "自动新增入库已开启，按最高画质优先搜索。" : "自动新增入库已关闭；用户订阅和失效修复仍按需运行。"}</p>}
         {quarkCleanup && cleanupResult && (
           <div className="mt-2.5 flex items-center justify-between rounded-field bg-fill px-3 py-2 text-2xs text-ink-soft">
             <span>{cleanupResult.dry_run ? "预计释放" : "实际释放"}</span>
@@ -605,6 +652,10 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
   });
   const startAt = startAtParts.date && startAtParts.time ? `${startAtParts.date}T${startAtParts.time}` : "";
   const [cronExpression, setCronExpression] = useState(task.cron_expression || "");
+  const [resourceConfig, setResourceConfig] = useState(task.resource_check?.config || {
+    batch_size: 2000, concurrency: 3, auto_repair: true, check_saved_copies: true,
+  });
+  const [autoCatalog, setAutoCatalog] = useState(task.catalog_update?.auto_catalog || false);
   const [cleanupMode, setCleanupMode] = useState<"time" | "after_playback">(
     task.cache_cleanup?.config.mode || "time",
   );
@@ -615,7 +666,11 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
     task.cache_cleanup?.config.playback_grace_hours || 2,
   );
   const cronValid = scheduleType !== "cron" || cronExpression.trim().split(/\s+/).length === 5;
-  const formValid = Boolean(startAt) && cronValid;
+  const resourceValid = task.key !== "resource_availability" || (
+    Number.isInteger(resourceConfig.batch_size) && resourceConfig.batch_size >= 10 && resourceConfig.batch_size <= 5000 &&
+    Number.isInteger(resourceConfig.concurrency) && resourceConfig.concurrency >= 1 && resourceConfig.concurrency <= 8
+  );
+  const formValid = Boolean(startAt) && cronValid && resourceValid;
 
   const save = useMutation({
     mutationFn: async () => {
@@ -635,6 +690,8 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
           schedule_type: scheduleType,
           schedule_start_at: toShanghaiIso(startAt),
           cron_expression: scheduleType === "cron" ? cronExpression.trim().replace(/\s+/g, " ") : null,
+          ...(task.key === "resource_availability" ? { resource_check: resourceConfig } : {}),
+          ...(task.key === "tmdb_sync" ? { auto_catalog: autoCatalog } : {}),
         }),
       });
     },
@@ -665,6 +722,30 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
       }
     >
       <div className="space-y-5">
+        {task.key === "resource_availability" && (
+          <fieldset className="space-y-4 rounded-card border border-line bg-fill/60 p-4">
+            <legend className="px-1 text-sm font-semibold text-ink">巡检规则</legend>
+            <p className="text-xs leading-5 text-ink-soft">每次运行检查全部分享，以及启用检查的已转存副本。分享链接去重，副本只读取少量文件头；中断后可从断点继续。补源保留原播放入口。</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="内部每批数量" htmlFor="resource-check-batch" hint="10–5000 个，默认 2000；每次仍扫描全库">
+                <input id="resource-check-batch" type="number" min={10} max={5000} step={1} value={resourceConfig.batch_size} onChange={(event) => setResourceConfig({ ...resourceConfig, batch_size: Number(event.target.value) })} className={fieldClassLg} />
+              </Field>
+              <Field label="同时检查数量" htmlFor="resource-check-concurrency" hint="1–8 个，默认 3">
+                <input id="resource-check-concurrency" type="number" min={1} max={8} step={1} value={resourceConfig.concurrency} onChange={(event) => setResourceConfig({ ...resourceConfig, concurrency: Number(event.target.value) })} className={fieldClassLg} />
+              </Field>
+            </div>
+            <label className="flex items-center gap-3 text-sm text-ink"><input type="checkbox" checked={resourceConfig.auto_repair} onChange={(event) => setResourceConfig({ ...resourceConfig, auto_repair: event.target.checked })} className="size-4 accent-accent" />确认失效后自动寻找替代来源</label>
+            <label className="flex items-center gap-3 text-sm text-ink"><input type="checkbox" checked={resourceConfig.check_saved_copies} onChange={(event) => setResourceConfig({ ...resourceConfig, check_saved_copies: event.target.checked })} className="size-4 accent-accent" />同时检查已转存副本</label>
+            {!resourceValid && <Alert tone="danger">请填写范围内的整数。</Alert>}
+          </fieldset>
+        )}
+        {task.key === "tmdb_sync" && (
+          <fieldset className="space-y-3 rounded-card border border-line bg-fill/60 p-4">
+            <legend className="px-1 text-sm font-semibold text-ink">入库设置</legend>
+            <label className="flex items-center gap-3 text-sm text-ink"><input type="checkbox" checked={autoCatalog} onChange={(event) => setAutoCatalog(event.target.checked)} className="size-4 accent-accent" />自动搜索并入库热门榜单资源</label>
+            <p className="text-xs leading-5 text-ink-soft">关闭后仍同步榜单，并处理用户订阅与失效修复。入库继续按 4K 原盘优先，搜索后按画质逐档降级。</p>
+          </fieldset>
+        )}
         {task.key === "quark_cache_cleanup" && (
           <div className="rounded-card border border-line bg-fill/60 p-4">
             <div className="text-xs font-semibold uppercase tracking-eyebrow text-ink-faint">清理规则</div>
@@ -789,6 +870,11 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
               </span>
             }
           >
+            {task.key === "resource_availability" && <div className="mb-2 flex flex-wrap gap-2">
+              {[["每小时", "0 * * * *"], ["每 3 小时", "0 */3 * * *"], ["每 6 小时", "0 */6 * * *"]].map(([label, value]) =>
+                <Button key={value} variant="secondary" onClick={() => setCronExpression(value)}>{label}</Button>,
+              )}
+            </div>}
             <input
               id={`task-cron-${task.key}`}
               value={cronExpression}
@@ -874,6 +960,7 @@ function TaskBadge({ status }: { status: string }) {
 
 function HealthIndicator({ data }: { data: Dash }) {
   const services = [
+    { label: "后台任务 Worker", ok: Boolean(data.worker?.ok), fatal: !data.worker?.ok, detail: data.worker ? `${data.worker.message}${data.worker.age_seconds !== null ? ` · ${data.worker.age_seconds} 秒前收到心跳` : ""}` : "尚未读取到 Worker 状态" },
     { label: "OpenList", ok: data.openlist.ok, fatal: !data.openlist.ok, detail: data.openlist.message },
     {
       label: "Emby",

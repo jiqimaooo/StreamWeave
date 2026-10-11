@@ -37,12 +37,28 @@ def result_status(result: dict) -> str:
     return "success"
 
 
+def result_error(result: dict, status: str) -> str | None:
+    """Preserve bounded, redacted causes even when an operation only returns lists."""
+    errors = []
+    for key in ("error", "errors", "source_failures", "generation_error_details"):
+        value = result.get(key)
+        values = value if isinstance(value, list) else [value]
+        errors.extend(str(item) for item in values if item)
+    for key in ("refresh", "anime_library"):
+        detail = result.get(key)
+        if isinstance(detail, dict) and detail.get("ok") is False:
+            errors.append(f"{key}: {detail.get('message') or detail.get('error') or '媒体服务刷新失败'}")
+    if not errors and status in {"failed", "partial", "interrupted"}:
+        errors.append(str(result.get("phase") or f"{int(result.get('failed') or 0)} 项处理失败，请查看本次任务事件"))
+    return redact_text("；".join(dict.fromkeys(errors))[:4000]) if errors else None
+
+
 async def _heartbeat(key: str, owner: str) -> None:
     factory = get_session_factory()
     while True:
         await asyncio.sleep(TASK_HEARTBEAT_SECONDS)
         now = datetime.now(timezone.utc)
-        async with factory() as session:
+        async with asyncio.timeout(TASK_HEARTBEAT_SECONDS), factory() as session:
             result = await session.execute(
                 update(TaskState).execution_options(synchronize_session=False).where(
                     TaskState.key == key, TaskState.run_owner == owner,
@@ -109,6 +125,7 @@ async def execute_monitored(
                 "success": "已完成", "partial": "部分完成", "skipped": "已跳过",
                 "failed": "运行失败", "interrupted": "任务已中断",
             }[status]
+            result = {**result, "error": result_error(result, status)}
             duration = max(0.001, time.monotonic() - started)
             state = await update_task_progress(
                 session, key, status=status, phase=str(phase),
@@ -139,7 +156,6 @@ async def execute_monitored(
         )
         if not await lease.acquire():
             return {"status": "skipped", "skipped": True, "phase": "任务已由其他 Worker 领取"}
-        owner = lease.token
         now = datetime.now(timezone.utc)
         async with factory() as session:
             await ensure_task_states(session)
@@ -152,7 +168,7 @@ async def execute_monitored(
             if request_only:
                 criteria.extend([TaskState.run_requested.is_(True), TaskState.cancel_requested.is_(False)])
             claimed = await session.execute(update(TaskState).execution_options(synchronize_session=False).where(*criteria).values(
-                run_owner=owner, heartbeat_at=now,
+                run_owner=lease.token, heartbeat_at=now,
                 lease_expires_at=now + timedelta(seconds=TASK_LEASE_SECONDS),
                 status="running", phase="正在启动", completed=0, total=0,
                 success_count=0, failure_count=0, last_started_at=now,
@@ -161,8 +177,9 @@ async def execute_monitored(
             ))
             await session.commit()
             if claimed.rowcount != 1:
-                owner = None
                 return {"status": "skipped", "skipped": True, "phase": "任务已暂停或正在运行"}
+        # Only a committed database claim may publish a terminal outcome.
+        owner = lease.token
         context_token = current_task_owner.set((key, owner))
         async with lease.keepalive():
             result = await _with_heartbeat(key, owner, operation)
@@ -172,9 +189,10 @@ async def execute_monitored(
         if owner:
             await finish({"status": "interrupted", "phase": "已停止", "error": "任务被停止或 Worker 正在退出"})
         raise
-    except LeaseLost:
+    except LeaseLost as exc:
         if owner:
-            await finish({"status": "interrupted", "phase": "所有权失效，任务已中断"})
+            await finish({"status": "interrupted", "phase": "所有权失效，任务已中断",
+                          "error": f"{exc}；请检查 Worker 心跳、数据库和 Redis 连接"})
         return {"status": "interrupted", "phase": "所有权失效，任务已中断"}
     except Exception as exc:
         logger.exception("task execution failed key=%s", key)

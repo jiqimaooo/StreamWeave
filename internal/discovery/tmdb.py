@@ -13,6 +13,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from internal.common.paths import clean_media_title
+from internal.discovery.resource_matching import normalize_resource_text
 from internal.config.settings import Settings
 from internal.db.models import (
     MediaCredit,
@@ -27,7 +28,7 @@ FULL_METADATA_VERSION = 2
 
 
 def _key(value: str) -> str:
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())
+    return normalize_resource_text(value)
 
 
 def tmdb_media_type(value: MediaType | str) -> str:
@@ -938,7 +939,7 @@ async def match_trending_catalog(
     lookup: dict[str, list[dict]] = {}
     for row in trending:
         for title in (row["title"], row.get("original_title")):
-            if title:
+            if title and _key(title):
                 lookup.setdefault(_key(title), []).append(row)
 
     items = (await session.execute(select(MediaItem))).scalars().all()
@@ -947,8 +948,11 @@ async def match_trending_catalog(
         if item.tmdb_id:
             continue
         candidates = lookup.get(_key(clean_media_title(item.title, item.year))) or []
+        candidates = [row for row in candidates
+                      if tmdb_media_type(row["media_type"]) == tmdb_media_type(item.media_type)]
         if item.year:
-            candidates = [row for row in candidates if not row["year"] or row["year"] == item.year]
+            candidates = [row for row in candidates if row.get("year") == item.year]
+        candidates = list({str(row["tmdb_id"]): row for row in candidates}.values())
         if len(candidates) != 1:
             continue
         row = candidates[0]
@@ -957,7 +961,6 @@ async def match_trending_catalog(
         item.original_title = row.get("original_title")
         item.year = row.get("year") or item.year
         item.overview = row.get("overview") or item.overview
-        item.media_type = MediaType(row["media_type"])
         await hydrate_tmdb_metadata(session, client, item)
         result.matched += 1
     await session.flush()

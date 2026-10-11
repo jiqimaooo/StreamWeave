@@ -113,7 +113,8 @@ async def test_tmdb_details_keep_chinese_and_fill_missing_overview_from_english(
 
 
 @pytest.mark.asyncio
-async def test_incomplete_series_is_unpublished_and_requeued(session):
+@pytest.mark.parametrize("file_status", [ItemStatus.active, ItemStatus.unmatched, ItemStatus.invalid])
+async def test_incomplete_series_preserves_existing_file_state_and_requeues(session, file_status):
     item = MediaItem(
         id="series-incomplete",
         media_type=MediaType.tv,
@@ -134,7 +135,7 @@ async def test_incomplete_series_is_unpublished_and_requeued(session):
         media_item_id=item.id,
         episode_id=episode.id,
         filename="S01E01.mkv",
-        status=ItemStatus.active,
+        status=file_status,
     )
     source = MediaSource(
         id="source-1",
@@ -182,10 +183,16 @@ async def test_incomplete_series_is_unpublished_and_requeued(session):
     result = await enrich_metadata_batch(session, tmdb, [loaded])
 
     assert result.incomplete == 1
-    assert media_file.status == ItemStatus.invalid
+    assert media_file.status == file_status
     assert target.status == CatalogTargetStatus.pending
     metadata = json.loads(item.extra_meta)
-    assert metadata["publishable"] is False
+    usable = file_status != ItemStatus.invalid
+    assert metadata["publishable"] is usable
+    assert metadata["series_complete"] is False
+    assert metadata["available_episode_count"] == int(usable)
+    assert metadata["missing_episode_count"] == 20 - int(usable)
+    from internal.generator.catalog_generator import is_publishable_media
+    assert is_publishable_media(item) is (file_status == ItemStatus.active)
     assert metadata["region"] == "中国"
     assert metadata["artwork_cached"] is False
     assert item.poster_path.endswith("/poster.jpg")
@@ -259,7 +266,7 @@ async def test_successful_tmdb_metadata_clears_previous_failure(session):
 
 
 @pytest.mark.asyncio
-async def test_incomplete_anime_is_unpublished_and_requeued(session):
+async def test_incomplete_anime_keeps_existing_episode_publishable(session):
     item = MediaItem(
         id="incomplete-anime",
         media_type=MediaType.anime,
@@ -267,9 +274,14 @@ async def test_incomplete_anime_is_unpublished_and_requeued(session):
         tmdb_id="2026",
         status=ItemStatus.active,
     )
+    episode = MediaEpisode(
+        id="incomplete-anime-episode", media_item_id=item.id,
+        season_number=1, episode_number=1,
+    )
     media_file = MediaFile(
         id="incomplete-anime-file",
         media_item_id=item.id,
+        episode_id=episode.id,
         filename="S01E01.mkv",
         status=ItemStatus.active,
     )
@@ -279,7 +291,7 @@ async def test_incomplete_anime_is_unpublished_and_requeued(session):
         share_file_id="anime-fid-1",
         status=SourceStatus.available,
     )
-    session.add_all([item, media_file, source])
+    session.add_all([item, episode, media_file, source])
     await session.flush()
     loaded = (
         await session.execute(
@@ -310,6 +322,27 @@ async def test_incomplete_anime_is_unpublished_and_requeued(session):
     metadata = json.loads(item.extra_meta or "{}")
     assert result.incomplete == 1
     assert result.item_ids == {item.id}
-    assert metadata["publishable"] is False
+    assert metadata["publishable"] is True
+    assert metadata["series_complete"] is False
     assert metadata["expected_episode_count"] == 12
-    assert media_file.status == ItemStatus.invalid
+    assert media_file.status == ItemStatus.active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title,year,candidates", [
+    ("รักหลับ กับ ออฟ - กัน season 2", 2019, [{"id": "wrong", "name": "อื่น season 2", "first_air_date": "2019-01-01"}]),
+    ("相同电影", 2025, [{"id": "wrong-year", "title": "相同电影", "release_date": "1974-01-01"}]),
+    ("相同电影", 2025, [{"id": "ambiguous-a", "title": "相同电影", "release_date": "2025-01-01"},
+                      {"id": "ambiguous-b", "title": "相同电影", "release_date": "2025-02-01"}]),
+])
+async def test_metadata_id_repair_does_not_guess_foreign_script_year_or_ambiguity(session, title, year, candidates):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from internal.discovery.metadata_enrichment import _repair_tmdb_id
+    item = MediaItem(id="identity-repair", media_type=MediaType.tv, title=title, year=year, tmdb_id="old-id")
+    session.add(item)
+    await session.flush()
+    client = SimpleNamespace(search=AsyncMock(return_value=candidates), details=AsyncMock())
+    assert await _repair_tmdb_id(session, client, item) is None
+    assert item.tmdb_id == "old-id"
+    client.details.assert_not_awaited()

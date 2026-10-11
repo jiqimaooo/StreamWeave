@@ -23,6 +23,7 @@ from internal.db.models import (
 )
 from internal.discovery.search_index import (
     SearchCandidate,
+    invalidate_excluded_index_entries,
     search_local_candidates,
     store_candidates,
 )
@@ -126,6 +127,48 @@ async def test_excluded_index_entry_is_not_resurrected(session):
 
 
 @pytest.mark.asyncio
+async def test_adaptation_prose_survives_index_insert_and_local_cleanup(session):
+    candidate = SearchCandidate(
+        title="挽救计划 2026 4K\n影片改编自安迪·威尔的同名畅销科幻小说。",
+        share_url="https://pan.quark.cn/s/adaptation-feature",
+    )
+    assert await store_candidates(session, [candidate]) == 1
+    assert [row.share_url for row in await search_local_candidates(session, "挽救计划", 2026)] == [candidate.share_url]
+    assert await invalidate_excluded_index_entries(session) == 0
+    row = (await session.execute(select(SearchIndexEntry).where(SearchIndexEntry.share_url == candidate.share_url))).scalar_one()
+    assert row.status == "available"
+    row.status = "invalid"
+    row.last_error = "候选上下文包含非正片内容关键词"
+    await session.flush()
+    await store_candidates(session, [candidate])
+    assert row.status == "invalid"  # Existing rejects require explicit verified repair.
+    assert await search_local_candidates(session, "挽救计划", 2026) == []
+
+
+@pytest.mark.asyncio
+async def test_exclusion_cleanup_advances_past_allowed_adaptation_page(session):
+    for index in range(501):
+        session.add(SearchIndexEntry(
+            id=f"adaptation-{index:04}", share_url=f"https://pan.quark.cn/s/adaptation{index}",
+            raw_title="挽救计划 2026\n影片改编自安迪·威尔的小说。",
+            normalized_text="挽救计划2026影片改编自安迪威尔的小说", status="available",
+        ))
+    rejected = SearchIndexEntry(
+        id="z-companion", share_url="https://pan.quark.cn/s/companion",
+        raw_title="挽救计划 小说电子书", normalized_text="挽救计划小说电子书", status="available",
+    )
+    unrelated = SearchIndexEntry(
+        id="z-unrelated", share_url="https://pan.quark.cn/s/unrelated",
+        raw_title="其他电影 解说", normalized_text="其他电影解说", status="available",
+    )
+    session.add_all([rejected, unrelated])
+    await session.flush()
+    assert await invalidate_excluded_index_entries(session, title="挽救计划") == 1
+    assert rejected.status == "invalid" and unrelated.status == "available"
+    assert await invalidate_excluded_index_entries(session) == 1
+
+
+@pytest.mark.asyncio
 async def test_remote_search_deduplicates_same_url_across_channels():
     settings = get_settings()
 
@@ -155,6 +198,27 @@ async def test_remote_search_deduplicates_same_url_across_channels():
     assert [row.share_url for row in rows] == [
         "https://pan.quark.cn/s/sameResult"
     ]
+
+
+@pytest.mark.asyncio
+async def test_remote_search_allows_adaptation_prose_but_rejects_commentary():
+    def handler(request):
+        return httpx.Response(200, text="""
+        <div class="tgme_widget_message_wrap"><div data-post="one/101">
+          <div class="tgme_widget_message_text">挽救计划 2026 4K<br>
+          影片改编自安迪·威尔的同名畅销科幻小说。<br>
+          https://pan.quark.cn/s/adaptationFeature</div></div></div>
+        <div class="tgme_widget_message_wrap"><div data-post="one/102">
+          <div class="tgme_widget_message_text">挽救计划 2026 解说<br>
+          影片改编自安迪·威尔的同名畅销科幻小说。<br>
+          https://pan.quark.cn/s/adaptationReview</div></div></div>
+        """)
+    client = IndependentSearchClient(
+        get_settings(), httpx.MockTransport(handler),
+        channels=[{"name": "one", "channel_id": "one"}],
+    )
+    rows = await client.search_remote("挽救计划", 2026)
+    assert [row.share_url for row in rows] == ["https://pan.quark.cn/s/adaptationFeature"]
 
 
 def test_roundup_post_assigns_each_share_its_nearest_resource_title():
@@ -284,7 +348,7 @@ async def test_hybrid_search_uses_local_candidate_and_keeps_strm_path(session):
                     "list": [
                         {
                             "fid": "replacement-e01",
-                            "file_name": "Demo.Example.Show.S01E01.2160p.mkv",
+                            "file_name": "Demo.Example.Show.S01E01.2160p.REMUX.mkv",
                             "size": 1_000_000_000,
                         }
                     ]

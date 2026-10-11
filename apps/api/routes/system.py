@@ -23,7 +23,9 @@ async def system_status(db: DbSession, admin: CurrentAdmin):
     emby = await EmbyClient(settings).test_connection()
     lib = Path(settings.media_library_path)
     mount = Path(settings.webdav_mount_path)
+    from internal.worker_health import worker_status
     return {
+        "worker": await worker_status(),
         "openlist": {"ok": openlist.ok, "message": openlist.message},
         "emby": {"ok": emby.ok, "message": emby.message},
         "rclone_mount": {"path": str(mount), "exists": mount.exists()},

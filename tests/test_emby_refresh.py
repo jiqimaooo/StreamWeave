@@ -17,6 +17,38 @@ def _settings():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("video_data", [b"v" * 4096, b""])
+async def test_strm_replacement_invalidates_stale_streams_before_probe(tmp_path, video_data):
+    target = tmp_path / "STRM/movie.strm"
+    target.parent.mkdir();target.write_text("video")
+    alias = tmp_path / "STRM/alias.strm";alias.symlink_to(target)
+    requests = []
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/Items" and "SearchTerm" in request.url.params:
+            return httpx.Response(200, json={"Items": [
+                {"Id": "1", "Path": "/media/STRM/movie.strm"},
+                {"Id": "2", "Path": "/media/STRM/alias.strm"},
+                {"Id": "other", "Path": "/media/STRM/other.strm"},
+            ]})
+        if request.url.path.endswith("/Refresh"):
+            assert request.url.params["MetadataRefreshMode"] == "FullRefresh"
+            assert request.url.params["ReplaceAllMetadata"] == "false"
+            return httpx.Response(204)
+        if request.url.path == "/Items":
+            return httpx.Response(200, json={"Items": [{"Id": "1", "MediaStreams": []}, {"Id": "2", "MediaStreams": []}]})
+        if request.url.path.startswith("/videos/"):
+            assert request.headers["Range"] == "bytes=0-4095"
+            return httpx.Response(206, content=video_data)
+        raise AssertionError(request.url.path)
+    settings = _settings().model_copy(update={"media_library_path": tmp_path})
+    result = await EmbyClient(settings, transport=httpx.MockTransport(handler)).refresh_stream_info("STRM/movie.strm", "Movie")
+    assert result["ok"] == bool(video_data)
+    assert requests[:4] == [("GET", "/Items"), ("POST", "/Items/1/Refresh"), ("POST", "/Items/2/Refresh"), ("GET", "/Items")]
+    assert all("other" not in path for _, path in requests)
+
+
+@pytest.mark.asyncio
 async def test_refresh_is_skipped_while_library_scan_is_running():
     requests: list[tuple[str, str]] = []
 

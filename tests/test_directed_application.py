@@ -21,6 +21,19 @@ from internal.discovery import directed_application as application
 from internal.discovery import directed_search
 
 
+@pytest.mark.parametrize("context,filename", [
+    ("功夫女足 （62集）", "功夫女足.mp4"),
+    ("功夫女足 2026", "1.mp4"),
+])
+def test_old_verified_movie_results_cannot_apply_short_series(context, filename):
+    job = SimpleNamespace(media_type=MediaType.movie, scope="item")
+    result = DirectedSearchResult(candidate_title=context, filename=filename,
+                                   relative_path=filename, coverage_status="complete",
+                                   status=DirectedSearchResultStatus.verified)
+    with pytest.raises(ValueError, match="短剧|分集"):
+        application._validate_coverage(job, [result])
+
+
 async def _episode_case(session, monkeypatch):
     settings = get_settings().model_copy(update={"quark_adapter_mode": "direct"})
     item = MediaItem(id="app-item", media_type=MediaType.tv, title="测试剧", tmdb_id="42")
@@ -53,7 +66,7 @@ async def _episode_case(session, monkeypatch):
                               transfer_calls=0, generated=0, refreshed=0, deleted=[],
                               transfer_failure=False, generate_failure=False, refresh_ok=True,
                               delete_failure=False, playing=False, after_refresh=None,
-                              after_generate=None)
+                              after_generate=None, stream_refresh_ok=True, stream_refreshed=0)
 
     class Adapter(DirectQuarkAdapter):
         def __init__(self):
@@ -110,6 +123,10 @@ async def _episode_case(session, monkeypatch):
                 await control.after_refresh()
             return {"ok": control.refresh_ok, "updated": 1}
 
+        async def refresh_stream_info(self, logical_path, title):
+            control.stream_refreshed += 1
+            return {"ok": control.stream_refresh_ok, "updated": 1}
+
     import internal.emby.client
     import internal.generator.catalog_generator
     import internal.transfer.service
@@ -124,6 +141,20 @@ async def _enqueue(control):
     return await application.enqueue_application(
         control.job_id, [control.result_id], "synthetic-confirmation", control.settings,
     )
+
+
+@pytest.mark.asyncio
+async def test_episode_upgrade_retries_stream_metadata_refresh_without_retransfer(session, monkeypatch):
+    c = await _episode_case(session, monkeypatch)
+    c.stream_refresh_ok = False
+    queued = await _enqueue(c)
+    paused = await application.run_application(queued["id"], c.settings)
+    assert paused["status"] == "partial" and paused["phase"] == "refresh"
+    assert c.transfer_calls == 1 and c.deleted == []
+    c.stream_refresh_ok = True
+    await application.retry_application(queued["id"])
+    assert (await application.run_application(queued["id"], c.settings))["status"] == "success"
+    assert c.transfer_calls == 1 and c.stream_refreshed == 2
 
 
 @pytest.mark.asyncio
@@ -503,3 +534,26 @@ async def test_abandon_reports_coordination_outage_without_changing_application(
     async with get_session_factory()() as verify:
         row = await verify.get(DirectedSearchApplication, queued["id"])
         assert row.status == "failed" and row.active_key is not None
+
+
+@pytest.mark.asyncio
+async def test_rejected_share_cannot_be_enqueued_or_published_from_stale_result(session, monkeypatch):
+    from internal.db.models import ResourceRejection
+    c = await _episode_case(session, monkeypatch)
+    rejection = ResourceRejection(media_type=MediaType.tv, tmdb_id="42",
+                                  share_url="https://pan.quark.cn/s/synthetic-new", reason="人工确认身份错误")
+    session.add(rejection)
+    await session.commit()
+    with pytest.raises(ValueError, match="人工确认"):
+        await _enqueue(c)
+    await session.delete(rejection)
+    await session.commit()
+    queued = await _enqueue(c)
+    session.add(ResourceRejection(media_type=MediaType.tv, tmdb_id="42",
+                                 share_url="https://pan.quark.cn/s/synthetic-new", reason="确认后发现错误"))
+    await session.commit()
+    result = await application.run_application(queued["id"], c.settings)
+    assert result["status"] == "failed" and "人工确认" in result["error"]
+    await session.refresh(await session.get(MediaSource, c.old_source_id))
+    assert (await session.get(MediaSource, c.old_source_id)).status.value == "available"
+    assert c.generated == 0 and c.deleted == []

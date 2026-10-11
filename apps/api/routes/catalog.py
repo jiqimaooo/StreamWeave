@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import or_, select
@@ -241,7 +242,21 @@ async def check_file_health(
     settings: AppSettings,
     admin: CurrentAdmin,
     deep: bool = False,
+    mode: Literal["fast", "deep", "range"] | None = None,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
 ):
+    interval = None
+    if mode == "range":
+        from internal.playback.interval_probe import validate_interval
+        try:
+            interval = validate_interval(start_seconds, end_seconds)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    elif start_seconds is not None or end_seconds is not None:
+        raise HTTPException(status_code=422, detail="起止时间仅适用于区间检查")
+    if mode is not None:
+        deep = mode in {"deep", "range"}
     media_file = await db.get(MediaFile, media_file_id)
     if media_file is None:
         raise HTTPException(status_code=404, detail="媒体文件不存在")
@@ -266,16 +281,23 @@ async def check_file_health(
         raise HTTPException(status_code=503, detail="暂时无法确认 Emby 播放状态") from exc
 
     from internal.playback.activity import media_read_activity
-    from internal.common.leases import LeaseUnavailable
+    from internal.common.leases import LeaseUnavailable, RedisLease
+    from internal.common.redis import get_redis_client
     await db.commit()
+    lease = RedisLease(await get_redis_client(), "media:health-probe", ttl=60,
+                       allow_local=settings.app_env in {"test", "development"})
     try:
-        async with media_read_activity(media_file_id, settings):
-            return await _deep_health(db, settings, media_file, passive)
+        if not await lease.acquire():
+            raise HTTPException(status_code=409, detail="已有视频检查正在运行，请稍后重试")
+        async with lease.keepalive(), media_read_activity(media_file_id, settings):
+            return await _deep_health(db, settings, media_file, passive, interval=interval)
     except LeaseUnavailable as exc:
         raise HTTPException(status_code=409, detail="媒体资源正在维护，请稍后重试深入探测") from exc
+    finally:
+        await lease.release()
 
 
-async def _deep_health(db, settings, media_file, passive):
+async def _deep_health(db, settings, media_file, passive, *, interval=None):
     media_file_id = media_file.id
     adapter = get_quark_adapter(settings)
     service = TransferService(db, adapter=adapter, settings=settings)
@@ -290,7 +312,11 @@ async def _deep_health(db, settings, media_file, passive):
     if not personal.exists:
         raise HTTPException(status_code=409, detail="个人空间中的缓存文件已失效")
     try:
-        deep_result = await deep_probe_personal_file(adapter, personal, media_file)
+        if interval:
+            from internal.playback.interval_probe import probe_personal_interval
+            deep_result = await probe_personal_interval(adapter, personal, media_file, *interval)
+        else:
+            deep_result = await deep_probe_personal_file(adapter, personal, media_file)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -299,7 +325,8 @@ async def _deep_health(db, settings, media_file, passive):
     )
     combined = {
         **deep_result,
-        "status": "warning" if combined_reasons else deep_result.get("status", "healthy"),
+        "status": ("unknown" if deep_result.get("status") == "unknown" else
+                   "warning" if combined_reasons else deep_result.get("status", "unknown")),
         "reasons": combined_reasons,
         "passive": passive,
     }

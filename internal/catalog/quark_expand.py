@@ -16,6 +16,7 @@ from sqlalchemy.orm import selectinload
 
 from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
+from internal.discovery.media_quality import parse_specs
 from internal.db.models import (
     ItemStatus,
     MediaEpisode,
@@ -23,10 +24,15 @@ from internal.db.models import (
     MediaItem,
     MediaSource,
     MediaType,
+    PersonalCopy,
+    PlaybackLog,
+    SearchIndexEntry,
     SourceStatus,
+    TransferJob,
 )
 from internal.catalog.dedup import deduplicate_media_item_files
 from internal.failures.registry import FailureRegistry
+from internal.discovery.resource_matching import movie_video_is_serialized, series_video_matches
 
 EPISODE_RE = re.compile(r"S(\d{1,2})E(\d{1,3})", re.I)
 CHINESE_EPISODE_RE = re.compile(r"第\s*(\d{1,3})\s*[集话期]")
@@ -249,6 +255,25 @@ async def materialize_verified_share(
 ) -> ExpandResult:
     """Turn an already verified video listing into file-level catalog rows."""
     result = result or ExpandResult()
+    if item.media_type == MediaType.movie:
+        context = await session.scalar(select(SearchIndexEntry.raw_title).where(
+            SearchIndexEntry.share_url == source.share_url,
+        )) or ""
+        videos = [video for video in videos if not movie_video_is_serialized(context, video)]
+        if not videos:
+            raise ValueError("电影来源包含短剧或分集文件，不能作为电影版本入库")
+    elif item.media_type in {MediaType.tv, MediaType.anime} and item.tmdb_id:
+        context = await session.scalar(select(SearchIndexEntry.raw_title).where(
+            SearchIndexEntry.share_url == source.share_url,
+        )) or item.title
+        metadata = json.loads(item.extra_meta or "{}")
+        videos = [video for video in videos if series_video_matches(
+            metadata, fallback_title=item.title, fallback_year=item.year,
+            candidate_context=context, video=video,
+            season=episode_numbers(video.get("relative_path") or video.get("file_name") or "", 0)[0],
+        )]
+        if not videos:
+            raise ValueError("电视剧来源的标题或年份与媒体身份不一致")
     # Keep all semantically verified versions long enough to attach their
     # sources.  The dedup pass below merges same-movie/same-episode files into
     # one Emby-visible MediaFile; quality only decides the canonical row.
@@ -258,46 +283,102 @@ async def materialize_verified_share(
         reverse=True,
     )
 
+    existing_sources = list((await session.scalars(
+        select(MediaSource).join(MediaFile).where(
+            MediaFile.media_item_id == item.id,
+            MediaSource.provider == source.provider,
+            MediaSource.share_url == source.share_url,
+        ).order_by(MediaSource.priority, MediaSource.id)
+    )).all())
+    sources_by_fid = {}
+    for existing in existing_sources:
+        if existing.share_file_id:
+            sources_by_fid.setdefault(existing.share_file_id, existing)
+    # Only an unused import placeholder may acquire a new content identity.
+    # Published files and files with playback/copy history retain their IDs.
+    placeholder_unused = (
+        not placeholder.episode_id and not placeholder.logical_path
+        and placeholder.status in (ItemStatus.active, ItemStatus.unmatched)
+        and source.status != SourceStatus.invalid
+    )
+    if placeholder_unused:
+        for model in (PersonalCopy, PlaybackLog, TransferJob):
+            if await session.scalar(select(model.id).where(
+                model.media_file_id == placeholder.id
+            ).limit(1)):
+                placeholder_unused = False
+                break
+
     for index, video in enumerate(videos, start=1):
-        if index == 1:
+        existing_source = sources_by_fid.get(video["fid"])
+        can_bind_placeholder = placeholder_unused and (
+            not source.share_file_id or source.share_file_id == video["fid"]
+        ) and (existing_source is None or existing_source.id == source.id)
+        if existing_source is not None and not can_bind_placeholder:
+            # Listing a file proves it exists, not that a prior rejection was
+            # wrong. In particular, never revive a manually rejected source.
+            if existing_source.status == SourceStatus.invalid:
+                continue
+            existing_file = await session.get(MediaFile, existing_source.media_file_id)
+            if existing_file.status == ItemStatus.invalid:
+                continue
+            if item.media_type in {MediaType.tv, MediaType.anime}:
+                episode = await _find_or_create_episode(
+                    session, item, video["relative_path"], index
+                )
+                if existing_file.episode_id != episode.id:
+                    raise ValueError("分享文件的集数与已有绑定不一致，请人工核对")
+            if existing_file.status == ItemStatus.unmatched:
+                existing_file.status = ItemStatus.active
+            existing_source.status = SourceStatus.available
+            # A source may have been merged into another version's canonical
+            # file. Its filename/size must not overwrite that file or its copy.
+            continue
+        if can_bind_placeholder:
             media_file = placeholder
             media_source = source
+            placeholder_unused = False
         else:
             media_file_id = _stable_id("qmf", source.id, video["fid"])
-            media_file = await session.get(MediaFile, media_file_id)
-            if media_file is None:
-                media_file = MediaFile(
-                    id=media_file_id,
-                    media_item_id=item.id,
-                    filename=video["file_name"],
-                    file_size=video.get("size"),
-                    status=placeholder.status,
-                    demo_data=placeholder.demo_data,
-                )
-                session.add(media_file)
-                await session.flush()
+            # A replacement may retain the old deterministic file ID while
+            # deleting its source. Do not overwrite the replacement's identity.
+            if await session.get(MediaFile, media_file_id) is not None:
+                media_file_id = None
+            media_file = MediaFile(
+                id=media_file_id,
+                media_item_id=item.id,
+                filename=video["file_name"],
+                file_size=video.get("size"),
+                status=ItemStatus.active,
+                demo_data=placeholder.demo_data,
+            )
+            session.add(media_file)
+            await session.flush()
             media_source_id = _stable_id("qms", source.id, video["fid"])
-            media_source = await session.get(MediaSource, media_source_id)
-            if media_source is None:
-                media_source = MediaSource(
-                    id=media_source_id,
-                    media_file_id=media_file.id,
-                    provider="quark",
-                    share_url=source.share_url,
-                    share_id=source.share_id,
-                    share_password=source.share_password,
-                    priority=source.priority + index,
-                    status=source.status,
-                    demo_data=source.demo_data,
-                )
-                session.add(media_source)
+            if await session.get(MediaSource, media_source_id) is not None:
+                media_source_id = None
+            media_source = MediaSource(
+                id=media_source_id,
+                media_file_id=media_file.id,
+                provider="quark",
+                share_url=source.share_url,
+                share_id=source.share_id,
+                share_password=source.share_password,
+                priority=source.priority + index,
+                status=SourceStatus.available,
+                demo_data=source.demo_data,
+            )
+            session.add(media_source)
 
         media_file.filename = video["file_name"]
         media_file.file_size = video.get("size")
+        specs = parse_specs(video["file_name"], video.get("relative_path") or "", video.get("size"))
+        media_file.resolution, media_file.codec, media_file.hdr_type = specs["resolution"], specs["codec"], specs["hdr"]
         media_file.status = ItemStatus.active
         media_source.status = SourceStatus.available
         media_source.share_file_id = video["fid"]
         media_source.share_parent_id = video["parent_id"]
+        sources_by_fid[video["fid"]] = media_source
         if item.media_type in {MediaType.tv, MediaType.anime}:
             episode = await _find_or_create_episode(
                 session, item, video["relative_path"], index
@@ -307,6 +388,10 @@ async def materialize_verified_share(
     result.items_expanded += 1
     result.item_ids.add(item.id)
     await session.flush()
+    session.expire(item, ["files"])
+    for existing_source in existing_sources:
+        existing_file = await session.get(MediaFile, existing_source.media_file_id)
+        session.expire(existing_file, ["sources", "episode", "copies"])
     await deduplicate_media_item_files(session, item.id)
     return result
 

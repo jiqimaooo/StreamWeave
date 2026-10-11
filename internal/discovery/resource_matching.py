@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import PurePosixPath
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +41,22 @@ def contains_excluded_marker(*values: object) -> bool:
     """Return whether any candidate context/path contains a blocked marker."""
     text = "\n".join(str(value or "") for value in values).casefold()
     return any(marker in text for marker in RESOURCE_EXCLUSION_MARKERS)
+
+
+_NOVEL_ADAPTATION_PROSE = re.compile(
+    r"((?:影片|本片|该片|电影)改编自[^\r\n。！？!?；;：:/\\]{0,80})小说"
+    r"(?=[。！？!?；;，,\s]|$)"
+)
+
+
+def candidate_has_excluded_content(value: object) -> bool:
+    """Allow an explicit film-adaptation sentence without relaxing path checks.
+
+    Only its final '小说' is masked. Other references to books, commentary or
+    courses anywhere in the post still reject the candidate.
+    """
+    context = _NOVEL_ADAPTATION_PROSE.sub(r"\1原作", str(value or ""))
+    return contains_excluded_marker(context)
 
 
 def normalize_resource_text(value: object) -> str:
@@ -128,11 +145,64 @@ def tmdb_title_aliases(
     return tuple(result)
 
 
+def series_video_matches(
+    details: dict[str, Any], *, fallback_title: str | None,
+    fallback_year: int | None, candidate_context: str,
+    video: dict[str, Any], season: int,
+) -> bool:
+    """Check each episode's identity; a new heading cannot mask an old file."""
+    filename = str(video.get("file_name") or video.get("filename") or "")
+    path = str(video.get("relative_path") or filename)
+    if candidate_has_excluded_content(candidate_context) or contains_excluded_marker(filename, path):
+        return False
+    aliases = tmdb_title_aliases(details, fallback_title=fallback_title)
+    if not any(resource_text_contains_alias(f"{candidate_context}\n{path}", alias)
+               for alias in aliases):
+        return False
+    premiere = str(details.get("first_air_date") or "")[:4]
+    expected_year = int(premiere) if premiere.isdigit() else fallback_year
+    allowed_years = {expected_year} if expected_year else set()
+    season_year_known = False
+    for row in details.get("seasons") or []:
+        year = str(row.get("air_date") or "")[:4]
+        if row.get("season_number") == season and year.isdigit():
+            allowed_years.add(int(year))
+            season_year_known = True
+    # Prefer the actual file year to a collection folder or channel-post year.
+    file_years = extract_years(filename) or extract_years(path)
+    if allowed_years and file_years and not file_years.intersection(allowed_years):
+        # Cached item metadata can omit season premiere dates. Later seasons
+        # may use a later release year, but cannot predate the series itself.
+        if season <= 1 or season_year_known or min(file_years) < min(allowed_years):
+            return False
+    context_years = extract_years(candidate_context)
+    if allowed_years and not file_years and context_years and not context_years.intersection(allowed_years):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class MovieVideoMatch:
     video: dict[str, Any]
     score: int
     path_match: bool
+
+
+_SERIES_MARKERS = re.compile(
+    r"短剧|微剧|(?:第\s*)?[0-9零〇一二两三四五六七八九十百]+\s*集"
+    r"|(?<![a-z0-9])s\d{1,2}[ ._-]*e\d{1,3}(?!\d)"
+    r"|(?<![a-z0-9])ep[ ._-]*\d{1,3}(?!\d)", re.I,
+)
+
+
+def movie_video_is_serialized(candidate_context: str, video: dict[str, Any]) -> bool:
+    """A shared movie title does not turn a short series/episode into a feature."""
+    filename = str(video.get("file_name") or video.get("name") or "")
+    path = str(video.get("relative_path") or "")
+    return bool(
+        _SERIES_MARKERS.search(f"{candidate_context}\n{filename}\n{path}")
+        or re.fullmatch(r"\d{1,3}", PurePosixPath(filename or path).stem.strip())
+    )
 
 
 def match_movie_video(
@@ -146,7 +216,9 @@ def match_movie_video(
     """Score a video against TMDB names and year, rejecting companion media."""
     file_name = video.get("file_name") or video.get("name") or ""
     relative_path = video.get("relative_path") or ""
-    if contains_excluded_marker(candidate_context, file_name, relative_path):
+    if candidate_has_excluded_content(candidate_context) or contains_excluded_marker(file_name, relative_path):
+        return None
+    if movie_video_is_serialized(candidate_context, video):
         return None
 
     aliases = tmdb_title_aliases(details, fallback_title=fallback_title)
@@ -166,7 +238,10 @@ def match_movie_video(
     release_date = str(details.get("release_date") or details.get("first_air_date") or "")
     if release_date[:4].isdigit():
         expected_year = int(release_date[:4])
-    years = extract_years(candidate_context, file_name, relative_path)
+    # A collection mentioning several years cannot override this file's year.
+    title_years = extract_years(*aliases)
+    years = ((extract_years(file_name) - title_years) or (extract_years(relative_path) - title_years)
+             or (extract_years(candidate_context) - title_years))
     if expected_year and years and expected_year not in years:
         return None
 

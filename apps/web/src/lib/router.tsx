@@ -22,6 +22,7 @@ export function usePathname() {
     const update = () => setPathname(window.location.pathname);
     window.addEventListener("popstate", update);
     window.addEventListener(NAVIGATION_EVENT, update);
+    update();
     return () => {
       window.removeEventListener("popstate", update);
       window.removeEventListener(NAVIGATION_EVENT, update);

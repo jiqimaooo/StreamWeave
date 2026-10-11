@@ -1,23 +1,25 @@
-"""Hydrate TMDB metadata and keep incomplete series out of published libraries."""
+"""Hydrate TMDB metadata and queue missing episodes without hiding usable files."""
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
     ItemStatus,
     MediaItem,
+    MediaFile,
     MediaType,
     SourceStatus,
 )
+from internal.discovery.resource_matching import normalize_resource_text
 from internal.discovery.tmdb import (
     TMDBClient,
     clear_tmdb_metadata,
@@ -32,6 +34,7 @@ class MetadataEnrichmentResult:
     incomplete: int = 0
     errors: list[str] = field(default_factory=list)
     item_ids: set[str] = field(default_factory=set)
+    failed_item_ids: set[str] = field(default_factory=set)
 
 
 def _metadata(item: MediaItem) -> dict:
@@ -42,7 +45,7 @@ def _metadata(item: MediaItem) -> dict:
 
 
 def _title_key(value: str) -> str:
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())
+    return normalize_resource_text(value)
 
 
 async def _repair_tmdb_id(
@@ -53,6 +56,8 @@ async def _repair_tmdb_id(
     request_type = tmdb_media_type(item.media_type)
     candidates = await tmdb.search(request_type, item.title, item.year)
     wanted = _title_key(item.title)
+    if not wanted:
+        return None
     exact = [
         row
         for row in candidates
@@ -72,11 +77,11 @@ async def _repair_tmdb_id(
                 str(item.year)
             )
         ]
-        if same_year:
-            exact = same_year
-    if not exact:
+        exact = same_year
+    exact = list({str(row["id"]): row for row in exact if row.get("id")}.values())
+    if len(exact) != 1:
         return None
-    match = max(exact, key=lambda row: float(row.get("popularity") or 0))
+    match = exact[0]
     new_tmdb_id = str(match["id"])
     details = await tmdb.details(request_type, new_tmdb_id)
     targets = (
@@ -133,60 +138,18 @@ async def enrich_metadata_batch(
     )
     incomplete_ids: set[str] = set()
     for item in items:
-        key = (tmdb_media_type(item.media_type), str(item.tmdb_id))
-        details = details_by_key.get(key)
-        if (
-            isinstance(details, httpx.HTTPStatusError)
-            and details.response.status_code == 404
-        ):
-            old_tmdb_id = item.tmdb_id
-            try:
-                details = await _repair_tmdb_id(session, tmdb, item)
-            except Exception as exc:  # noqa: BLE001
-                details = exc
-            if details is not None and not isinstance(details, Exception) and item.tmdb_id != old_tmdb_id:
-                await clear_tmdb_metadata(session, item)
-        if details is None:
-            metadata = _metadata(item)
-            metadata.update(
-                {
-                    "metadata_hydrated": True,
-                    "metadata_unavailable": True,
-                    "region": "其他",
-                    "publishable": False,
-                }
-            )
-            item.extra_meta = json.dumps(
-                metadata, ensure_ascii=False, separators=(",", ":")
-            )
-            result.errors.append(f"{item.title}: TMDB metadata unavailable")
-            result.item_ids.add(item.id)
-            continue
-        if isinstance(details, Exception):
-            result.errors.append(f"{item.title}: {details}")
-            continue
-        episode_errors = await hydrate_tmdb_metadata(
-            session, tmdb, item, details=details
-        )
-        result.errors.extend(f"{item.title}: {error}" for error in episode_errors)
-        metadata = _metadata(item)
-        if item.media_type in {MediaType.tv, MediaType.anime}:
-            expected = int(metadata.get("expected_episode_count") or 0)
-            complete = expected <= 0 or _available_episode_count(item) >= expected
-            metadata["publishable"] = complete
-            if not complete:
-                incomplete_ids.add(item.id)
-                result.incomplete += 1
-                for media_file in item.files:
-                    if media_file.status in (ItemStatus.active, ItemStatus.unmatched):
-                        media_file.status = ItemStatus.invalid
-        else:
-            metadata["publishable"] = True
-        item.extra_meta = json.dumps(
-            metadata, ensure_ascii=False, separators=(",", ":")
-        )
-        result.hydrated += 1
-        result.item_ids.add(item.id)
+        item_id, title = item.id, item.title
+        hydrated, incomplete = result.hydrated, result.incomplete
+        try:
+            async with session.begin_nested():
+                await _enrich_one(session, tmdb, item, details_by_key, result, incomplete_ids)
+        except Exception as exc:  # One bad title must not abort the full-library pass.
+            await session.refresh(item)
+            result.hydrated, result.incomplete = hydrated, incomplete
+            result.item_ids.discard(item_id)
+            incomplete_ids.discard(item_id)
+            result.errors.append(f"{title}: {exc}")
+            result.failed_item_ids.add(item_id)
 
     if incomplete_ids:
         targets = (
@@ -201,3 +164,66 @@ async def enrich_metadata_batch(
             target.next_search_at = None
     await session.flush()
     return result
+
+
+async def _enrich_one(session, tmdb, item, details_by_key, result, incomplete_ids):
+    key = (tmdb_media_type(item.media_type), str(item.tmdb_id))
+    details = details_by_key.get(key)
+    if (
+        isinstance(details, httpx.HTTPStatusError)
+        and details.response.status_code == 404
+    ):
+        old_tmdb_id = item.tmdb_id
+        try:
+            details = await _repair_tmdb_id(session, tmdb, item)
+        except Exception as exc:  # noqa: BLE001
+            details = exc
+        if details is not None and not isinstance(details, Exception) and item.tmdb_id != old_tmdb_id:
+            await clear_tmdb_metadata(session, item)
+    if details is None:
+        metadata = _metadata(item)
+        metadata.update(
+            {
+                "metadata_hydrated": True,
+                "metadata_unavailable": True,
+                "region": "其他",
+                "publishable": False,
+            }
+        )
+        item.extra_meta = json.dumps(
+            metadata, ensure_ascii=False, separators=(",", ":")
+        )
+        result.errors.append(f"{item.title}: TMDB metadata unavailable")
+        result.item_ids.add(item.id)
+        return
+    if isinstance(details, Exception):
+        result.errors.append(f"{item.title}: {details}")
+        return
+    episode_errors = await hydrate_tmdb_metadata(
+        session, tmdb, item, details=details
+    )
+    result.errors.extend(f"{item.title}: {error}" for error in episode_errors)
+    item = (await session.execute(select(MediaItem).where(MediaItem.id == item.id).options(
+        selectinload(MediaItem.files).selectinload(MediaFile.sources),
+    ).execution_options(populate_existing=True))).scalar_one()
+    metadata = _metadata(item)
+    if item.media_type in {MediaType.tv, MediaType.anime}:
+        expected = int(metadata.get("expected_episode_count") or 0)
+        available = _available_episode_count(item)
+        complete = expected <= 0 or available >= expected
+        metadata.update(
+            series_complete=complete,
+            available_episode_count=available,
+            missing_episode_count=max(0, expected - available),
+            publishable=complete or available > 0,
+        )
+        if not complete:
+            incomplete_ids.add(item.id)
+            result.incomplete += 1
+    else:
+        metadata["publishable"] = True
+    item.extra_meta = json.dumps(
+        metadata, ensure_ascii=False, separators=(",", ":")
+    )
+    result.hydrated += 1
+    result.item_ids.add(item.id)

@@ -31,6 +31,7 @@ from adapters.quark.base import (
 )
 from internal.config.settings import Settings, get_settings
 from internal.discovery.resource_matching import contains_excluded_marker
+from internal.discovery.media_quality import video_quality_rank
 from internal.media_validation import (
     recoverable_video_prefix_bytes,
     validate_video_header,
@@ -66,8 +67,8 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._shared_client is None:
+            # JSON bodies set their own Content-Type; a default breaks signed CDN GETs.
             headers = {
-                "Content-Type": "application/json",
                 "User-Agent": self.USER_AGENT,
                 "Referer": "https://pan.quark.cn/",
             }
@@ -95,7 +96,6 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
 
     def _client(self) -> httpx.AsyncClient:
         headers = {
-            "Content-Type": "application/json",
             "User-Agent": self.USER_AGENT,
             "Referer": "https://pan.quark.cn/",
         }
@@ -109,20 +109,9 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         )
 
     @staticmethod
-    def video_quality_score(item: dict[str, Any]) -> tuple[int, int, int]:
+    def video_quality_score(item: dict[str, Any]) -> tuple[int, int, int, int, int]:
         """Prefer playable high-quality releases deterministically."""
-        name = (item.get("file_name") or "").lower()
-        quality = 0
-        if "2160p" in name or re.search(r"(?:^|[. _-])4k(?:[. _-]|$)", name):
-            quality = 4
-        elif "1080p" in name:
-            quality = 3
-        elif "720p" in name:
-            quality = 2
-        elif "480p" in name:
-            quality = 1
-        hdr = int(any(tag in name for tag in ("hdr", "dolby vision", "dv", "杜比视界")))
-        return quality, hdr, int(item.get("size") or 0)
+        return video_quality_rank(item)
 
     def _is_video(self, item: dict[str, Any]) -> bool:
         if item.get("dir"):

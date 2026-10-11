@@ -7,14 +7,15 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from internal.common.logging import redact_text
 from internal.db.models import SearchIndexEntry, SearchIndexTerm
+from internal.discovery.media_quality import parse_specs, video_quality_rank
 from internal.discovery.resource_matching import (
     RESOURCE_EXCLUSION_MARKERS,
-    contains_excluded_marker,
+    candidate_has_excluded_content,
 )
 
 
@@ -42,11 +43,7 @@ def index_terms(value: str, *, limit: int = 96) -> list[str]:
 
 
 def quality_score(title: str) -> int:
-    value = title.lower()
-    resolution = 400 if ("2160" in value or re.search(r"(?:^|\W)4k(?:\W|$)", value)) else 300 if "1080" in value else 200 if "720" in value else 0
-    hdr = 20 if any(tag in value for tag in ("hdr", "dolby", "杜比", "dv")) else 0
-    remux = 10 if "remux" in value else 0
-    return resolution + hdr + remux
+    return parse_specs(title)["sort_score"]
 
 
 @dataclass(frozen=True)
@@ -82,7 +79,7 @@ async def store_candidates(
     inserted = 0
     now = datetime.now(timezone.utc)
     for share_url, candidate in unique.items():
-        excluded = contains_excluded_marker(candidate.title)
+        excluded = candidate_has_excluded_content(candidate.title)
         normalized = normalize_search_text(candidate.title)
         row = existing.get(share_url)
         if row is None:
@@ -118,10 +115,10 @@ async def store_candidates(
         row.last_seen_at = now
         row.source_channel = candidate.source_channel or row.source_channel
         row.message_id = candidate.message_id or row.message_id
+        row.quality_score = quality_score(candidate.title)
         if row.normalized_text != normalized:
             row.normalized_text = normalized
             row.year = _year(candidate.title)
-            row.quality_score = quality_score(candidate.title)
             await session.execute(
                 delete(SearchIndexTerm).where(SearchIndexTerm.entry_id == row.id)
             )
@@ -142,12 +139,19 @@ async def search_local_candidates(
     *,
     limit: int = 16,
 ) -> list[SearchCandidate]:
-    await invalidate_excluded_index_entries(session)
     target = normalize_search_text(title)
     terms = index_terms(title, limit=16)
     if not target or not terms:
         return []
+    await invalidate_excluded_index_entries(session, title=title)
     minimum = max(1, int(len(terms) * 0.6))
+    # Rank before the shortlist limit, including rows written with older scores.
+    text = func.lower(SearchIndexEntry.raw_title)
+    resolution = case((or_(text.like("%4320%"), text.like("%8k%")), 6),
+                      (or_(text.like("%2160%"), text.like("%4k%"), text.like("%uhd%")), 5),
+                      (text.like("%1440%"), 4), (text.like("%1080%"), 3),
+                      (text.like("%720%"), 2), (text.like("%480%"), 1), else_=0)
+    original = case((or_(text.like("%remux%"), text.like("%原盘%"), text.like("%原碟%"), text.like("%bdmv%")), 1), else_=0)
     ids = (
         await session.execute(
             select(SearchIndexTerm.entry_id)
@@ -158,6 +162,7 @@ async def search_local_candidates(
             )
             .group_by(SearchIndexTerm.entry_id)
             .having(func.count(SearchIndexTerm.term) >= minimum)
+            .order_by(func.max(resolution * 10 + original).desc(), func.max(SearchIndexEntry.last_seen_at).desc())
             .limit(max(limit * 8, limit))
         )
     ).scalars().all()
@@ -171,7 +176,7 @@ async def search_local_candidates(
         )
     ).scalars().all()
     result = []
-    for row in rows:
+    for row in sorted(rows, key=lambda value: video_quality_rank({"file_name": value.raw_title}), reverse=True):
         if target not in row.normalized_text:
             continue
         if year and row.year and row.year != year:
@@ -220,7 +225,7 @@ async def mark_index_verified(session: AsyncSession, share_url: str) -> None:
         await session.flush()
 
 
-async def invalidate_excluded_index_entries(session: AsyncSession) -> int:
+async def invalidate_excluded_index_entries(session: AsyncSession, *, title: str | None = None) -> int:
     """Invalidate old index rows that predate the candidate content filter."""
     if not RESOURCE_EXCLUSION_MARKERS:
         return 0
@@ -228,17 +233,31 @@ async def invalidate_excluded_index_entries(session: AsyncSession) -> int:
         SearchIndexEntry.raw_title.ilike(f"%{marker}%")
         for marker in RESOURCE_EXCLUSION_MARKERS
     ]
-    result = await session.execute(
-        update(SearchIndexEntry)
-        .where(
-            SearchIndexEntry.status == "available",
-            or_(*conditions),
-        )
-        .values(
-            status="invalid",
-            last_error="候选上下文包含非正片内容关键词",
-            last_verified_at=datetime.now(timezone.utc),
-        )
-    )
+    scope = []
+    if title is not None:
+        target = normalize_search_text(title)
+        if not target:
+            return 0
+        scope.append(SearchIndexEntry.normalized_text.contains(target))
+    # SQL narrows the candidates; the shared semantic check preserves explicit
+    # adaptation prose. A raw LIKE update would undo that exception on each read.
+    changed, cursor = 0, None
+    while True:
+        query = select(SearchIndexEntry.id, SearchIndexEntry.raw_title).where(
+            SearchIndexEntry.status == "available", or_(*conditions), *scope,
+        ).order_by(SearchIndexEntry.id).limit(500)
+        if cursor is not None:
+            query = query.where(SearchIndexEntry.id > cursor)
+        rows = (await session.execute(query)).all()
+        if not rows:
+            break
+        cursor = rows[-1].id
+        rejected = [row.id for row in rows if candidate_has_excluded_content(row.raw_title)]
+        if rejected:
+            result = await session.execute(update(SearchIndexEntry).where(
+                SearchIndexEntry.id.in_(rejected), SearchIndexEntry.status == "available",
+            ).values(status="invalid", last_error="候选上下文包含非正片内容关键词",
+                     last_verified_at=datetime.now(timezone.utc)))
+            changed += int(result.rowcount or 0)
     await session.flush()
-    return int(result.rowcount or 0)
+    return changed

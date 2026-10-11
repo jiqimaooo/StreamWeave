@@ -22,6 +22,7 @@ from internal.db.models import (
     MediaType,
     PersonalCopy,
     TransferJob,
+    ResourceRejection,
 )
 from internal.discovery.directed_search import (
     build_episode_coverage,
@@ -333,8 +334,9 @@ async def test_probe_never_creates_media_or_personal_copy(client, auth_headers, 
 
 
 @pytest.mark.asyncio
-async def test_directed_search_uses_local_index_without_remote_lookup(
-    session, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("reject_same_title", [False, True])
+async def test_directed_search_uses_local_uhd_remux_without_remote_lookup(
+    session, monkeypatch: pytest.MonkeyPatch, reject_same_title
 ):
     from datetime import datetime, timedelta, timezone
     from adapters.quark.direct import DirectQuarkAdapter
@@ -372,7 +374,7 @@ async def test_directed_search_uses_local_index_without_remote_lookup(
             super().__init__(get_settings(), authenticated=False)
 
         async def list_share_video_files(self, source, *, max_files=None):
-            return [{"fid": "movie-1", "parent_id": "0", "file_name": "The.Legend.of.1900.1998.1080p.mkv", "relative_path": "The.Legend.of.1900.1998.1080p.mkv", "size": 12 * 1024**3}]
+            return [{"fid": "movie-1", "parent_id": "0", "file_name": "The.Legend.of.1900.1998.2160p.REMUX.mkv", "relative_path": "The.Legend.of.1900.1998.2160p.REMUX.mkv", "size": 62 * 1024**3}]
 
     remote_called = False
 
@@ -395,12 +397,18 @@ async def test_directed_search_uses_local_index_without_remote_lookup(
     monkeypatch.setattr(directed_search, "DirectQuarkAdapter", FakeQuark)
     monkeypatch.setattr(directed_search, "search_local_candidates", local)
     monkeypatch.setattr(directed_search, "IndependentSearchClient", ForbiddenRemote)
+    session.add(ResourceRejection(media_type=MediaType.movie, tmdb_id="other-title",
+                                  share_url="https://pan.quark.cn/s/1", reason="其他作品的错绑"))
+    if reject_same_title:
+        session.add(ResourceRejection(media_type=MediaType.movie, tmdb_id=job.tmdb_id,
+                                      share_url="https://pan.quark.cn/s/0", reason="此作品的错绑"))
+    await session.commit()
     await directed_search.run_directed_search_job(job.id, get_settings())
 
     await session.refresh(job)
     rows = (await session.execute(select(DirectedSearchResult).where(DirectedSearchResult.job_id == job.id))).scalars().all()
     assert job.status == DirectedSearchJobStatus.success
-    assert len(rows) == 4
+    assert len(rows) == (3 if reject_same_title else 4)
     assert max(len(row.candidate_title) for row in rows) <= 512
     assert remote_called is False
 
@@ -845,6 +853,9 @@ async def test_episode_apply_stages_new_copy_and_keeps_other_episodes_unchanged(
 
         async def has_active_playback(self, logical_paths=None):
             return False
+
+        async def refresh_stream_info(self, *_args, **_kwargs):
+            return {"ok": True}
 
         async def notify_media_updated(self, _paths):
             return {"ok": True, "updated": 1}

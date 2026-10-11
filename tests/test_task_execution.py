@@ -46,9 +46,9 @@ async def test_local_claim_precedes_first_await(session, monkeypatch):
 
     monkeypatch.setattr(execution, "get_redis_client", blocked_client)
     running, handles = set(), {}
-    first = asyncio.create_task(execute_monitored("catalog_cleanup", operation, running=running, handles=handles))
+    first = asyncio.create_task(execute_monitored("resource_availability", operation, running=running, handles=handles))
     await entered.wait()
-    duplicate = await execute_monitored("catalog_cleanup", operation, running=running, handles=handles)
+    duplicate = await execute_monitored("resource_availability", operation, running=running, handles=handles)
     gate.set()
     await first
     assert duplicate["skipped"] is True
@@ -69,13 +69,56 @@ async def test_separate_worker_sets_cannot_own_same_task(session):
         await finish.wait()
         return {"success": 1}
 
-    first = asyncio.create_task(execute_monitored("catalog_cleanup", operation, running=set(), handles={}))
+    first = asyncio.create_task(execute_monitored("resource_availability", operation, running=set(), handles={}))
     await entered.wait()
-    second = await execute_monitored("catalog_cleanup", operation, running=set(), handles={})
+    second = await execute_monitored("resource_availability", operation, running=set(), handles={})
     finish.set()
     await first
     assert calls == 1
     assert second["skipped"] is True
+
+
+@pytest.mark.parametrize("request_only", [False, True])
+async def test_database_claim_failure_preserves_run_for_retry(session, monkeypatch, request_only):
+    import internal.task_execution as execution
+
+    await ensure_task_states(session)
+    state = await session.get(TaskState, "resource_availability")
+    state.run_requested = request_only
+    await session.commit()
+    calls = 0
+
+    async def unavailable(_session):
+        raise RuntimeError("synthetic database claim failure")
+
+    async def no_redis():
+        return None
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+        return {"success": 1}
+
+    monkeypatch.setattr(execution, "get_redis_client", no_redis)
+    monkeypatch.setattr(execution, "ensure_task_states", unavailable)
+    running, handles = set(), {}
+    result = await execute_monitored(
+        "resource_availability", operation, running=running, handles=handles,
+        request_only=request_only,
+    )
+    await session.refresh(state)
+    assert result["status"] == "skipped"
+    assert state.run_requested and state.run_owner is None
+    assert "等待重试" in state.phase
+    assert calls == 0 and not running and not handles
+
+    monkeypatch.setattr(execution, "ensure_task_states", ensure_task_states)
+    result = await execute_monitored(
+        "resource_availability", operation, running=running, handles=handles, request_only=True,
+    )
+    await session.refresh(state)
+    assert result["status"] == "success" and calls == 1
+    assert not state.run_requested and state.run_owner is None
 
 
 async def test_recovery_does_not_touch_live_owner(session):
@@ -100,13 +143,13 @@ async def test_new_manual_request_survives_finishing_current_run(session):
 
     async def operation():
         async with get_session_factory()() as request_session:
-            await request_task_run(request_session, "catalog_cleanup")
+            await request_task_run(request_session, "resource_availability")
             await request_session.commit()
         return {"success": 2, "failed": 1}
 
-    result = await execute_monitored("catalog_cleanup", operation, running=set(), handles={})
-    await session.refresh(await session.get(TaskState, "catalog_cleanup"))
-    state = await session.get(TaskState, "catalog_cleanup")
+    result = await execute_monitored("resource_availability", operation, running=set(), handles={})
+    await session.refresh(await session.get(TaskState, "resource_availability"))
+    state = await session.get(TaskState, "resource_availability")
     assert result["status"] == state.status == "partial"
     assert state.run_requested is True
     assert state.run_owner is None
@@ -117,13 +160,13 @@ async def test_stale_owner_cannot_publish_progress(session):
     from internal.common.leases import LeaseLost
 
     await ensure_task_states(session)
-    state = await session.get(TaskState, "catalog_cleanup")
+    state = await session.get(TaskState, "resource_availability")
     state.run_owner = "new-owner"
     await session.commit()
-    token = current_task_owner.set(("catalog_cleanup", "old-owner"))
+    token = current_task_owner.set(("resource_availability", "old-owner"))
     try:
         with pytest.raises(LeaseLost):
-            await update_task_progress(session, "catalog_cleanup", status="success")
+            await update_task_progress(session, "resource_availability", status="success")
     finally:
         current_task_owner.reset(token)
     await session.refresh(state)
@@ -141,11 +184,11 @@ async def test_heartbeat_updates_owned_row(session, monkeypatch):
     async def operation():
         await asyncio.sleep(0.06)
         async with get_session_factory()() as check:
-            state = await check.get(TaskState, "catalog_cleanup")
+            state = await check.get(TaskState, "resource_availability")
             assert state.heartbeat_at > state.last_started_at
         return {"success": 1}
 
-    result = await execute_monitored("catalog_cleanup", operation, running=set(), handles={})
+    result = await execute_monitored("resource_availability", operation, running=set(), handles={})
     assert result["status"] == "success"
 
 
@@ -204,7 +247,7 @@ async def test_search_cancellation_stops_network_work_promptly(session):
 
 async def test_cancelled_manual_request_is_not_started_by_stale_poller(session):
     await ensure_task_states(session)
-    state = await session.get(TaskState, "catalog_cleanup")
+    state = await session.get(TaskState, "resource_availability")
     state.run_requested = False
     state.status = "interrupted"
     await session.commit()
@@ -215,7 +258,7 @@ async def test_cancelled_manual_request_is_not_started_by_stale_poller(session):
         called = True
         return {"success": 1}
 
-    result = await execute_monitored("catalog_cleanup", operation, running=set(), handles={},
+    result = await execute_monitored("resource_availability", operation, running=set(), handles={},
                                     allow_disabled=True, request_only=True)
     assert result["skipped"] is True
     assert not called
@@ -562,3 +605,26 @@ async def test_tmdb_source_failure_keeps_other_source_results_and_reports_partia
     assert result["status"] == "partial"
     assert result["completed"] == 3
     assert result["failed"] == 1
+
+
+async def test_failure_list_is_preserved_and_redacted(session):
+    await ensure_task_states(session)
+    await session.commit()
+    async def operation():
+        return {"failed": 1, "errors": ["目录已属于其他媒体条目", "token=secret-token-value"]}
+    result = await execute_monitored("resource_availability", operation, running=set(), handles={})
+    await session.refresh(await session.get(TaskState, "resource_availability"))
+    state = await session.get(TaskState, "resource_availability")
+    assert state.status == "failed"
+    assert "目录已属于其他媒体条目" in state.last_error
+    assert "secret-token-value" not in state.last_error
+    assert result["error"] == state.last_error
+
+
+def test_worker_health_rejects_stale_missing_and_future_heartbeat(monkeypatch):
+    import json
+    from internal.worker_health import assess_heartbeat
+    monkeypatch.setattr("internal.worker_health.time.time", lambda: 1000)
+    assert assess_heartbeat(json.dumps({"timestamp": 995}))["ok"]
+    for value in (None, "invalid", '{"timestamp":900}', '{"timestamp":1100}'):
+        assert not assess_heartbeat(value)["ok"]

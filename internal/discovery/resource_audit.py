@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
@@ -24,9 +24,13 @@ from internal.db.models import (
     PersonalCopy,
     SearchIndexEntry,
     SourceStatus,
+    ResourceRejection,
 )
-from internal.discovery.search_index import SearchCandidate, mark_index_invalid
+from internal.discovery.search_index import SearchCandidate
 from internal.discovery.supplement import _candidate_matches_aliases
+from internal.discovery.resource_matching import movie_video_is_serialized, series_video_matches
+from internal.catalog.quark_expand import episode_numbers
+from internal.incidents import record_incident, resolve_incident
 
 
 RESOURCE_MATCH_AUDIT_KEY = "resource_match_audit"
@@ -91,6 +95,7 @@ class AuditRepairResult:
     skipped: int
     errors: list[str]
     queued_target_ids: list[str]
+    media_item_ids: list[str] = field(default_factory=list)
 
 
 def _finding_id(media_item_id: str, media_file_id: str, source_id: str) -> str:
@@ -124,6 +129,7 @@ def _audit_query():
             MediaItem.extra_meta.label("extra_meta"),
             MediaItem.media_type.label("media_type"),
             MediaFile.id.label("media_file_id"),
+            MediaFile.filename.label("filename"),
             MediaSource.id.label("source_id"),
             MediaSource.share_url.label("source_url"),
             SearchIndexEntry.raw_title.label("indexed_title"),
@@ -164,7 +170,17 @@ async def scan_resource_match_audit(
     result = await session.stream(_audit_query())
     async for row in result:
         checked += 1
-        if not row.indexed_title:
+        serialized_movie = row.media_type == MediaType.movie and movie_video_is_serialized(
+            row.indexed_title or "", {"file_name": row.filename},
+        )
+        mismatched_series = row.media_type in {MediaType.tv, MediaType.anime} and not series_video_matches(
+            {"name": row.title, "original_name": row.original_title,
+             "aliases": list(_aliases(row.title, row.original_title, row.extra_meta))},
+            fallback_title=row.title, fallback_year=row.year,
+            candidate_context=row.indexed_title or "", video={"file_name": row.filename},
+            season=episode_numbers(row.filename, 0)[0],
+        )
+        if not row.indexed_title and not serialized_movie:
             unknown += 1
         else:
             candidate = SearchCandidate(
@@ -172,7 +188,10 @@ async def scan_resource_match_audit(
                 share_url=row.source_url,
             )
             aliases = _aliases(row.title, row.original_title, row.extra_meta)
-            if not _candidate_matches_aliases(candidate, aliases):
+            if serialized_movie or mismatched_series or not _candidate_matches_aliases(candidate, aliases):
+                reason = ("电影条目绑定了短剧或分集文件" if serialized_movie else
+                          "电视剧来源文件的标题或年份与媒体身份不一致" if mismatched_series else
+                          "来源索引标题与媒体标题及 TMDB 原名均不一致")
                 suspects += 1
                 finding_id = _finding_id(
                     row.media_item_id,
@@ -193,10 +212,17 @@ async def scan_resource_match_audit(
                             else str(row.media_type),
                             source_url=row.source_url,
                             indexed_title=row.indexed_title,
-                            reason="来源索引标题与媒体标题及 TMDB 原名均不一致",
+                            reason=reason,
                         )
                     )
                     seen.add(finding_id)
+                    await record_incident(
+                        session, kind="resource_match", dedup_key=f"resource_match:{row.source_id}",
+                        title=f"疑似资源错绑：{row.title}", message=reason + "，请核对后纠错",
+                        fingerprint=f"{row.source_url}:{row.indexed_title}",
+                        context={"media_item_id": row.media_item_id, "source_id": row.source_id},
+                        action_path=f"/media?item={row.media_item_id}", severity="warning",
+                    )
         if progress_callback and (checked == total or checked % 200 == 0):
             await progress_callback(checked, total)
 
@@ -240,7 +266,7 @@ async def repair_resource_match_audit(
     skipped = 0
     errors: list[str] = []
     queued_target_ids: list[str] = []
-    invalid_urls: set[str] = set()
+    media_item_ids: set[str] = set()
     now = datetime.now(timezone.utc)
 
     for row in rows:
@@ -253,14 +279,28 @@ async def repair_resource_match_audit(
                 skipped += 1
                 continue
             if (
-                source.status != SourceStatus.available
+                source.media_file_id != media_file.id
+                or media_file.media_item_id != item.id
+                or source.status != SourceStatus.available
                 or source.share_url != row.get("source_url")
             ):
                 skipped += 1
                 continue
 
             source.status = SourceStatus.invalid
-            invalid_urls.add(source.share_url or "")
+            rejection = (await session.execute(select(ResourceRejection).where(
+                ResourceRejection.media_type == item.media_type,
+                ResourceRejection.tmdb_id == item.tmdb_id,
+                ResourceRejection.share_url == source.share_url,
+            ))).scalar_one_or_none()
+            if rejection is None:
+                session.add(ResourceRejection(
+                    media_type=item.media_type, tmdb_id=item.tmdb_id,
+                    share_url=source.share_url,
+                    reason=str(row.get("reason") or "人工确认来源标题与媒体身份不一致")[:2000],
+                ))
+            media_item_ids.add(item.id)
+            await resolve_incident(session, f"resource_match:{source.id}")
             remaining_sources = int(
                 (
                     await session.execute(
@@ -313,12 +353,6 @@ async def repair_resource_match_audit(
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{row.get('title') or source_id}: {exc}")
 
-    if invalid_urls:
-        await mark_index_invalid(
-            session,
-            invalid_urls,
-            "历史资源匹配审计确认标题不一致",
-        )
     await session.flush()
     return AuditRepairResult(
         requested=requested,
@@ -326,4 +360,5 @@ async def repair_resource_match_audit(
         skipped=skipped,
         errors=errors,
         queued_target_ids=queued_target_ids,
+        media_item_ids=sorted(media_item_ids),
     )

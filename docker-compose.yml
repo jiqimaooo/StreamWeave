@@ -64,6 +64,8 @@ services:
       WEBDAV_URL: http://openlist:5244/dav
       # Emby refresh integration uses the EMBY_* settings from .env.
       EMBY_URL: ${EMBY_URL:-}
+      # Trust only the bundled Web proxy; direct API clients cannot supply an IP.
+      FORWARDED_ALLOW_IPS: ${WEB_PROXY_IP:-172.30.253.2}
     volumes:
       - ./data/media-library:/data/media-library
       - ./data/mock-quark-cache:/data/mock-quark-cache
@@ -71,6 +73,10 @@ services:
       - ./seed:/app/seed:ro
     ports:
       - "8080:8080"
+    networks:
+      default: {}
+      api_proxy:
+        ipv4_address: ${API_PROXY_IP:-172.30.253.3}
     depends_on:
       streamweave-migrate:
         condition: service_completed_successfully
@@ -85,6 +91,12 @@ services:
       context: .
       dockerfile: Dockerfile.worker
     container_name: sw-worker
+    healthcheck:
+      test: ["CMD", "python", "-m", "internal.worker_health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
     env_file: .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-streamweave}:${POSTGRES_PASSWORD:?Run python3 scripts/init_env.py first}@postgres:5432/${POSTGRES_DB:-streamweave}
@@ -115,6 +127,9 @@ services:
     container_name: sw-web
     ports:
       - "${WEB_PORT:-3001}:80"
+    networks:
+      api_proxy:
+        ipv4_address: ${WEB_PROXY_IP:-172.30.253.2}
     depends_on:
       - streamweave-api
     restart: unless-stopped
@@ -160,5 +175,12 @@ services:
       - "8096:8096/tcp"
       - "7359:7359/udp"
     restart: unless-stopped
+
+networks:
+  default: {}
+  api_proxy:
+    ipam:
+      config:
+        - subnet: ${API_PROXY_SUBNET:-172.30.253.0/29}
 
 volumes: {}

@@ -133,7 +133,7 @@ export default function LoginPage() {
             <p className="mt-1.5 text-sm text-ink-soft">使用管理员账号继续</p>
           </div>
 
-          <form onSubmit={onSubmit} className="mt-7 space-y-4">
+          <form onSubmit={onSubmit} className="mt-7 [&>*+*]:mt-4">
             <Field label="用户名" htmlFor="login-username">
               <input
                 id="login-username"

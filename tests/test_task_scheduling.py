@@ -34,6 +34,7 @@ async def test_task_defaults_are_initialized_and_saved_values_are_preserved(sess
         "catalog_metadata",
         "search_index_prefetch",
         "catalog_cleanup",
+        "resource_availability",
         "quark_cache_cleanup",
     ]
     legacy_next_run = datetime(2026, 7, 29, 6, 30, tzinfo=timezone.utc)
@@ -68,11 +69,7 @@ async def test_task_defaults_are_initialized_and_saved_values_are_preserved(sess
     if stored_start.tzinfo is None:
         stored_start = stored_start.replace(tzinfo=timezone.utc)
     assert stored_start == legacy_next_run
-    stored_next = states["search_index_prefetch"].next_run_at
-    assert stored_next is not None
-    if stored_next.tzinfo is None:
-        stored_next = stored_next.replace(tzinfo=timezone.utc)
-    assert stored_next == legacy_next_run
+    assert states["search_index_prefetch"].next_run_at is None
     assert states["search_index_prefetch"].paused is True
     assert states["search_index_prefetch"].status == "failed"
     assert states["search_index_prefetch"].completed == 7
@@ -98,7 +95,7 @@ async def test_task_defaults_are_initialized_and_saved_values_are_preserved(sess
         stored_weekly_start = stored_weekly_start.replace(tzinfo=timezone.utc)
     assert stored_weekly_start == weekly_start
     assert states["search_index_prefetch"].paused is True
-    assert states["search_index_prefetch"].next_run_at == legacy_next_run
+    assert states["search_index_prefetch"].next_run_at is None
 
 
 def test_next_run_uses_shanghai_daily_time_and_rolls_to_tomorrow():
@@ -162,7 +159,7 @@ async def test_schedule_patch_is_atomic_and_validates_task_shape(
     session,
 ):
     updated = await client.patch(
-        "/api/v1/tasks/search_index_prefetch/schedule",
+        "/api/v1/tasks/tmdb_sync/schedule",
         headers=auth_headers,
         json={
             "enabled": True,
@@ -205,14 +202,14 @@ async def test_schedule_patch_is_atomic_and_validates_task_shape(
         },
     ):
         rejected = await client.patch(
-            "/api/v1/tasks/search_index_prefetch/schedule",
+            "/api/v1/tasks/tmdb_sync/schedule",
             headers=auth_headers,
             json=payload,
         )
         assert rejected.status_code == 422
 
     custom = await client.patch(
-        "/api/v1/tasks/search_index_prefetch/schedule",
+        "/api/v1/tasks/tmdb_sync/schedule",
         headers=auth_headers,
         json={
             "schedule_type": "cron",
@@ -223,12 +220,12 @@ async def test_schedule_patch_is_atomic_and_validates_task_shape(
     assert custom.status_code == 200, custom.text
     assert custom.json()["cron_expression"] == "0 */6 * * *"
     await client.patch(
-        "/api/v1/tasks/search_index_prefetch/schedule",
+        "/api/v1/tasks/tmdb_sync/schedule",
         headers=auth_headers,
         json={"enabled": False},
     )
     rejected_while_disabled = await client.patch(
-        "/api/v1/tasks/search_index_prefetch/schedule",
+        "/api/v1/tasks/tmdb_sync/schedule",
         headers=auth_headers,
         json={
             "schedule_type": "cron",
@@ -238,7 +235,7 @@ async def test_schedule_patch_is_atomic_and_validates_task_shape(
     )
     assert rejected_while_disabled.status_code == 422
 
-    state = await session.get(TaskState, "search_index_prefetch")
+    state = await session.get(TaskState, "tmdb_sync")
     assert state is not None
     await session.refresh(state)
     assert state.schedule_type == "cron"
@@ -252,14 +249,14 @@ async def test_disabling_running_task_keeps_run_status_and_manual_run_available(
     session,
 ):
     await ensure_task_states(session)
-    state = await session.get(TaskState, "catalog_cleanup")
+    state = await session.get(TaskState, "tmdb_sync")
     assert state is not None
     state.status = "running"
     state.next_run_at = datetime.now(timezone.utc) + timedelta(hours=1)
     await session.commit()
 
     disabled = await client.patch(
-        "/api/v1/tasks/catalog_cleanup/schedule",
+        "/api/v1/tasks/tmdb_sync/schedule",
         headers=auth_headers,
         json={"enabled": False},
     )
@@ -269,7 +266,7 @@ async def test_disabling_running_task_keeps_run_status_and_manual_run_available(
     assert disabled.json()["next_run_at"] is None
 
     manual = await client.post(
-        "/api/v1/tasks/catalog_cleanup/run",
+        "/api/v1/tasks/tmdb_sync/run",
         headers=auth_headers,
     )
     assert manual.status_code == 200, manual.text
@@ -279,7 +276,7 @@ async def test_disabling_running_task_keeps_run_status_and_manual_run_available(
     assert state.run_requested is True
 
     retried = await client.post(
-        "/api/v1/tasks/catalog_cleanup/retry",
+        "/api/v1/tasks/tmdb_sync/retry",
         headers=auth_headers,
     )
     assert retried.status_code == 200, retried.text
@@ -292,14 +289,14 @@ async def test_disabling_running_task_keeps_run_status_and_manual_run_available(
 @pytest.mark.asyncio
 async def test_running_task_can_request_stop(client, auth_headers, session):
     await ensure_task_states(session)
-    state = await session.get(TaskState, "catalog_cleanup")
+    state = await session.get(TaskState, "tmdb_sync")
     assert state is not None
     state.status = "running"
     state.run_requested = True
     await session.commit()
 
     stopped = await client.post(
-        "/api/v1/tasks/catalog_cleanup/stop",
+        "/api/v1/tasks/tmdb_sync/stop",
         headers=auth_headers,
     )
 
@@ -320,14 +317,14 @@ async def test_manual_run_is_immediately_visible_and_can_be_cancelled(
     session,
 ):
     await ensure_task_states(session)
-    state = await session.get(TaskState, "search_index_prefetch")
+    state = await session.get(TaskState, "tmdb_sync")
     assert state is not None
     state.status = "idle"
     state.phase = None
     await session.commit()
 
     queued = await client.post(
-        "/api/v1/tasks/search_index_prefetch/run",
+        "/api/v1/tasks/tmdb_sync/run",
         headers=auth_headers,
     )
 
@@ -338,7 +335,7 @@ async def test_manual_run_is_immediately_visible_and_can_be_cancelled(
     assert state.run_requested is True
 
     stopped = await client.post(
-        "/api/v1/tasks/search_index_prefetch/stop",
+        "/api/v1/tasks/tmdb_sync/stop",
         headers=auth_headers,
     )
     assert stopped.status_code == 200, stopped.text
@@ -387,107 +384,23 @@ async def test_worker_records_cancelled_task_as_stopped(session):
 
 
 @pytest.mark.asyncio
-async def test_orphan_cleanup_queues_repair_before_deletion(session):
-    from apps.worker.main import _queue_orphan_repairs
-
-    item = MediaItem(
-        id="orphan-item",
-        media_type=MediaType.movie,
-        title="待修复电影",
-        year=2026,
-        tmdb_id="98765",
-    )
-    media_file = MediaFile(
-        id="orphan-file",
-        media_item_id=item.id,
-        filename="待修复电影.mkv",
-        logical_path="STRM/电影/中国/待修复电影/待修复电影.strm",
-    )
-    source = MediaSource(
-        id="orphan-source",
-        media_file_id=media_file.id,
-        share_file_id="expired-file",
-        status=SourceStatus.invalid,
-    )
-    session.add_all([item, media_file, source])
-    await session.flush()
-
-    queued, unsearchable = await _queue_orphan_repairs(session)
-
-    target = (
-        await session.execute(
-            select(CatalogTarget).where(CatalogTarget.tmdb_id == "98765")
-        )
-    ).scalar_one()
-    assert queued == {target.id}
-    assert unsearchable == 0
-    assert target.status == CatalogTargetStatus.pending
-    assert target.matched_media_item_id == item.id
-    assert target.next_search_at is not None
-
-
-@pytest.mark.asyncio
-async def test_orphan_cleanup_deletes_unsearchable_items(
-    session,
-    monkeypatch,
-):
-    from apps.worker import main as worker
-
-    await ensure_task_states(session)
-    await session.commit()
-    generated = False
-
-    class FakeResult:
-        movies = 1
-        shows = 0
-        removed = 3
-        errors = []
-        strm_files = 0
-
-    class FakeGenerator:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        async def generate_all(self):
-            nonlocal generated
-            generated = True
-            return FakeResult()
-
-    async def fake_settings():
-        return object()
-
-    async def fake_queue(_session):
-        return set(), 3
-
-    monkeypatch.setattr(worker, "_settings", fake_settings)
-    monkeypatch.setattr(worker, "_queue_orphan_repairs", fake_queue)
-    monkeypatch.setattr(worker, "CatalogGenerator", FakeGenerator)
-
-    result = await worker.op_catalog_cleanup()
-
-    assert generated is True
-    assert result["removed"] == 3
-    assert result["repair_unsearchable"] == 3
-
-
-@pytest.mark.asyncio
 async def test_wake_only_moves_enabled_task_forward(session):
     await ensure_task_states(session)
-    state = await session.get(TaskState, "catalog_supplement")
+    state = await session.get(TaskState, "tmdb_sync")
     assert state is not None
     original = datetime(2026, 7, 30, 6, 0, tzinfo=timezone.utc)
     wake_at = datetime(2026, 7, 29, 6, 0, tzinfo=timezone.utc)
     state.next_run_at = original
     await session.commit()
 
-    assert await wake_task_soon(session, "catalog_supplement", now=wake_at)
+    assert await wake_task_soon(session, "tmdb_sync", now=wake_at)
     await session.commit()
     assert state.next_run_at == wake_at
 
     state.paused = True
     state.next_run_at = original
     await session.commit()
-    assert not await wake_task_soon(session, "catalog_supplement", now=wake_at)
+    assert not await wake_task_soon(session, "tmdb_sync", now=wake_at)
     await session.commit()
     assert state.next_run_at == original
 
@@ -540,7 +453,7 @@ async def test_first_reconcile_preserves_persisted_wake_and_clamps_past_time(
             self.jobs.pop(key, None)
 
     await ensure_task_states(session)
-    state = await session.get(TaskState, "catalog_supplement")
+    state = await session.get(TaskState, "tmdb_sync")
     assert state is not None
     state.next_run_at = datetime.now(timezone.utc) - timedelta(seconds=5)
     await session.commit()
@@ -556,9 +469,9 @@ async def test_first_reconcile_preserves_persisted_wake_and_clamps_past_time(
     )
     after = datetime.now(timezone.utc)
 
-    scheduled = scheduler.modified["catalog_supplement"]
+    scheduled = scheduler.modified["tmdb_sync"]
     assert before <= scheduled <= after
-    assert published_next_runs["catalog_supplement"] == scheduled
+    assert published_next_runs["tmdb_sync"] == scheduled
 
 
 @pytest.mark.asyncio
@@ -692,13 +605,10 @@ async def test_supplement_idle_schedule_uses_saved_recurrence(
 
     finished_at = datetime(2026, 7, 29, 6, 15, tzinfo=timezone.utc)
     next_run_at = await reset_catalog_supplement_idle_schedule(now=finished_at)
-    assert next_run_at == datetime(2026, 7, 29, 7, 0, tzinfo=timezone.utc)
+    assert next_run_at is None
     await session.refresh(state)
-    stored_next = state.next_run_at
-    assert stored_next is not None
-    if stored_next.tzinfo is None:
-        stored_next = stored_next.replace(tzinfo=timezone.utc)
-    assert stored_next == next_run_at
+    assert state.paused is True
+    assert state.next_run_at is None
 
 
 @pytest.mark.asyncio
@@ -725,8 +635,4 @@ async def test_supplement_idle_reset_rechecks_targets_under_task_lock(session):
         now=finished_at,
         recheck_work=True,
     )
-    stored_next = next_run_at
-    assert stored_next is not None
-    if stored_next.tzinfo is None:
-        stored_next = stored_next.replace(tzinfo=timezone.utc)
-    assert stored_next == finished_at
+    assert next_run_at is None

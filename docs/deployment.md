@@ -38,13 +38,35 @@ sudo chown 1000:1000 data/media-library data/mock-quark-cache data/logs
 
 ## 网络与访问
 
+管理界面使用 Tailwind CSS 4，浏览器要求为 Safari 16.4+、Chrome 111+ 或 Firefox 128+；此要求不影响 Emby 等媒体客户端的播放接口。版本要求见 [Tailwind 升级说明](https://tailwindcss.com/docs/upgrade-guide#browser-requirements)。
+
 PostgreSQL 和 Redis 默认不发布宿主机端口。需要本地调试连接时，通过仅绑定 `127.0.0.1` 的部署覆盖配置单独开放；不要向互联网开放无认证 Redis。API、Web、OpenList 和可选 Emby 的端口按 Compose 配置发布，部署者需配置网络边界。
+
+内置 Web 与 API 通过专用 `api_proxy` 网络通信，默认网段为 `172.30.253.0/29`，Web 地址为 `172.30.253.2`，API 地址为 `172.30.253.3`。两个服务都使用固定地址，避免先启动的 API 自动占用 Web 的地址。API 只信任 Web 地址提供的客户端 IP，Web 会覆盖访问者自带的 `X-Forwarded-For`，使登录限流按实际连接 Web 的地址分别计数；直接访问 `8080` 的客户端不能通过该头伪造来源。如果网段与现有 Docker 网络或局域网冲突，在 `.env` 同时设置 `API_PROXY_SUBNET`、`WEB_PROXY_IP` 和 `API_PROXY_IP`，两个 IP 必须是该网段内不同的可用地址，然后执行 `docker compose config -q`。已有实例应用此网络调整时需要同时重建 API 和 Web 容器；无需重建数据库和 Redis。若 Web 前面还有自己的反向代理，须在 Web 的 real-IP 配置中明确列出可信代理地址并核对限流；不能直接将 API 的 `FORWARDED_ALLOW_IPS` 设置为 `*`。
 
 媒体客户端必须能访问 `PUBLIC_API_BASE`。容器内的 `localhost` 指向该容器自身，通常不能用来指代宿主机 API。OpenList 只读挂载媒体目录，但只读不等于私密；STRM 中的令牌赋予播放能力，仍需设置读取权限。
 
 通过互联网访问时，为管理与播放入口配置 HTTPS、反向代理和适当的访问控制。不要在代理访问日志中记录查询串、Authorization 或 Cookie。排障时仅分享已脱敏的时间、媒体 ID、请求路径和状态码。
 
 ## 备份、升级与回滚
+
+### 核心恢复快照与隔离演练
+
+在 Docker 宿主机执行下面的工具，输出目录放在项目、媒体库和公开下载目录以外的持久磁盘。工具核对 `sw-api`、`sw-worker`、`sw-postgres` 的 Compose 项目及服务标签；现有实例默认使用项目名 `streamweave`，其他名称用 `--project-name` 指定。主机 Python 3.9 以上即可执行，不要求安装应用依赖。
+
+```sh
+python3 scripts/backup_instance.py --project-dir /path/to/StreamWeave \
+  --output /private-backups/streamweave-2026-09-13 --stop-writers
+python3 scripts/verify_backup.py /private-backups/streamweave-2026-09-13
+```
+
+`--stop-writers` 是一致快照的必填授权：API 和 Worker 暂停期间管理及播放入口短暂不可用，正在执行的任务依靠持久状态在恢复后处理。脚本记录它们原本的运行状态，在备份失败时也只恢复原来运行的容器；不会启动原本停止的 Worker，不会操作相邻服务。备份目录为 `0700`，文件为 `0600`；生产环境仍应把快照加密存入独立备份介质。`/tmp` 仅适合临时演练，必须迁往持久位置，不能作为最终备份保留策略。
+
+快照包括 PostgreSQL custom-format 逻辑备份、每张业务表的行数、原始 `.env` 和 Compose 文件、API 容器实际环境（用于保留生效的加密密钥）、媒体库中的 STRM/NFO/JSON/M3U 文本及相对符号链接；保留 `.strm-links` 和条目之间的对应关系。SHA-256 清单检测文件损坏。图片、原始视频、Redis、OpenList 数据、Emby 配置与播放记录、外部 Secret 文件不在这个**核心恢复快照**内，应按下文完整实例备份要求另行保存；图片可重新生成，这个工具不代表已备份视频内容。
+
+验证工具先检查哈希和归档路径，再使用快照记录的 PostgreSQL/API 镜像 ID，在临时内部 Docker 网络和临时数据卷中恢复数据库，不发布宿主机端口，也不加入生产网络。它比较全部表的行数，并使用快照中实际生效的 `ENCRYPTION_KEY` 解密恢复库里的全部加密设置，最后销毁演练容器、卷和网络。所需镜像必须仍在宿主机；请与快照一起保留对应镜像或可拉取的镜像摘要。验证成功会保存 `verification-*.json`，不输出密钥或凭据。
+
+出现 `INCOMPLETE`、哈希错误、解密失败或表行数不一致时，快照不能视为通过验证。演练只证明核心数据可恢复，不能证明登录、转存、Emby 播放和第三方 Cookie 仍有效；上线回退前仍需验证这些实际流程。脚本没有“覆盖生产数据库”入口，正式恢复必须选择明确的恢复时点、停止写入，并把数据库、配置和媒体文本还原到同一快照；若 `.env` 与当时容器环境有差异，必须对照私密的 `runtime-api-environment.json` 恢复实际生效的加密密钥。
 
 数据库由 `migrations/versions/` 中的 Alembic 版本链升级。生产 API 和 Worker 仅检查数据库版本，不在启动时改表。Compose 的一次性 `streamweave-migrate` 服务成功后，业务服务才会启动；多个迁移进程通过 PostgreSQL 事务级 advisory lock 串行执行。首次升级会兼容没有版本号的旧库，并保留业务数据。
 

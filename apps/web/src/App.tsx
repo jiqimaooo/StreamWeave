@@ -11,6 +11,9 @@ const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const LogsPage = lazy(() => import("./pages/LogsPage"));
 const SearchSourcesPage = lazy(() => import("./pages/SearchSourcesPage"));
 const DirectedSearchPage = lazy(() => import("./pages/DirectedSearchPage"));
+const MediaPage = lazy(() => import("./pages/MediaPage"));
+const WatchlistPage = lazy(() => import("./pages/WatchlistPage"));
+const IncidentsPage = lazy(() => import("./pages/IncidentsPage"));
 
 function Redirect({ to }: { to: string }) {
   useEffect(() => navigate(to, true), [to]);
@@ -58,6 +61,14 @@ export default function App() {
       page = <LogsPage />;
       break;
     case "/media":
+      page = <MediaPage />;
+      break;
+    case "/watchlist":
+      page = <WatchlistPage />;
+      break;
+    case "/incidents":
+      page = <IncidentsPage />;
+      break;
     case "/transfers":
       return <Redirect to="/" />;
     default:

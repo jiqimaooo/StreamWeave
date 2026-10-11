@@ -32,6 +32,7 @@ from internal.discovery.directed_application import (
     ApplicationDeferred, abandon_application, application_payload, latest_application, retry_application,
 )
 from internal.common.leases import LeaseUnavailable
+from internal.discovery.media_quality import video_quality_rank
 
 router = APIRouter(prefix="/directed-search", tags=["directed-search"])
 
@@ -88,9 +89,8 @@ def _job_payload(job: DirectedSearchJob, application=None) -> dict:
             float(_json(value.coverage_detail, {}).get("coverage_percent") or 0),
             int(_json(value.coverage_detail, {}).get("found_total") or 0),
             value.status == DirectedSearchResultStatus.verified,
+            video_quality_rank({"filename": value.filename, "relative_path": value.relative_path, "size": value.file_size}),
             value.semantic_score,
-            int(_json(value.parsed_specs, {}).get("sort_score") or 0),
-            value.file_size or 0,
         ),
         reverse=True,
     )[:20]

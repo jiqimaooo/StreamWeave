@@ -116,7 +116,6 @@ class PlaybackResolver:
         client_ip: str | None = None,
     ) -> ResolveResult:
         if not verify_play_token(token):
-            await self._log(media_file_id, None, PlaybackStatus.failed, client_ip, "invalid token")
             return ResolveResult(status_code=401, detail="Invalid play token")
 
         if self.settings.playback_mode == "proxy" and self.playback_cache is not None:

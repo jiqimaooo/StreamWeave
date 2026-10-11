@@ -24,6 +24,7 @@ from internal.config.runtime import get_effective_settings
 from internal.db.models import MediaEpisode, MediaFile, MediaItem
 from internal.playback.prewarm import schedule_next_episode_prewarm
 from internal.playback.resolver import PlaybackResolver
+from internal.playback.repair import queue_failed_playback
 from adapters.quark.factory import get_quark_adapter
 from adapters.quark.mock import MockQuarkAdapter
 
@@ -446,7 +447,7 @@ async def play(
     redis=Depends(get_redis),
 ):
     if not verify_play_token(token or request.query_params.get("token")):
-        return await _play_response(media_file_id, request, db, token, redis)
+        return JSONResponse(status_code=401, content={"detail": "Invalid play token"})
     settings = await get_effective_settings(db)
     await db.commit()
     lock = TransferLock(redis, allow_local=settings.app_env in {"development", "test"})
@@ -470,6 +471,8 @@ async def play(
         acquired = False
         async with activity.keepalive():
             response = await _play_response(media_file_id, request, db, token, await lock.backend())
+            if response.status_code in {500, 502, 504}:
+                await queue_failed_playback(media_file_id, f"playback_http_{response.status_code}")
             cleanup = _PlaybackResponseCleanup(response)
         return _ActivePlaybackResponse(response, activity, cleanup)
     except LeaseUnavailable:
@@ -480,6 +483,15 @@ async def play(
                 await activity.release()
         return JSONResponse(status_code=503, content={"detail": "Playback coordination unavailable"},
                             headers={"Retry-After": "5"})
+    except Exception:
+        if cleanup is not None:
+            await cleanup()
+        if activity is not None:
+            with suppress(LeaseUnavailable):
+                await activity.release()
+        await db.rollback()
+        await queue_failed_playback(media_file_id, "playback_internal_error")
+        raise
     except BaseException:
         if cleanup is not None:
             await cleanup()
@@ -1177,6 +1189,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                     retry_start,
                                     first_content_range[1],
                                 )
+                                await queue_failed_playback(media_file_id, "parallel_source_refresh_failed")
                                 return
                             outcome, payload = await read_parallel_segment(
                                 retry_start,
@@ -1192,6 +1205,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 first_content_range[1],
                                 outcome,
                             )
+                            await queue_failed_playback(media_file_id, "parallel_segment_failed")
                             return
                         async for chunk in emit_payload(payload):
                             yield chunk
@@ -1213,6 +1227,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                     media_file_id,
                                     segment_start,
                                 )
+                                await queue_failed_playback(media_file_id, "parallel_source_refresh_failed")
                                 return
                             refreshed_segments.add(segment_start)
                             await cancel_pending()
@@ -1223,6 +1238,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                     media_file_id,
                                     segment_start,
                                 )
+                                await queue_failed_playback(media_file_id, "parallel_source_refresh_failed")
                                 return
                             next_start = segment_start
                             next_index = expected_index
@@ -1237,6 +1253,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 segment_start,
                                 outcome,
                             )
+                            await queue_failed_playback(media_file_id, "parallel_segment_failed")
                             return
                         expected_index += 1
                         async for chunk in emit_payload(payload):
@@ -1277,6 +1294,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 media_file_id,
                                 remaining,
                             )
+                            await queue_failed_playback(media_file_id, "upstream_stream_ended_early")
                             return
                         if not stitch_chunks or not current_range:
                             return
@@ -1311,6 +1329,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                     media_file_id,
                                     next_range,
                                 )
+                                await queue_failed_playback(media_file_id, "stream_source_refresh_failed")
                                 return
                             result.location = refreshed.location
                             result.upstream_headers = refreshed.upstream_headers
@@ -1325,6 +1344,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 current.status_code,
                             )
                             await _close_upstream(current)
+                            await queue_failed_playback(media_file_id, "stream_continuation_failed")
                             return
                         actual_range = _content_range(
                             current.headers.get("content-range")
@@ -1341,6 +1361,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 next_range,
                             )
                             await _close_upstream(current)
+                            await queue_failed_playback(media_file_id, "stream_continuation_failed")
                             return
                         current_range = (
                             next_start,
@@ -1365,6 +1386,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 next_range,
                             )
                             await _close_upstream(current)
+                            await queue_failed_playback(media_file_id, "stream_continuation_failed")
                             return
                 except (TimeoutError, httpx.HTTPError, OSError) as exc:
                     logger.warning(
@@ -1372,6 +1394,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                         media_file_id,
                         type(exc).__name__,
                     )
+                    await queue_failed_playback(media_file_id, "upstream_stream_interrupted")
                 finally:
                     await _close_upstream(current)
 

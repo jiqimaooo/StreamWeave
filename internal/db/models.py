@@ -184,6 +184,87 @@ class CatalogTarget(Base):
     )
 
 
+class WatchlistEntry(Base):
+    """A user subscription to the existing catalog supplement queue."""
+
+    __tablename__ = "watchlist_entries"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    target_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("catalog_targets.id", ondelete="CASCADE"), unique=True
+    )
+    paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_notified_item_id: Mapped[Optional[str]] = mapped_column(String(64))
+    last_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ResourceRejection(Base):
+    """A title-specific rejection; it does not invalidate the share globally."""
+
+    __tablename__ = "resource_rejections"
+    __table_args__ = (
+        UniqueConstraint("media_type", "tmdb_id", "share_url", name="uq_resource_rejection_identity"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    media_type: Mapped[MediaType] = mapped_column(Enum(MediaType))
+    tmdb_id: Mapped[str] = mapped_column(String(64))
+    share_url: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Incident(Base):
+    """Deduplicated, actionable operational issue and its delivery state."""
+
+    __tablename__ = "incidents"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    dedup_key: Mapped[str] = mapped_column(String(256), unique=True)
+    fingerprint: Mapped[str] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(64), index=True)
+    severity: Mapped[str] = mapped_column(String(16), default="error")
+    title: Mapped[str] = mapped_column(String(512))
+    message: Mapped[str] = mapped_column(Text)
+    context: Mapped[str] = mapped_column(Text, default="{}")
+    action_path: Mapped[Optional[str]] = mapped_column(String(1024))
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    notification_status: Mapped[str] = mapped_column(String(16), default="disabled")
+    notification_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    notification_error: Mapped[Optional[str]] = mapped_column(Text)
+    next_notification_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class PlaybackRepairJob(Base):
+    """One durable repair per playback entry, independent of bulk task pauses."""
+
+    __tablename__ = "playback_repair_jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    media_file_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("media_files.id", ondelete="CASCADE"), unique=True
+    )
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    phase: Mapped[str] = mapped_column(String(16), default="current")
+    search_job_id: Mapped[Optional[str]] = mapped_column(String(64))
+    staged_file_id: Mapped[Optional[str]] = mapped_column(String(64))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_retry_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    run_owner: Mapped[Optional[str]] = mapped_column(String(128))
+    error: Mapped[Optional[str]] = mapped_column(Text)
+    result: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class DirectedSearchJob(Base):
     """A user initiated, non-scheduled search that has no catalog side effects."""
 

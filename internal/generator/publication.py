@@ -36,3 +36,23 @@ async def publication_lease(settings):
                 os.close(fd)
     finally:
         await lease.release()
+
+
+async def publication_io(function, *args, **kwargs):
+    """Run filesystem work off-loop without releasing its lease before it stops."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # A lease loss and process shutdown may cancel the owner repeatedly.
+        # Keep the thread shielded until it has really stopped touching files.
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()
+        raise

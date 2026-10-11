@@ -11,6 +11,9 @@ import {
   CloseIcon,
   CrosshairIcon,
   GaugeIcon,
+  FilmIcon,
+  InboxIcon,
+  ClockIcon,
   LogoutIcon,
   MenuIcon,
   MonitorIcon,
@@ -36,13 +39,16 @@ const navGroups: Array<{ label: string; items: NavItem[] }> = [
   {
     label: "资源发现",
     items: [
+      { to: "/media", label: "媒体资源", hint: "资源详情与纠错", icon: FilmIcon },
       { to: "/search-sources", label: "搜索来源", hint: "频道目录与健康度", icon: RadarIcon },
       { to: "/directed-search", label: "定向搜索", hint: "补齐与升级资源", icon: CrosshairIcon },
+      { to: "/watchlist", label: "持续找资源", hint: "关注影片与后续补搜", icon: ClockIcon },
     ],
   },
   {
     label: "系统",
     items: [
+      { to: "/incidents", label: "待处理异常", hint: "定位问题与跟进处理", icon: InboxIcon },
       { to: "/settings", label: "系统设置", hint: "服务凭据与参数", icon: SlidersIcon },
     ],
   },

@@ -868,7 +868,7 @@ async def test_featured_rebuild_skips_remote_episode_metadata(session, tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_generation_removes_non_strm_files(session):
+async def test_generation_preserves_unowned_files(session):
     settings = get_settings()
     importer = DemoCatalogImporter(session, settings.seed_path)
     await importer.import_data()
@@ -881,7 +881,7 @@ async def test_generation_removes_non_strm_files(session):
     await session.commit()
     await gen.generate_all()
     published = Path(settings.media_library_path) / "STRM"
-    assert not stale.exists()
+    assert stale.read_bytes() == b"stale"
     assert imported.read_bytes() == b"imported"
     assert all(
         path.suffix.lower() in {".strm", ".nfo", ".jpg"}

@@ -1,12 +1,13 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@config "../tailwind.config.js";
 
 /* ==========================================================================
    设计令牌
    颜色使用空格分隔的 RGB 通道，以便 Tailwind 的 `/opacity` 修饰符可用。
    ========================================================================== */
 
+/* 基础规则放在 base 层，避免覆盖 Tailwind v4 的组件和工具类。 */
+@layer base {
 :root {
   color-scheme: light;
 
@@ -144,6 +145,7 @@
 *::before,
 *::after {
   box-sizing: border-box;
+  border-color: #e5e7eb;
 }
 
 html {
@@ -250,6 +252,8 @@ input[type="number"]::-webkit-inner-spin-button {
   }
 }
 
+}
+
 /* ==========================================================================
    组件类
    ========================================================================== */
@@ -257,7 +261,7 @@ input[type="number"]::-webkit-inner-spin-button {
 @layer components {
   /* 表单控件 */
   .sw-field {
-    @apply min-h-10 w-full rounded-field border border-line bg-surface px-3 text-sm text-ink shadow-inset outline-none transition
+    @apply min-h-10 w-full rounded-field border border-line bg-surface px-3 text-sm text-ink shadow-inset outline-hidden transition
       hover:border-line-strong
       focus:border-accent focus:shadow-focus
       disabled:cursor-not-allowed disabled:bg-fill disabled:text-ink-faint;
@@ -285,19 +289,19 @@ input[type="number"]::-webkit-inner-spin-button {
 
   /* 焦点环 */
   .sw-focus {
-    @apply outline-none focus-visible:shadow-focus;
+    @apply outline-hidden focus-visible:shadow-focus;
   }
 
   /* 开关 */
   .sw-switch {
     @apply relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full border border-transparent bg-line-strong p-0.5
-      transition-colors duration-200 outline-none
+      transition-colors duration-200 outline-hidden
       focus-visible:shadow-focus
       disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .sw-switch > span {
-    @apply block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform duration-200 ease-emphasis;
+    @apply block h-[18px] w-[18px] rounded-full bg-white shadow-xs transition-transform duration-200 ease-emphasis;
   }
 
   .sw-switch.is-on {
@@ -321,7 +325,7 @@ input[type="number"]::-webkit-inner-spin-button {
   .sw-choice {
     @apply relative cursor-pointer rounded-card border border-line bg-surface p-4 text-left transition duration-200 ease-emphasis
       hover:border-line-strong hover:bg-fill/60
-      focus-visible:outline-none focus-visible:shadow-focus;
+      focus-visible:outline-hidden focus-visible:shadow-focus;
   }
 
   .sw-choice.is-active {
@@ -332,7 +336,7 @@ input[type="number"]::-webkit-inner-spin-button {
   .sw-nav-item {
     @apply relative flex min-h-9 items-center gap-2.5 rounded-field px-2.5 text-sm text-ink-soft transition duration-150
       hover:bg-fill hover:text-ink
-      focus-visible:outline-none focus-visible:shadow-focus;
+      focus-visible:outline-hidden focus-visible:shadow-focus;
   }
 
   .sw-nav-item.is-active {

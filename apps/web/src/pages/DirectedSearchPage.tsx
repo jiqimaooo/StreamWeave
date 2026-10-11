@@ -30,6 +30,8 @@ import {
   TrashIcon,
 } from "../components/icons";
 import { api } from "../lib/api";
+import { navigate } from "../lib/router";
+import PlaybackDiagnosis from "../components/PlaybackDiagnosis";
 
 type MediaType = "movie" | "tv" | "anime";
 type Specs = { resolution?: string; hdr?: string; codec?: string; source?: string; confidence?: string; audio?: string[]; subtitles?: string[] };
@@ -89,12 +91,13 @@ function coverageLabel(coverage: CoverageDetail) {
 
 export default function DirectedSearchPage() {
   const client = useQueryClient();
-  const [jobId, setJobId] = useState<string | null>(null);
-  const [title, setTitle] = useState("");
-  const [year, setYear] = useState("");
-  const [scope, setScope] = useState<"item" | "episode">("item");
-  const [selectedItemId, setSelectedItemId] = useState("");
-  const [selectedEpisodeId, setSelectedEpisodeId] = useState("");
+  const [jobId, setJobId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("job"));
+  const [title, setTitle] = useState(() => new URLSearchParams(window.location.search).get("title") || "");
+  const [year, setYear] = useState(() => new URLSearchParams(window.location.search).get("year") || "");
+  const [scope, setScope] = useState<"item" | "episode">(() => new URLSearchParams(window.location.search).has("episode") ? "episode" : "item");
+  const [selectedItemId, setSelectedItemId] = useState(() => new URLSearchParams(window.location.search).get("item") || "");
+  const [selectedEpisodeId, setSelectedEpisodeId] = useState(() => new URLSearchParams(window.location.search).get("episode") || "");
+  const [diagnosisFile, setDiagnosisFile] = useState<EpisodeFile | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [preview, setPreview] = useState<{ data: Preview; resultIds: string[] } | null>(null);
@@ -162,6 +165,9 @@ export default function DirectedSearchPage() {
   const applicationPending = Boolean(job.data?.application && !["success", "cancelled"].includes(job.data.application.status));
   const clearHistory = useMutation({ mutationFn: () => api<{ deleted: number; active_retained: number }>("/api/v1/directed-search/jobs/history", { method: "DELETE" }), onSuccess: (data) => { setConfirmClearHistory(false); setHistoryOpen(false); if (job.data && terminalStatuses.has(job.data.status) && !applicationPending) setJobId(null); setNotice(`已清除 ${data.deleted} 条搜索记录${data.active_retained ? `，保留 ${data.active_retained} 个执行中任务` : ""}。`); client.invalidateQueries({ queryKey: ["directed-search-history"] }); }, onError: (error) => setNotice((error as Error).message) });
   const healthCheck = useMutation({ mutationFn: (deep: boolean) => api<HealthDetail>(`/api/v1/catalog/files/${selectedEpisode?.current_file?.id}/health-check?deep=${deep}`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] }), onError: (error) => setNotice((error as Error).message) });
+  const addWatch = useMutation({ mutationFn: () => api("/api/v1/watchlist", { method: "POST", body: JSON.stringify({ tmdb_id: job.data!.tmdb_id, media_type: job.data!.media_type }) }), onSuccess: () => { setNotice("已加入持续找资源清单，后台会按计划继续补搜。"); client.invalidateQueries({ queryKey: ["watchlist"] }); }, onError: (error) => setNotice((error as Error).message) });
+
+  useEffect(() => { addWatch.reset(); }, [jobId]);
 
   useEffect(() => {
     const current = job.data?.application;
@@ -398,9 +404,10 @@ export default function DirectedSearchPage() {
                 </div>
                 <p className="mt-1 text-2xs leading-5 text-ink-faint">{file.health_detail?.summary || "可先读取 Emby 已有信息；深入探测只在文件转存后可用。"}</p>
               </div>
-              <div className="flex shrink-0 gap-2">
+              <div className="flex shrink-0 flex-wrap gap-2">
                 <Button type="button" size="sm" variant="secondary" onClick={() => healthCheck.mutate(false)} disabled={healthCheck.isPending}>{healthCheck.isPending && healthCheck.variables === false ? "检查中…" : "快速检查"}</Button>
                 <Button type="button" size="sm" variant="secondary" onClick={() => healthCheck.mutate(true)} disabled={healthCheck.isPending || !file.has_ready_copy}>{healthCheck.isPending && healthCheck.variables === true ? "探测中…" : "深入检查"}</Button>
+                <Button type="button" size="sm" variant="secondary" onClick={() => setDiagnosisFile(file)} disabled={healthCheck.isPending || !file.has_ready_copy}>指定时间段</Button>
               </div>
             </div>
           );
@@ -651,17 +658,20 @@ export default function DirectedSearchPage() {
             </div>
           )}
 
-          {job.data.status === "success" && job.data.tmdb_id && job.data.results.length === 0 && (
+          {["success", "partial"].includes(job.data.status) && job.data.tmdb_id && job.data.results.length === 0 && (
             <Card>
               <EmptyState
                 icon={<CrosshairIcon className="size-5" />}
                 title="没有找到通过验证的资源"
                 desc="没有找到通过语义和可用性验证的资源。系统不会用书评、解说、预告或不完整剧集凑数。"
+                action={<div className="flex flex-wrap justify-center gap-2"><Button disabled={addWatch.isPending || addWatch.isSuccess} loading={addWatch.isPending} onClick={() => addWatch.mutate()}>{addWatch.isSuccess ? "已加入持续搜索" : "加入持续找资源"}</Button><Button variant="secondary" onClick={() => navigate("/watchlist")}>查看关注清单</Button></div>}
               />
             </Card>
           )}
         </section>
       )}
+
+      {diagnosisFile && <PlaybackDiagnosis fileId={diagnosisFile.id} filename={diagnosisFile.filename} onClose={() => setDiagnosisFile(null)} onComplete={() => client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] })} />}
 
       {confirmClearHistory && (
         <Modal

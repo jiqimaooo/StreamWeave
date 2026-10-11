@@ -6,7 +6,7 @@ import asyncio
 from contextlib import suppress
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -239,6 +239,8 @@ class TransferService:
         self._active_job_id = job.id
         last_error = "no_available_source"
         for source in sources:
+            if source.status == SourceStatus.invalid:
+                continue
             job.source_id = source.id
             job.retry_count += 1
             await self.session.flush()
@@ -385,7 +387,17 @@ class TransferService:
             return False
         if checked.available or not is_permanent_source_error(checked.message):
             return False
-        await self._mark_source_invalid(source, str(checked.message or error))
+        whole_share = False
+        if source.share_url or source.share_id:
+            try:
+                root = await self.adapter.check_share_file(None, Source(
+                    share_url=source.share_url, share_id=source.share_id,
+                    share_password=source.share_password, provider=source.provider,
+                ))
+                whole_share = not root.available and is_permanent_source_error(root.message)
+            except Exception:
+                pass
+        await self._mark_source_invalid(source, str(checked.message or error), whole_share=whole_share)
         logger.warning(
             "Confirmed expired source media_file_id=%s source_id=%s",
             source.media_file_id,
@@ -393,8 +405,15 @@ class TransferService:
         )
         return True
 
-    async def _mark_source_invalid(self, source: MediaSource, reason: str) -> None:
+    async def _mark_source_invalid(self, source: MediaSource, reason: str, *, whole_share: bool = False) -> None:
         source.status = SourceStatus.invalid
+        if whole_share:
+            identity = (MediaSource.share_url == source.share_url if source.share_url else
+                        MediaSource.share_id == source.share_id)
+            await self.session.execute(update(MediaSource).where(
+                MediaSource.provider == source.provider, identity,
+                MediaSource.status != SourceStatus.invalid,
+            ).values(status=SourceStatus.invalid).execution_options(synchronize_session="fetch"))
         if source.share_url:
             await mark_index_invalid(self.session, {source.share_url}, reason)
         await self.session.flush()
