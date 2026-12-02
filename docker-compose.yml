@@ -157,7 +157,10 @@ services:
   # Official Emby Server. It reuses the existing STRM/NFO/image tree read-only
   # while keeping its program data separate from the media tree.
   #
-  # Start with: docker compose --profile bundled-emby up -d emby
+  # Start with: COMPOSE_PROFILES=bundled-emby docker compose up -d
+  # Optional overlays:
+  #   - docker-compose.emby-proxy.yml (deduplicate cross-library playback history)
+  #   - docker-compose.hwaccel.yml    (pass through /dev/dri for hardware transcoding)
   emby:
     profiles: ["bundled-emby"]
     image: emby/embyserver:latest@sha256:734a6f03c7c783a9e566b08d09a2b6376f41229ff29f032a7e00302e0be98f8a
@@ -166,13 +169,11 @@ services:
       UID: "${EMBY_UID:-1000}"
       GID: "${EMBY_GID:-1000}"
       GIDLIST: "${EMBY_GIDLIST:-44,993}"
-    devices:
-      - /dev/dri:/dev/dri
     volumes:
       - ./data/emby/config:/config
       - ./data/media-library:/media:ro
     ports:
-      - "8096:8096/tcp"
+      - "${EMBY_HOST_BIND:-8096}:8096/tcp"
       - "7359:7359/udp"
     restart: unless-stopped
 

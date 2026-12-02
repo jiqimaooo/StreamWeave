@@ -1,0 +1,9 @@
+# Optional overlay: pass through Intel/AMD GPU render device (/dev/dri)
+# to bundled Emby for hardware-accelerated transcoding on Linux hosts.
+#
+# Only enable this file on hosts where /dev/dri exists.
+
+services:
+  emby:
+    devices:
+      - /dev/dri:/dev/dri

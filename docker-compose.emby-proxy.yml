@@ -1,0 +1,41 @@
+# Optional overlay: transparent Emby reverse proxy that deduplicates
+# cross-library playback history (primary libraries vs. mirrored Douban charts).
+#
+# Usage (recommended via helper script):
+#   ./scripts/toggle-emby-proxy.sh on
+#   ./scripts/toggle-emby-proxy.sh off
+#
+# Manual usage:
+#   Set EMBY_HOST_BIND=127.0.0.1:18096 in .env, then run:
+#   COMPOSE_PROFILES=bundled-emby docker compose -f docker-compose.yml -f docker-compose.emby-proxy.yml up -d
+
+services:
+  emby-proxy:
+    profiles: ["bundled-emby"]
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: streamweave_streamweave-api
+    container_name: sw-emby-proxy
+    command:
+      - uvicorn
+      - apps.emby_proxy.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8096"
+      - --proxy-headers
+    environment:
+      EMBY_UPSTREAM_URL: "${EMBY_UPSTREAM_URL:-http://emby:8096}"
+      EMBY_PROXY_LOG_DEDUP: "${EMBY_PROXY_LOG_DEDUP:-true}"
+    ports:
+      - "${EMBY_PROXY_PORT:-8096}:8096/tcp"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8096/System/Ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      - emby
+    restart: unless-stopped
