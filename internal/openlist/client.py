@@ -26,8 +26,10 @@ class OpenListClient:
 
     async def ping(self) -> OpenListStatus:
         url = self.settings.openlist_url.rstrip("/")
+        if not url:
+            return OpenListStatus(ok=False, message="未配置 OpenList 地址")
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=3.5) as client:
                 # Public ping endpoints vary; try a few
                 for path in ("/ping", "/api/public/settings", "/"):
                     try:

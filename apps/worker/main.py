@@ -524,6 +524,27 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
         emby = EmbyClient(settings)
         if emby.enabled and generated.paths:
             refresh = await emby.notify_media_updated(generated.paths)
+    if matched > 0 and affected_item_ids:
+        try:
+            from internal.incidents import send_ingest_summary_notification
+            async with factory() as notify_session:
+                titles = list(
+                    (
+                        await notify_session.execute(
+                            select(MediaItem.title)
+                            .where(MediaItem.id.in_(list(affected_item_ids)[:20]))
+                            .order_by(MediaItem.title)
+                        )
+                    ).scalars()
+                )
+                await send_ingest_summary_notification(
+                    notify_session,
+                    titles=[str(t) for t in titles if t],
+                    total_new=matched,
+                    source_label="资源自动补库",
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("Best-effort ingest summary notification skipped", exc_info=True)
     generation_errors = len(generated.errors) if affected_item_ids and publish else 0
     refresh_failed = int(refresh is not None and not refresh.get("ok"))
     target_processed = (

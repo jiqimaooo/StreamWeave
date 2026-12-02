@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Response
@@ -9,12 +10,16 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from adapters.quark.direct import DirectQuarkAdapter
+from adapters.quark.qr_login import QUARK_QR_TTL_SECONDS, quark_qr_manager
 from apps.api.deps import CurrentAdmin, DbSession
+from apps.api.routes.dashboard import invalidate_service_probe_cache
 from internal.config.runtime import EDITABLE_KEYS, SECRET_KEYS, get_effective_settings
 from internal.db.models import CopyStatus, PersonalCopy, SystemSetting
 from internal.emby.client import EmbyClient
+from internal.incidents import resolve_incident
 from internal.monitoring import add_event
 from internal.openlist.client import OpenListClient
+from internal.security.audit import record_audit_log
 from internal.security.auth import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger("streamweave.settings")
@@ -62,6 +67,15 @@ def _public_value(key: str, value: Any) -> dict[str, Any]:
     return {"value": value, "configured": bool(value), "secret": False}
 
 
+def _validate_http_url(label: str, url: str) -> None:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{label} 必须是有效的 http:// 或 https:// 地址")
+
+
 @router.get("")
 async def get_public_settings(db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
@@ -69,7 +83,13 @@ async def get_public_settings(db: DbSession, admin: CurrentAdmin):
         "groups": {
             group: {key: _public_value(key, getattr(settings, key)) for key in keys}
             for group, keys in GROUPS.items()
-        }
+        },
+        "runtime": {
+            "quark_adapter_mode": settings.quark_adapter_mode,
+            "quark_cache_root": settings.quark_cache_root,
+            "public_api_base": settings.public_api_base,
+            "app_env": settings.app_env,
+        },
     }
 
 
@@ -100,6 +120,12 @@ async def get_group_secrets(
         except Exception:  # noqa: BLE001
             logger.warning("Failed to decrypt secret setting key=%s during reveal", row.key)
             stored[row.key] = ""
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="settings.secrets_revealed",
+        detail={"group": group, "keys": secret_keys},
+    )
     response.headers["Cache-Control"] = "no-store, private"
     response.headers["Pragma"] = "no-cache"
     return {
@@ -150,11 +176,18 @@ async def update_settings(payload: SettingsPatch, db: DbSession, admin: CurrentA
         row.is_secret = key in SECRET_KEYS
         row.value = encrypt_secret(value) if row.is_secret else value
     changed = sorted(set(payload.values) | clear_set)
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="settings.updated",
+        detail={"keys": changed, "cleared": sorted(clear_set)},
+    )
     await add_event(
         db, level="info", module="settings", event_type="settings.updated",
         message=f"更新了 {len(changed)} 项系统配置", detail={"keys": changed},
     )
     await db.flush()
+    invalidate_service_probe_cache()
     return await get_public_settings(db, admin)
 
 
@@ -173,9 +206,12 @@ async def validate_settings(payload: ValidateRequest, db: DbSession, admin: Curr
     try:
         candidate_settings = type(settings).model_validate(candidate)
         if payload.target == "emby":
+            _validate_http_url("Emby 服务地址", candidate_settings.emby_url)
             result = await EmbyClient(candidate_settings).test_connection()
             return {"ok": result.ok, "message": result.message}
         if payload.target == "openlist":
+            _validate_http_url("OpenList 地址", candidate_settings.openlist_url)
+            _validate_http_url("WebDAV 地址", candidate_settings.webdav_url)
             openlist = OpenListClient(candidate_settings)
             result = await openlist.ping()
             if not result.ok:
@@ -260,3 +296,72 @@ async def validate_settings(payload: ValidateRequest, db: DbSession, admin: Curr
         return {"ok": True, "message": "TMDB 连接正常"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": str(exc)}
+
+
+@router.post("/quark/qr/start")
+async def start_quark_qr_login(response: Response, admin: CurrentAdmin):
+    response.headers["Cache-Control"] = "no-store, private"
+    try:
+        session = await quark_qr_manager.start_session()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {
+        "session_id": session.session_id,
+        "qr_svg_data_url": session.qr_svg_data_url,
+        "expires_in": QUARK_QR_TTL_SECONDS,
+    }
+
+
+@router.get("/quark/qr/{session_id}")
+async def poll_quark_qr_login(
+    session_id: str,
+    response: Response,
+    db: DbSession,
+    admin: CurrentAdmin,
+):
+    response.headers["Cache-Control"] = "no-store, private"
+    try:
+        poll = await quark_qr_manager.poll_session(session_id)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "message": f"轮询夸克扫码状态失败：{exc}"}
+
+    if poll.status == "confirmed" and poll.cookie:
+        row = await db.get(SystemSetting, "quark_cookie")
+        if row is None:
+            row = SystemSetting(key="quark_cookie")
+            db.add(row)
+        row.is_secret = True
+        row.value = encrypt_secret(poll.cookie)
+        await resolve_incident(db, "quark:cookie_expired", reset_fingerprint=True)
+        await record_audit_log(
+            db,
+            actor=admin.username,
+            action="quark.qr_login_succeeded",
+            detail={"nickname": poll.nickname} if poll.nickname else {},
+        )
+        await add_event(
+            db,
+            level="info",
+            module="settings",
+            event_type="quark.qr_login_succeeded",
+            message=(
+                f"通过夸克 App 扫码登录并更新账号凭据（{poll.nickname}）"
+                if poll.nickname
+                else "通过夸克 App 扫码登录并更新账号凭据"
+            ),
+            detail={"nickname": poll.nickname} if poll.nickname else {},
+        )
+        await db.flush()
+        return {
+            "status": "confirmed",
+            "message": poll.message,
+            "nickname": poll.nickname,
+            "configured": True,
+        }
+
+    return {
+        "status": poll.status,
+        "message": poll.message,
+        "nickname": poll.nickname,
+        "configured": False,
+    }

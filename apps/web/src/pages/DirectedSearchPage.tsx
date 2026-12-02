@@ -17,22 +17,22 @@ import {
 } from "../components/ui";
 import {
   ArrowDownIcon,
-  AlertCircleIcon,
   CheckCircleIcon,
   CheckIcon,
   ClockIcon,
-  CloseIcon,
   CrosshairIcon,
   InfoIcon,
   SearchIcon,
   SparkleIcon,
-  SpinnerIcon,
+  StopIcon,
   TrashIcon,
 } from "../components/icons";
 import { api } from "../lib/api";
+import { formatDateTime } from "../lib/format";
 import { useDebouncedValue } from "../lib/hooks";
-import { navigate } from "../lib/router";
+import { navigate, useLocationSearch } from "../lib/router";
 import PlaybackDiagnosis from "../components/PlaybackDiagnosis";
+import { useToast } from "../components/Toast";
 
 type MediaType = "movie" | "tv" | "anime";
 type Specs = { resolution?: string; hdr?: string; codec?: string; source?: string; confidence?: string; audio?: string[]; subtitles?: string[] };
@@ -48,7 +48,6 @@ type HealthDetail = { status?: string; summary?: string; reasons?: string[] };
 type EpisodeFile = { id: string; filename: string; file_size: number | null; resolution: string | null; codec: string | null; hdr: string | null; health_status: string; health_detail: HealthDetail; health_checked_at: string | null; has_ready_copy: boolean };
 type Episode = { id: string; season_number: number; episode_number: number; title: string | null; current_file: EpisodeFile | null };
 type EpisodeResponse = { media_item_id: string; title: string; media_type: MediaType; episodes: Episode[] };
-type ApplyToast = { tone: "loading" | "success" | "danger"; title: string; detail: string };
 
 const formatSize = (value: number | null) => value ? `${(value / 1024 ** 3).toFixed(value >= 10 * 1024 ** 3 ? 1 : 2)} GB` : "未知";
 const labels: Record<MediaType, string> = { movie: "电影", tv: "电视剧", anime: "动漫" };
@@ -92,6 +91,8 @@ function coverageLabel(coverage: CoverageDetail) {
 
 export default function DirectedSearchPage() {
   const client = useQueryClient();
+  const toast = useToast();
+  const locationSearch = useLocationSearch();
   const [jobId, setJobId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("job"));
   const [title, setTitle] = useState(() => new URLSearchParams(window.location.search).get("title") || "");
   const [year, setYear] = useState(() => new URLSearchParams(window.location.search).get("year") || "");
@@ -102,11 +103,29 @@ export default function DirectedSearchPage() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [preview, setPreview] = useState<{ jobId: string; data: Preview; resultIds: string[] } | null>(null);
-  const [notice, setNotice] = useState<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
-  const [applyToast, setApplyToast] = useState<ApplyToast | null>(null);
   const historyContainerRef = useRef<HTMLDivElement>(null);
   const [submittedApplicationId, setSubmittedApplicationId] = useState<string | null>(null);
   const debouncedTitle = useDebouncedValue(title.trim());
+
+  /* 监听 URL 参数变化，支持浏览器前进/后退或站内二次带参跳转 */
+  useEffect(() => {
+    const params = new URLSearchParams(locationSearch);
+    const nextJob = params.get("job");
+    const nextTitle = params.get("title");
+    const nextYear = params.get("year");
+    const nextItem = params.get("item");
+    const nextEpisode = params.get("episode");
+    if (nextJob !== null) setJobId(nextJob);
+    if (nextTitle !== null) setTitle(nextTitle);
+    if (nextYear !== null) setYear(nextYear);
+    if (nextEpisode !== null) {
+      setScope("episode");
+      setSelectedEpisodeId(nextEpisode);
+      if (nextItem !== null) setSelectedItemId(nextItem);
+    } else if (nextItem !== null) {
+      setSelectedItemId(nextItem);
+    }
+  }, [locationSearch]);
 
   const job = useQuery({ queryKey: ["directed-search-job", jobId], enabled: Boolean(jobId), queryFn: () => api<Job>(`/api/v1/directed-search/jobs/${jobId}`), refetchInterval: (q) => {
     const current = q.state.data as Job | undefined;
@@ -123,67 +142,74 @@ export default function DirectedSearchPage() {
     /* 类型与新增/升级都不再由表单指定：类型在确认候选时定型，
        媒体库已有同一 TMDB 条目时后端自动按升级处理 */
     mutationFn: () => api<Job>("/api/v1/directed-search/jobs", { method: "POST", body: JSON.stringify(scope === "episode" ? { title, scope: "episode", target_episode_id: selectedEpisodeId } : { title, media_type: null, year: year ? Number(year) : null, scope: "item" }) }),
-    onSuccess: (data) => { setPreview(null); setApplyToast(null); setSubmittedApplicationId(null); setJobId(data.id); setNotice(null); client.invalidateQueries({ queryKey: ["directed-search-history"] }); },
-    onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }),
+    onSuccess: (data) => { setPreview(null); setSubmittedApplicationId(null); setJobId(data.id); client.invalidateQueries({ queryKey: ["directed-search-history"] }); },
+    onError: (error) => toast.error("创建搜索失败", (error as Error).message),
+  });
+  const cancelJob = useMutation({
+    mutationFn: () => api(`/api/v1/directed-search/jobs/${jobId}/cancel`, { method: "POST" }),
+    onSuccess: () => {
+      toast.info("已取消当前定向搜索任务");
+      client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
+      client.invalidateQueries({ queryKey: ["directed-search-history"] });
+    },
+    onError: (error) => toast.error("取消任务失败", (error as Error).message),
   });
   const selectMedia = useMutation({
     mutationFn: (candidate: Record<string, unknown>) => api(`/api/v1/directed-search/jobs/${jobId}/select-media`, { method: "POST", body: JSON.stringify({ tmdb_id: String(candidate.id), media_type: isMediaType(candidate.media_type) ? candidate.media_type : null }) }),
-    onSuccess: () => { setNotice(null); client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); },
-    onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }),
+    onSuccess: () => { client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }); },
+    onError: (error) => toast.error("选择条目失败", (error as Error).message),
   });
-  const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }) });
+  const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => toast.error("精确探测失败", (error as Error).message) });
   const loadPreview = useMutation({
     mutationFn: (resultIds: string[]) => {
       const targetJobId = jobId!;
       return api<Preview>(`/api/v1/directed-search/jobs/${targetJobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_ids: resultIds }) }).then((data) => ({ jobId: targetJobId, data, resultIds }));
     },
     onSuccess: (next) => { if (next.jobId === jobId) setPreview(next); },
-    onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }),
+    onError: (error) => toast.error("读取变更预览失败", (error as Error).message),
   });
   const apply = useMutation({
     mutationFn: () => api<Application>(`/api/v1/directed-search/jobs/${preview!.jobId}/apply`, { method: "POST", body: JSON.stringify({ result_ids: preview?.resultIds, confirmation_token: preview?.data.confirmation_token }) }),
-    onMutate: () => setApplyToast({ tone: "loading", title: "正在提交应用任务", detail: "正在保存已确认的资源选择。" }),
+    onMutate: () => toast.show({ id: "ds-apply", tone: "loading", title: "正在提交应用任务", detail: "正在保存已确认的资源选择。" }),
     onSuccess: (data) => {
       setPreview(null);
       setSubmittedApplicationId(data.id);
-      setApplyToast({ tone: "loading", title: applicationStatusLabels[data.status], detail: data.phase_label });
+      toast.show({ id: "ds-apply", tone: "loading", title: applicationStatusLabels[data.status], detail: data.phase_label });
       client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
       client.invalidateQueries({ queryKey: ["directed-search-history"] });
     },
     onError: (error) => {
-      const message = (error as Error).message;
-      setNotice({ tone: "danger", text: message });
-      setApplyToast({ tone: "danger", title: "应用任务未提交", detail: message });
+      toast.show({ id: "ds-apply", tone: "danger", title: "应用任务未提交", detail: (error as Error).message });
     },
   });
   const retryApply = useMutation({
     mutationFn: () => api<Application>(`/api/v1/directed-search/applications/${job.data?.application?.id}/retry`, { method: "POST" }),
     onSuccess: (data) => {
       setSubmittedApplicationId(data.id);
+      toast.info("已重新提交应用任务");
       client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
     },
-    onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }),
+    onError: (error) => toast.error("重试失败", (error as Error).message),
   });
   const cancelApply = useMutation({
     mutationFn: () => api<Application>(`/api/v1/directed-search/applications/${job.data?.application?.id}/cancel`, { method: "POST" }),
     onSuccess: () => {
       setSubmittedApplicationId(null);
-      setApplyToast(null);
+      toast.dismiss("ds-apply");
       client.invalidateQueries({ queryKey: ["directed-search-job", jobId] });
       client.invalidateQueries({ queryKey: ["directed-search-history"] });
-      setNotice({ tone: "success", text: "已放弃未发布的应用，可以选择其他资源。已转存的缓存会在安全清理时处理。" });
+      toast.success("已放弃未发布的应用", "可以重新选择其他资源；已转存缓存会在安全清理时处理。");
     },
-    onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }),
+    onError: (error) => toast.error("放弃应用失败", (error as Error).message),
   });
   const applicationPending = Boolean(job.data?.application && !["success", "cancelled"].includes(job.data.application.status));
-  const clearHistory = useMutation({ mutationFn: () => api<{ deleted: number; active_retained: number }>("/api/v1/directed-search/jobs/history", { method: "DELETE" }), onSuccess: (data) => { setConfirmClearHistory(false); setHistoryOpen(false); if (job.data && terminalStatuses.has(job.data.status) && !applicationPending) setJobId(null); setNotice({ tone: "success", text: `已清除 ${data.deleted} 条搜索记录${data.active_retained ? `，保留 ${data.active_retained} 个执行中任务` : ""}。` }); client.invalidateQueries({ queryKey: ["directed-search-history"] }); }, onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }) });
-  const healthCheck = useMutation({ mutationFn: (deep: boolean) => api<HealthDetail>(`/api/v1/catalog/files/${selectedEpisode?.current_file?.id}/health-check?deep=${deep}`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] }), onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }) });
-  const addWatch = useMutation({ mutationFn: () => api("/api/v1/watchlist", { method: "POST", body: JSON.stringify({ tmdb_id: job.data!.tmdb_id, media_type: job.data!.media_type }) }), onSuccess: () => { setNotice({ tone: "success", text: "已加入持续找资源清单，后台会按计划继续补搜。" }); client.invalidateQueries({ queryKey: ["watchlist"] }); }, onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }) });
+  const clearHistory = useMutation({ mutationFn: () => api<{ deleted: number; active_retained: number }>("/api/v1/directed-search/jobs/history", { method: "DELETE" }), onSuccess: (data) => { setConfirmClearHistory(false); setHistoryOpen(false); if (job.data && terminalStatuses.has(job.data.status) && !applicationPending) setJobId(null); toast.success(`已清除 ${data.deleted} 条搜索记录`, data.active_retained ? `保留 ${data.active_retained} 个执行中任务。` : undefined); client.invalidateQueries({ queryKey: ["directed-search-history"] }); }, onError: (error) => toast.error("清除记录失败", (error as Error).message) });
+  const healthCheck = useMutation({ mutationFn: (deep: boolean) => api<HealthDetail>(`/api/v1/catalog/files/${selectedEpisode?.current_file?.id}/health-check?deep=${deep}`, { method: "POST", timeoutMs: deep ? 300_000 : 30_000 }), onSuccess: () => { toast.success("检查已完成"); client.invalidateQueries({ queryKey: ["directed-search-episodes", selectedItemId] }); }, onError: (error) => toast.error("检查失败", (error as Error).message) });
+  const addWatch = useMutation({ mutationFn: () => api("/api/v1/watchlist", { method: "POST", body: JSON.stringify({ tmdb_id: job.data!.tmdb_id, media_type: job.data!.media_type }) }), onSuccess: () => { toast.success("已加入持续找资源清单", "后台会按计划继续补搜。"); client.invalidateQueries({ queryKey: ["watchlist"] }); client.invalidateQueries({ queryKey: ["global-summary"] }); }, onError: (error) => toast.error("加入关注失败", (error as Error).message) });
 
   useEffect(() => {
     addWatch.reset();
     setPreview(null);
-    setApplyToast(null);
     setSubmittedApplicationId(null);
   }, [jobId]);
 
@@ -193,7 +219,8 @@ export default function DirectedSearchPage() {
     const done = current.status === "success" || current.status === "cancelled";
     const failed = current.status === "failed";
     const partial = current.status === "partial";
-    setApplyToast({
+    toast.show({
+      id: "ds-apply",
       tone: done ? "success" : failed ? "danger" : "loading",
       title: applicationStatusLabels[current.status],
       detail: current.error || current.phase_label,
@@ -205,7 +232,7 @@ export default function DirectedSearchPage() {
     } else if (partial) {
       client.invalidateQueries({ queryKey: ["directed-search-history"] });
     }
-  }, [job.data?.application, submittedApplicationId, selectedItemId, client]);
+  }, [job.data?.application, submittedApplicationId, selectedItemId, client, toast]);
 
   useEffect(() => {
     if (!historyOpen) return;
@@ -225,12 +252,6 @@ export default function DirectedSearchPage() {
     };
   }, [historyOpen]);
 
-  useEffect(() => {
-    if (!applyToast || applyToast.tone === "loading") return;
-    const timeout = window.setTimeout(() => setApplyToast(null), applyToast.tone === "success" ? 5000 : 8000);
-    return () => window.clearTimeout(timeout);
-  }, [applyToast]);
-
   const submit = (event: FormEvent) => { event.preventDefault(); if (!title.trim() || (scope === "episode" && !selectedEpisodeId)) return; create.mutate(); };
 
   return (
@@ -239,56 +260,13 @@ export default function DirectedSearchPage() {
         title="定向搜索"
         desc="手动查找缺失影片或更高清的替代资源。搜索和精确探测不会转存文件，也不会直接修改媒体库。"
       />
-      {applyToast && (
-        <div className="pointer-events-none fixed inset-x-4 top-4 z-[70] flex justify-center sm:justify-end" aria-live="assertive">
-          <div
-            role={applyToast.tone === "danger" ? "alert" : "status"}
-            className={`pointer-events-auto flex w-full max-w-md items-start gap-3 rounded-card border bg-surface p-4 shadow-popover ${
-              applyToast.tone === "success"
-                ? "border-positive/25"
-                : applyToast.tone === "danger"
-                  ? "border-critical/25"
-                  : "border-accent-line"
-            }`}
-          >
-            <span className={`mt-0.5 grid size-8 shrink-0 place-items-center rounded-full ${
-              applyToast.tone === "success"
-                ? "bg-positive-soft text-positive"
-                : applyToast.tone === "danger"
-                  ? "bg-critical-soft text-critical"
-                  : "bg-accent-soft text-accent"
-            }`}>
-              {applyToast.tone === "loading" ? <SpinnerIcon className="size-4" /> : applyToast.tone === "success" ? <CheckCircleIcon className="size-4" /> : <AlertCircleIcon className="size-4" />}
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="text-sm font-semibold text-ink">{applyToast.title}</div>
-              <p className="mt-1 text-xs leading-5 text-ink-soft">{applyToast.detail}</p>
-            </div>
-            {applyToast.tone !== "loading" && (
-              <button
-                type="button"
-                className="sw-focus -mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-field text-ink-faint hover:bg-fill hover:text-ink"
-                aria-label="关闭提示"
-                onClick={() => setApplyToast(null)}
-              >
-                <CloseIcon className="size-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-      {notice && (
-        <div className="mb-5">
-          <Alert tone={notice.tone}>{notice.text}</Alert>
-        </div>
-      )}
 
       <Card
         className="!overflow-visible"
         title="搜索条件"
         icon={<CrosshairIcon className="size-[1.05rem]" />}
         desc={scope === "episode" ? "从媒体库选择具体一集，只验证并替换这一集" : "影片类型自动识别；库中已有条目自动升级，没有的新增入库"}
-        action={<Segmented value={scope} onChange={(value) => { setScope(value); setSelectedItemId(""); setSelectedEpisodeId(""); setNotice(null); }} label="搜索范围" options={[{ value: "item", label: "整部资源" }, { value: "episode", label: "指定单集" }]} />}
+        action={<Segmented value={scope} onChange={(value) => { setScope(value); setSelectedItemId(""); setSelectedEpisodeId(""); }} label="搜索范围" options={[{ value: "item", label: "整部资源" }, { value: "episode", label: "指定单集" }]} />}
       >
         <form onSubmit={submit} className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           <Field label={scope === "episode" ? "搜索媒体库剧名" : "标题"} htmlFor="ds-title" className={scope === "episode" ? "" : "xl:col-span-2"}>
@@ -312,7 +290,7 @@ export default function DirectedSearchPage() {
               </div>
 
               {historyOpen && (
-                <div id="directed-search-history" role="listbox" aria-label="搜索历史" className="absolute inset-x-0 top-full z-30 mt-2 overflow-hidden rounded-card border border-line bg-surface shadow-popover">
+                <div id="directed-search-history" role="listbox" aria-label="搜索历史" className="absolute inset-x-0 top-full z-30 mt-2 overflow-hidden rounded-card border border-line bg-surface shadow-pop">
                   <div className="flex items-center justify-between gap-3 border-b border-line px-3.5 py-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
@@ -351,7 +329,6 @@ export default function DirectedSearchPage() {
                           setSelectedEpisodeId("");
                           setJobId(row.id);
                           setHistoryOpen(false);
-                          setNotice(null);
                         }}
                       >
                         <StatusDot tone={row.status === "failed" ? "danger" : row.status === "success" ? "success" : row.status === "expired" || row.status === "cancelled" ? "default" : ["partial", "interrupted"].includes(row.status) ? "warning" : "info"} pulse={["queued", "running"].includes(row.status)} className="mt-1" />
@@ -360,7 +337,7 @@ export default function DirectedSearchPage() {
                             <span className="truncate text-xs font-medium text-ink">{row.title}</span>
                             {row.scope === "episode" && <Badge tone="warning">单集</Badge>}
                           </span>
-                          <span className="mt-1 block text-2xs text-ink-faint">{row.application ? applicationStatusLabels[row.application.status] : statusLabels[row.status] || row.status} · {new Date(row.created_at).toLocaleString("zh-CN", { hour12: false })}</span>
+                          <span className="mt-1 block text-2xs text-ink-faint">{row.application ? applicationStatusLabels[row.application.status] : statusLabels[row.status] || row.status} · {formatDateTime(row.created_at)}</span>
                         </span>
                       </button>
                     )) : (
@@ -462,9 +439,23 @@ export default function DirectedSearchPage() {
                   </div>
                 </div>
               </div>
-              <Badge tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : ["partial", "interrupted"].includes(job.data.status) ? "warning" : "info"} dot>
-                {statusLabels[job.data.status] || job.data.status}
-              </Badge>
+              <div className="flex items-center gap-2">
+                {["queued", "running"].includes(job.data.status) && !applicationPending && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={cancelJob.isPending}
+                    disabled={cancelJob.isPending}
+                    onClick={() => cancelJob.mutate()}
+                  >
+                    <StopIcon className="size-3.5" />
+                    取消搜索
+                  </Button>
+                )}
+                <Badge tone={job.data.status === "failed" ? "danger" : job.data.status === "success" ? "success" : ["partial", "interrupted"].includes(job.data.status) ? "warning" : "info"} dot>
+                  {statusLabels[job.data.status] || job.data.status}
+                </Badge>
+              </div>
             </div>
             {job.data.total > 0 && (
               <div className="mt-4">

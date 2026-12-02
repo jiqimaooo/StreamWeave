@@ -1,19 +1,23 @@
 import type React from "react";
 import { useEffect, useState } from "react";
-import { setToken } from "../lib/api";
-import { Link, usePathname } from "../lib/router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, logoutSession } from "../lib/api";
+import { Link, navigate, usePathname } from "../lib/router";
 import { useTheme, type ThemeMode } from "../lib/theme";
-import { IconButton, Segmented } from "./ui";
+import { ChangePasswordModal } from "./ChangePasswordModal";
+import { Badge, IconButton, Segmented, StatusDot } from "./ui";
 import LogsDrawer from "./LogsDrawer";
 import {
+  AlertTriangleIcon,
   BrandMark,
   ChevronRightIcon,
+  ClockIcon,
   CloseIcon,
   CrosshairIcon,
-  GaugeIcon,
   FilmIcon,
+  GaugeIcon,
   InboxIcon,
-  ClockIcon,
+  KeyIcon,
   LogoutIcon,
   MenuIcon,
   MonitorIcon,
@@ -29,6 +33,27 @@ type NavItem = {
   label: string;
   hint: string;
   icon: React.ComponentType<{ className?: string }>;
+};
+
+export type GlobalSummary = {
+  open_incidents_count: number;
+  quark_cookie_expired: boolean;
+  watchlist_waiting_count: number;
+  active_tasks: Array<{
+    key: string;
+    label: string;
+    status: string;
+    phase?: string;
+    completed: number;
+    total: number;
+  }>;
+  worker: { ok: boolean; message: string; age_seconds: number | null };
+  quark_adapter_mode: string;
+};
+
+type MeResponse = {
+  username: string;
+  is_active: boolean;
 };
 
 const navGroups: Array<{ label: string; items: NavItem[] }> = [
@@ -67,11 +92,29 @@ const themeOptions: Array<{ value: ThemeMode; label: React.ReactNode; title: str
 ];
 
 export default function Layout({ children }: { children: React.ReactNode }) {
+  const client = useQueryClient();
   const pathname = usePathname().replace(/\/+$/, "") || "/";
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const { mode, setMode } = useTheme();
   const current = pageMeta.find((item) => item.to === pathname);
+
+  const meQuery = useQuery({
+    queryKey: ["auth-me"],
+    queryFn: () => api<MeResponse>("/api/v1/auth/me"),
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+
+  const summaryQuery = useQuery({
+    queryKey: ["global-summary"],
+    queryFn: () => api<GlobalSummary>("/api/v1/dashboard/summary"),
+    refetchInterval: (q) => ((q.state.data?.active_tasks.length ?? 0) > 0 ? 5000 : 25000),
+    staleTime: 4000,
+  });
+
+  const summary = summaryQuery.data;
 
   /* 切换页面后收起移动端抽屉 */
   useEffect(() => setDrawerOpen(false), [pathname]);
@@ -90,9 +133,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     };
   }, [drawerOpen]);
 
-  const logout = () => {
-    setToken(null);
-    window.location.href = "/login";
+  const logout = async () => {
+    await logoutSession();
+    client.clear();
+    navigate("/login", true);
   };
 
   return (
@@ -109,8 +153,11 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       <Sidebar
         pathname={pathname}
         open={drawerOpen}
+        username={meQuery.data?.username}
+        summary={summary}
         onClose={() => setDrawerOpen(false)}
-        onLogout={logout}
+        onOpenPassword={() => setPasswordModalOpen(true)}
+        onLogout={() => void logout()}
       />
 
       <div className="lg:pl-sidebar">
@@ -131,7 +178,44 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             )}
           </nav>
 
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
+            {/* 全局态势指示器：在任意页面都能第一时间看到关键异常或运行中任务 */}
+            {summary && !summary.worker?.ok && (
+              <button
+                type="button"
+                onClick={() => navigate("/")}
+                className="sw-focus hidden items-center gap-1.5 rounded-full border border-critical-line bg-critical-soft px-2.5 py-1 text-2xs font-medium text-critical-ink transition hover:opacity-85 sm:inline-flex"
+                title={summary.worker?.message || "后台 Worker 离线"}
+              >
+                <StatusDot tone="danger" />
+                Worker 离线
+              </button>
+            )}
+            {summary?.quark_cookie_expired && (
+              <button
+                type="button"
+                onClick={() => navigate("/settings")}
+                className="sw-focus inline-flex items-center gap-1.5 rounded-full border border-caution-line bg-caution-soft px-2.5 py-1 text-2xs font-medium text-caution-ink transition hover:opacity-85"
+                title="夸克账号凭据已过期，点击前往系统设置重新扫码登录"
+              >
+                <AlertTriangleIcon className="size-3.5" />
+                <span className="hidden sm:inline">夸克凭据过期</span>
+              </button>
+            )}
+            {summary && summary.active_tasks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => navigate("/")}
+                className="sw-focus hidden items-center gap-1.5 rounded-full border border-accent-line bg-accent-soft px-2.5 py-1 text-2xs font-medium text-accent-ink transition hover:opacity-85 md:inline-flex"
+                title={summary.active_tasks.map((t) => `${t.label}：${t.phase || t.status}`).join("；")}
+              >
+                <StatusDot tone="info" pulse />
+                {summary.active_tasks.length === 1
+                  ? `${summary.active_tasks[0].label}进行中`
+                  : `${summary.active_tasks.length} 项任务运行中`}
+              </button>
+            )}
+
             <Segmented
               value={mode}
               options={themeOptions}
@@ -155,6 +239,12 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       </div>
 
       {logsOpen && <LogsDrawer onClose={() => setLogsOpen(false)} />}
+      {passwordModalOpen && (
+        <ChangePasswordModal
+          username={meQuery.data?.username || "admin"}
+          onClose={() => setPasswordModalOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -162,12 +252,18 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 function Sidebar({
   pathname,
   open,
+  username,
+  summary,
   onClose,
+  onOpenPassword,
   onLogout,
 }: {
   pathname: string;
   open: boolean;
+  username?: string;
+  summary?: GlobalSummary;
   onClose: () => void;
+  onOpenPassword: () => void;
   onLogout: () => void;
 }) {
   return (
@@ -202,6 +298,14 @@ function Sidebar({
               {group.items.map((item) => {
                 const Icon = item.icon;
                 const active = pathname === item.to;
+                const incidentBadge =
+                  item.to === "/incidents" && summary && summary.open_incidents_count > 0
+                    ? summary.open_incidents_count
+                    : 0;
+                const watchlistBadge =
+                  item.to === "/watchlist" && summary && summary.watchlist_waiting_count > 0
+                    ? summary.watchlist_waiting_count
+                    : 0;
                 return (
                   <Link
                     key={item.to}
@@ -210,7 +314,17 @@ function Sidebar({
                     className={`sw-nav-item ${active ? "is-active" : ""}`}
                   >
                     <Icon className={`size-4 shrink-0 ${active ? "text-accent" : "text-ink-faint"}`} />
-                    <span className="truncate">{item.label}</span>
+                    <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                    {incidentBadge > 0 && (
+                      <Badge tone="danger" className="sw-num px-1.5 py-0 text-3xs">
+                        {incidentBadge > 99 ? "99+" : incidentBadge}
+                      </Badge>
+                    )}
+                    {watchlistBadge > 0 && (
+                      <Badge tone="default" className="sw-num px-1.5 py-0 text-3xs">
+                        {watchlistBadge > 99 ? "99+" : watchlistBadge}
+                      </Badge>
+                    )}
                   </Link>
                 );
               })}
@@ -219,7 +333,20 @@ function Sidebar({
         ))}
       </nav>
 
-      <div className="shrink-0 border-t border-line p-3">
+      <div className="shrink-0 space-y-1 border-t border-line p-3">
+        {username && (
+          <div className="mb-1 flex items-center justify-between gap-2 rounded-field bg-fill/70 px-2.5 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-ink">{username}</div>
+              <div className="truncate text-3xs text-ink-faint">
+                {summary?.quark_adapter_mode === "mock" ? "沙盒 mock 模式" : "管理员"}
+              </div>
+            </div>
+            <IconButton label="修改管理员密码" size="sm" onClick={onOpenPassword}>
+              <KeyIcon className="size-3.5" />
+            </IconButton>
+          </div>
+        )}
         <button
           type="button"
           onClick={onLogout}

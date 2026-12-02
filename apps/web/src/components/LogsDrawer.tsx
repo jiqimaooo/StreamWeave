@@ -5,6 +5,7 @@
 import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
+import { formatShortTime } from "../lib/format";
 import { navigate } from "../lib/router";
 import {
   Alert,
@@ -129,7 +130,7 @@ export default function LogsDrawer({ onClose }: { onClose: () => void }) {
                           {row.message}
                         </span>
                         <span className="sw-num mt-0.5 block text-2xs text-ink-faint">
-                          {formatTime(row.created_at)} · {row.module}
+                          {formatShortTime(row.created_at, { withSeconds: true })} · {row.module}
                           {row.task_key ? ` · ${row.task_key}` : ""}
                         </span>
                       </span>
@@ -184,16 +185,4 @@ function LevelDot({ level }: { level: string }) {
 function LevelBadge({ level }: { level: string }) {
   const tone: Tone = level === "error" ? "danger" : level === "warning" ? "warning" : "info";
   return <Badge tone={tone}>{level}</Badge>;
-}
-
-function formatTime(value: string) {
-  return new Date(value).toLocaleString("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    hour12: false,
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
 }

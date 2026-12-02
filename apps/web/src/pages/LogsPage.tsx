@@ -1,6 +1,8 @@
-import { useState } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { FormEvent, useEffect, useState } from "react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
+import { formatDateTime } from "../lib/format";
+import { navigate, useLocationSearch } from "../lib/router";
 import {
   Alert,
   Badge,
@@ -25,24 +27,88 @@ import {
   ScrollTextIcon,
   SearchIcon,
 } from "../components/icons";
+import { useToast } from "../components/Toast";
 
-type EventRow = { id: string; level: string; module: string; event_type: string; task_key?: string; message: string; detail?: string; created_at: string };
+type EventRow = {
+  id: string;
+  level: string;
+  module: string;
+  event_type: string;
+  task_key?: string;
+  message: string;
+  detail?: string;
+  created_at: string;
+};
 type EventPage = { items: EventRow[]; next_cursor?: { cursor_time: string; cursor_id: string } };
-type Filters = { level: string; module: string; task_key: string; keyword: string; date_from: string; date_to: string };
-const emptyFilters: Filters = { level: "", module: "", task_key: "", keyword: "", date_from: "", date_to: "" };
+type FacetsResponse = {
+  modules: string[];
+  tasks: Array<{ key: string; label: string }>;
+};
+type Filters = {
+  level: string;
+  module: string;
+  task_key: string;
+  keyword: string;
+  date_from: string;
+  date_to: string;
+};
+const emptyFilters: Filters = {
+  level: "",
+  module: "",
+  task_key: "",
+  keyword: "",
+  date_from: "",
+  date_to: "",
+};
+
+function readFiltersFromSearch(search: string): Filters {
+  const params = new URLSearchParams(search);
+  return {
+    level: params.get("level") || "",
+    module: params.get("module") || "",
+    task_key: params.get("task_key") || "",
+    keyword: params.get("keyword") || "",
+    date_from: params.get("date_from") || "",
+    date_to: params.get("date_to") || "",
+  };
+}
 
 export default function LogsPage() {
-  const [draft, setDraft] = useState<Filters>(emptyFilters);
-  const [filters, setFilters] = useState<Filters>(emptyFilters);
-  const [autoRefresh, setAutoRefresh] = useState(true);
+  const toast = useToast();
+  const locationSearch = useLocationSearch();
+  const [draft, setDraft] = useState<Filters>(() => readFiltersFromSearch(window.location.search));
+  const [filters, setFilters] = useState<Filters>(() => readFiltersFromSearch(window.location.search));
+  const [autoRefresh, setAutoRefresh] = useState(() => !readFiltersFromSearch(window.location.search).keyword);
   const [selected, setSelected] = useState<EventRow | null>(null);
+
+  useEffect(() => {
+    const parsed = readFiltersFromSearch(locationSearch);
+    setDraft(parsed);
+    setFilters(parsed);
+    if (parsed.keyword || parsed.date_from || parsed.date_to) {
+      setAutoRefresh(false);
+    }
+  }, [locationSearch]);
+
+  const facets = useQuery({
+    queryKey: ["system-event-facets"],
+    queryFn: () => api<FacetsResponse>("/api/v1/system/events/facets"),
+    staleTime: 60_000,
+  });
+
   const query = useInfiniteQuery({
     queryKey: ["system-events", filters],
     initialPageParam: undefined as EventPage["next_cursor"],
     queryFn: ({ pageParam }) => {
       const params = new URLSearchParams({ limit: "100" });
-      Object.entries(filters).forEach(([key, value]) => value && params.set(key, key.startsWith("date_") ? toBeijingIso(value) : value));
-      if (pageParam) { params.set("cursor_time", pageParam.cursor_time); params.set("cursor_id", pageParam.cursor_id); }
+      Object.entries(filters).forEach(([key, value]) => {
+        if (!value) return;
+        params.set(key, key.startsWith("date_") ? toLocalIso(value) : value);
+      });
+      if (pageParam) {
+        params.set("cursor_time", pageParam.cursor_time);
+        params.set("cursor_id", pageParam.cursor_id);
+      }
       return api<EventPage>(`/api/v1/system/events?${params}`);
     },
     getNextPageParam: (last) => last.next_cursor,
@@ -50,32 +116,84 @@ export default function LogsPage() {
   });
   const rows = query.data?.pages.flatMap((page) => page.items) || [];
 
-  const apply = () => { setFilters(draft); setAutoRefresh(true); };
-  const reset = () => { setDraft(emptyFilters); setFilters(emptyFilters); setAutoRefresh(true); };
+  const syncFiltersToUrl = (next: Filters) => {
+    const params = new URLSearchParams();
+    Object.entries(next).forEach(([k, v]) => {
+      if (v) params.set(k, v);
+    });
+    const qs = params.toString();
+    navigate(qs ? `/logs?${qs}` : "/logs", true);
+  };
+
+  const apply = (event?: FormEvent) => {
+    event?.preventDefault();
+    setFilters(draft);
+    syncFiltersToUrl(draft);
+    /* 当用户输入关键词或历史时间区间时，自动暂停 8 秒高频轮询，减轻数据库全表扫描压力 */
+    setAutoRefresh(!(draft.keyword || draft.date_from || draft.date_to));
+  };
+
+  const reset = () => {
+    setDraft(emptyFilters);
+    setFilters(emptyFilters);
+    syncFiltersToUrl(emptyFilters);
+    setAutoRefresh(true);
+  };
+
+  const exportLogs = () => {
+    if (!rows.length) return;
+    const text = rows
+      .map(
+        (r) =>
+          `[${formatDateTime(r.created_at, { withSeconds: true })}] [${r.level.toUpperCase()}] [${r.module}${
+            r.task_key ? `/${r.task_key}` : ""
+          }] ${r.event_type}: ${r.message}${r.detail ? `\n  detail: ${r.detail}` : ""}`,
+      )
+      .join("\n");
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `streamweave-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast.success(`已导出当前 ${rows.length} 条日志`);
+  };
+
   const activeFilterCount = Object.values(filters).filter(Boolean).length;
+  const moduleOptions = facets.data?.modules || [];
+  const taskOptions = facets.data?.tasks || [];
 
   return (
     <div>
       <PageHeader
         title="系统日志"
-        desc="任务、配置、播放异常和服务事件"
+        desc="任务、配置、播放异常和服务事件；支持 URL 书签筛选与日志导出"
         action={
-          <span className="inline-flex items-center gap-2.5 rounded-full border border-line bg-surface px-3 py-1.5 shadow-card">
-            <span className="inline-flex items-center gap-1.5 text-xs text-ink-soft">
-              <StatusDot tone={autoRefresh ? "success" : "default"} pulse={autoRefresh} />
-              自动刷新
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" disabled={!rows.length} onClick={exportLogs}>
+              <ArrowDownIcon className="size-3.5" />
+              导出日志
+            </Button>
+            <span className="inline-flex items-center gap-2.5 rounded-full border border-line bg-surface px-3 py-1.5 shadow-card">
+              <span className="inline-flex items-center gap-1.5 text-xs text-ink-soft">
+                <StatusDot tone={autoRefresh ? "success" : "default"} pulse={autoRefresh} />
+                自动刷新
+              </span>
+              <Switch
+                checked={autoRefresh}
+                label="自动刷新日志"
+                onChange={() => setAutoRefresh((value) => !value)}
+              />
             </span>
-            <Switch
-              checked={autoRefresh}
-              label="自动刷新日志"
-              onChange={() => setAutoRefresh((value) => !value)}
-            />
-          </span>
+          </div>
         }
       />
 
       <section className="sw-card overflow-hidden">
-        <div className="border-b border-line px-4 py-3.5 sm:px-5">
+        <form onSubmit={apply} className="border-b border-line px-4 py-3.5 sm:px-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <IconChip size="sm">
@@ -84,16 +202,18 @@ export default function LogsPage() {
               <div>
                 <h2 className="text-sm font-semibold text-ink">筛选条件</h2>
                 <p className="text-2xs text-ink-faint">
-                  {activeFilterCount ? `已应用 ${activeFilterCount} 项筛选` : "未设置筛选，展示最新事件"}
+                  {activeFilterCount
+                    ? `已应用 ${activeFilterCount} 项筛选（按回车或点击筛选生效）`
+                    : "未设置筛选，展示最新事件"}
                 </p>
               </div>
             </div>
             <div className="flex gap-2">
-              <Button size="sm" onClick={apply}>
+              <Button type="submit" size="sm">
                 <FilterIcon className="size-3.5" />
                 筛选
               </Button>
-              <Button variant="secondary" size="sm" onClick={reset}>
+              <Button type="button" variant="secondary" size="sm" onClick={reset}>
                 <RefreshIcon className="size-3.5" />
                 重置
               </Button>
@@ -109,28 +229,46 @@ export default function LogsPage() {
                 className={fieldClass}
               >
                 <option value="">全部级别</option>
-                {["info", "warning", "error"].map((option) => (
-                  <option key={option} value={option}>{option}</option>
-                ))}
+                <option value="info">info（信息）</option>
+                <option value="warning">warning（警告）</option>
+                <option value="error">error（错误）</option>
               </select>
             </Field>
             <Field label="模块" htmlFor="log-module">
-              <input
+              <select
                 id="log-module"
                 value={draft.module}
                 onChange={(event) => setDraft({ ...draft, module: event.target.value })}
-                placeholder="例如 worker"
                 className={fieldClass}
-              />
+              >
+                <option value="">全部模块</option>
+                {draft.module && !moduleOptions.includes(draft.module) && (
+                  <option value={draft.module}>{draft.module}</option>
+                )}
+                {moduleOptions.map((mod) => (
+                  <option key={mod} value={mod}>
+                    {mod}
+                  </option>
+                ))}
+              </select>
             </Field>
             <Field label="任务标识" htmlFor="log-task">
-              <input
+              <select
                 id="log-task"
                 value={draft.task_key}
                 onChange={(event) => setDraft({ ...draft, task_key: event.target.value })}
-                placeholder="例如 catalog_supplement"
                 className={fieldClass}
-              />
+              >
+                <option value="">全部任务</option>
+                {draft.task_key && !taskOptions.some((t) => t.key === draft.task_key) && (
+                  <option value={draft.task_key}>{draft.task_key}</option>
+                )}
+                {taskOptions.map((t) => (
+                  <option key={t.key} value={t.key}>
+                    {t.label} ({t.key})
+                  </option>
+                ))}
+              </select>
             </Field>
             <Field label="关键词" htmlFor="log-keyword">
               <div className="relative">
@@ -139,12 +277,12 @@ export default function LogsPage() {
                   id="log-keyword"
                   value={draft.keyword}
                   onChange={(event) => setDraft({ ...draft, keyword: event.target.value })}
-                  placeholder="搜索消息"
+                  placeholder="搜索消息或详情"
                   className={`${fieldClass} pl-9`}
                 />
               </div>
             </Field>
-            <Field label="开始时间（北京时间）" htmlFor="log-from">
+            <Field label="开始时间" htmlFor="log-from">
               <input
                 id="log-from"
                 type="datetime-local"
@@ -153,7 +291,7 @@ export default function LogsPage() {
                 className={`${fieldClass} sw-num`}
               />
             </Field>
-            <Field label="结束时间（北京时间）" htmlFor="log-to">
+            <Field label="结束时间" htmlFor="log-to">
               <input
                 id="log-to"
                 type="datetime-local"
@@ -163,7 +301,7 @@ export default function LogsPage() {
               />
             </Field>
           </div>
-        </div>
+        </form>
 
         <div className="overflow-auto" style={{ height: "min(64vh, 680px)", minHeight: 360 }}>
           <table className="sw-table min-w-[56rem]">
@@ -184,11 +322,15 @@ export default function LogsPage() {
                   className="cursor-pointer hover:bg-fill/70"
                 >
                   <td className="sw-num whitespace-nowrap pl-4 text-xs text-ink-faint">
-                    {new Date(row.created_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
+                    {formatDateTime(row.created_at, { withSeconds: true })}
                   </td>
-                  <td><Level level={row.level} /></td>
+                  <td>
+                    <Level level={row.level} />
+                  </td>
                   <td className="whitespace-nowrap text-xs">{row.module}</td>
-                  <td className="whitespace-nowrap font-mono text-2xs text-ink-faint">{row.event_type}</td>
+                  <td className="whitespace-nowrap font-mono text-2xs text-ink-faint">
+                    {row.event_type}
+                  </td>
                   <td className="max-w-lg truncate pr-4 text-ink">{row.message}</td>
                 </tr>
               ))}
@@ -224,7 +366,10 @@ export default function LogsPage() {
               size="sm"
               disabled={query.isFetchingNextPage}
               loading={query.isFetchingNextPage}
-              onClick={() => { setAutoRefresh(false); query.fetchNextPage(); }}
+              onClick={() => {
+                setAutoRefresh(false);
+                query.fetchNextPage();
+              }}
             >
               {!query.isFetchingNextPage && <ArrowDownIcon className="size-3.5" />}
               {query.isFetchingNextPage ? "加载中…" : "加载更早日志"}
@@ -245,24 +390,52 @@ export default function LogsPage() {
 }
 
 function Detail({ event, onClose }: { event: EventRow; onClose: () => void }) {
+  const toast = useToast();
+
+  const copyDetail = async () => {
+    const content = JSON.stringify(event, null, 2);
+    try {
+      await navigator.clipboard.writeText(content);
+      toast.success("已复制日志 JSON");
+    } catch {
+      toast.error("复制失败", "当前浏览器上下文不允许访问剪贴板。");
+    }
+  };
+
   return (
-    <Drawer title="日志详情" desc={event.event_type} onClose={onClose}>
+    <Drawer
+      title="日志详情"
+      desc={event.event_type}
+      onClose={onClose}
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="secondary" size="sm" onClick={() => void copyDetail()}>
+            复制 JSON
+          </Button>
+          <Button size="sm" onClick={onClose}>
+            关闭
+          </Button>
+        </div>
+      }
+    >
       <div className="mb-5 flex flex-wrap items-center gap-2">
         <Level level={event.level} />
         <Badge tone="outline">{event.module}</Badge>
         {event.task_key && <Badge tone="accent">{event.task_key}</Badge>}
         <span className="sw-num text-2xs text-ink-faint">
-          {new Date(event.created_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
+          {formatDateTime(event.created_at, { withSeconds: true })}
         </span>
       </div>
 
       <div className="rounded-card border border-line bg-fill/60 p-3.5">
         <div className="text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">消息</div>
-        <p className="mt-1.5 whitespace-pre-wrap break-all text-sm leading-6 text-ink">{event.message}</p>
+        <p className="mt-1.5 whitespace-pre-wrap break-all text-sm leading-6 text-ink">
+          {event.message}
+        </p>
       </div>
 
       <dl className="mt-4 space-y-3.5">
-        <DetailRow label="时间" value={new Date(event.created_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })} mono />
+        <DetailRow label="时间" value={formatDateTime(event.created_at, { withSeconds: true })} mono />
         <DetailRow label="级别" value={event.level} />
         <DetailRow label="模块" value={event.module} />
         <DetailRow label="事件" value={event.event_type} mono />
@@ -291,9 +464,13 @@ function DetailRow({ label, value, mono = false }: { label: string; value: strin
 function Level({ level }: { level: string }) {
   const tone: Tone = level === "error" ? "danger" : level === "warning" ? "warning" : "info";
   const icon =
-    level === "error" ? <AlertCircleIcon className="size-3" />
-      : level === "warning" ? <AlertTriangleIcon className="size-3" />
-        : <InfoIcon className="size-3" />;
+    level === "error" ? (
+      <AlertCircleIcon className="size-3" />
+    ) : level === "warning" ? (
+      <AlertTriangleIcon className="size-3" />
+    ) : (
+      <InfoIcon className="size-3" />
+    );
   return (
     <Badge tone={tone}>
       {icon}
@@ -302,10 +479,6 @@ function Level({ level }: { level: string }) {
   );
 }
 
-/**
- * datetime-local 的值不带时区；日志展示统一使用北京时间，
- * 因此筛选输入也按东八区解释，避免浏览器时区不同导致窗口偏移。
- */
-function toBeijingIso(value: string) {
-  return new Date(`${value}${value.length === 16 ? ":00" : ""}+08:00`).toISOString();
+function toLocalIso(value: string) {
+  return new Date(value).toISOString();
 }

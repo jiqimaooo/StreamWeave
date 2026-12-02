@@ -32,16 +32,64 @@ async def _entry(db, entry_id: str):
 
 
 @router.get("")
-async def list_watchlist(db: DbSession, admin: CurrentAdmin,
-                         limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+async def list_watchlist(
+    db: DbSession,
+    admin: CurrentAdmin,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    status: Literal["all", "waiting", "found", "paused", "stopped"] = "all",
+    query: str = "",
+):
     rows = (await db.execute(select(WatchlistEntry, CatalogTarget).join(
         CatalogTarget, WatchlistEntry.target_id == CatalogTarget.id,
-    ).order_by(WatchlistEntry.created_at.desc(), WatchlistEntry.id).offset(offset).limit(limit))).all()
+    ).order_by(WatchlistEntry.created_at.desc(), WatchlistEntry.id))).all()
+    keyword = query.strip().lower()
+    items = []
+    for entry, target in rows:
+        payload = watchlist_payload(entry, target)
+        if status != "all" and payload["status"] != status:
+            continue
+        if keyword and keyword not in payload["title"].lower() and keyword != str(payload["tmdb_id"]).lower():
+            continue
+        items.append(payload)
+    total = len(items)
+    page = items[offset : offset + limit]
     # Subscriptions are driven continuously by watchlist_maintenance_loop via the
     # manual-run path regardless of internal catalog_supplement's schedule state.
-    return {"items": [watchlist_payload(entry, target) for entry, target in rows],
-            "total": (await db.execute(select(func.count()).select_from(WatchlistEntry))).scalar_one(),
-            "supplement_paused": False}
+    return {"items": page, "total": total, "supplement_paused": False}
+
+
+@router.get("/search-tmdb")
+async def search_tmdb_for_watchlist(
+    settings: AppSettings,
+    admin: CurrentAdmin,
+    query: str = Query(..., min_length=1, max_length=200),
+    media_type: Literal["movie", "tv", "anime"] = "movie",
+):
+    client = TMDBClient(settings)
+    if not client.configured:
+        raise HTTPException(status_code=409, detail="请先在系统设置中配置 TMDB 凭据")
+    tmdb_type = tmdb_media_type(MediaType(media_type))
+    try:
+        raw = await client.search(tmdb_type, query.strip())
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="TMDB 搜索暂时不可用，请稍后重试") from exc
+    candidates = []
+    for row in raw[:12]:
+        date_str = str(row.get("release_date") or row.get("first_air_date") or "")
+        year = int(date_str[:4]) if len(date_str) >= 4 and date_str[:4].isdigit() else None
+        candidates.append(
+            {
+                "tmdb_id": str(row.get("id") or ""),
+                "media_type": media_type,
+                "title": str(row.get("title") or row.get("name") or "未命名"),
+                "original_title": str(row.get("original_title") or row.get("original_name") or "") or None,
+                "year": year,
+                "overview": str(row.get("overview") or "")[:240] or None,
+                "poster_path": row.get("poster_path"),
+            }
+        )
+    return {"items": [c for c in candidates if c["tmdb_id"]]}
 
 
 @router.post("")

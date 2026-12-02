@@ -18,6 +18,8 @@ from internal.db.models import Incident, ItemStatus, MediaFile, MediaItem, Syste
 from internal.security.auth import decrypt_secret, encrypt_secret
 
 CONFIG_KEY = "incident_webhook_config"
+SUPPORTED_CHANNELS = {"webhook", "telegram", "feishu", "wecom"}
+DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 
 
 def _json(value: str | None) -> dict:
@@ -28,14 +30,39 @@ def _json(value: str | None) -> dict:
         return {}
 
 
+def _normalize_config(raw: dict) -> dict:
+    channel = str(raw.get("channel_type") or "webhook").strip().lower()
+    if channel not in SUPPORTED_CHANNELS:
+        channel = "webhook"
+    return {
+        "enabled": bool(raw.get("enabled")),
+        "channel_type": channel,
+        "webhook_url": str(raw.get("webhook_url") or "").strip(),
+        "telegram_bot_token": str(raw.get("telegram_bot_token") or "").strip(),
+        "telegram_chat_id": str(raw.get("telegram_chat_id") or "").strip(),
+        "telegram_api_base": str(raw.get("telegram_api_base") or DEFAULT_TELEGRAM_API_BASE).strip().rstrip("/")
+        or DEFAULT_TELEGRAM_API_BASE,
+        "notify_on_ingest": bool(raw.get("notify_on_ingest")),
+    }
+
+
+def is_notification_configured(config: dict) -> bool:
+    channel = str(config.get("channel_type") or "webhook").lower()
+    if channel == "telegram":
+        return bool(config.get("telegram_bot_token") and config.get("telegram_chat_id"))
+    return bool(config.get("webhook_url"))
+
+
 async def notification_config(session: AsyncSession) -> dict:
     setting = await session.get(SystemSetting, CONFIG_KEY)
     if setting is None or not setting.value:
-        return {"enabled": False, "webhook_url": ""}
+        return _normalize_config({})
     try:
-        return _json(decrypt_secret(setting.value))
+        return _normalize_config(_json(decrypt_secret(setting.value)))
     except Exception:  # Invalid/rotated encryption must not break task monitoring.
-        return {"enabled": False, "webhook_url": "", "configuration_error": True}
+        cfg = _normalize_config({})
+        cfg["configuration_error"] = True
+        return cfg
 
 
 def validate_webhook_url(url: str) -> str:
@@ -53,22 +80,172 @@ def validate_webhook_url(url: str) -> str:
     return url
 
 
-async def save_notification_config(session: AsyncSession, *, enabled: bool, webhook_url: str | None) -> dict:
-    config = await notification_config(session)
-    url = config.get("webhook_url", "") if webhook_url is None else webhook_url.strip()
+async def save_notification_config(
+    session: AsyncSession,
+    *,
+    enabled: bool,
+    webhook_url: str | None = None,
+    channel_type: str | None = None,
+    telegram_bot_token: str | None = None,
+    telegram_chat_id: str | None = None,
+    telegram_api_base: str | None = None,
+    notify_on_ingest: bool | None = None,
+) -> dict:
+    existing = await notification_config(session)
+    channel = (
+        existing.get("channel_type", "webhook")
+        if channel_type is None
+        else channel_type.strip().lower()
+    )
+    if channel not in SUPPORTED_CHANNELS:
+        raise ValueError("不支持的通知渠道类型")
+
+    url = existing.get("webhook_url", "") if webhook_url is None else webhook_url.strip()
     if url:
         url = validate_webhook_url(url)
-    if enabled and not url:
-        raise ValueError("启用通知前请填写 Webhook 地址")
+
+    bot_token = (
+        existing.get("telegram_bot_token", "")
+        if telegram_bot_token is None
+        else telegram_bot_token.strip()
+    )
+    chat_id = (
+        existing.get("telegram_chat_id", "")
+        if telegram_chat_id is None
+        else telegram_chat_id.strip()
+    )
+    tg_base = (
+        existing.get("telegram_api_base", DEFAULT_TELEGRAM_API_BASE)
+        if telegram_api_base is None
+        else (telegram_api_base.strip() or DEFAULT_TELEGRAM_API_BASE)
+    )
+    tg_base = validate_webhook_url(tg_base).rstrip("/")
+    ingest_enabled = (
+        bool(existing.get("notify_on_ingest"))
+        if notify_on_ingest is None
+        else bool(notify_on_ingest)
+    )
+
+    if enabled:
+        if channel == "telegram":
+            if not bot_token or not chat_id:
+                raise ValueError("启用 Telegram 通知前请填写 Bot Token 与 Chat ID")
+        elif not url:
+            raise ValueError("启用通知前请填写 Webhook 地址")
+
     row = await session.get(SystemSetting, CONFIG_KEY)
     if row is None:
         row = SystemSetting(key=CONFIG_KEY)
         session.add(row)
-    config = {"enabled": enabled, "webhook_url": url}
+    config = {
+        "enabled": enabled,
+        "channel_type": channel,
+        "webhook_url": url,
+        "telegram_bot_token": bot_token,
+        "telegram_chat_id": chat_id,
+        "telegram_api_base": tg_base,
+        "notify_on_ingest": ingest_enabled,
+    }
     row.value = encrypt_secret(json.dumps(config, ensure_ascii=False))
     row.is_secret = True
     await session.flush()
     return config
+
+
+def build_channel_request(
+    config: dict,
+    *,
+    event: str,
+    title: str,
+    message: str,
+    severity: str = "info",
+    kind: str = "system",
+    action_path: str | None = None,
+    incident_id: str | None = None,
+    occurrences: int | None = None,
+    idempotency_key: str | None = None,
+) -> tuple[str, dict, dict[str, str]]:
+    """Build (url, json_payload, headers) for the configured notification channel."""
+    channel = str(config.get("channel_type") or "webhook").lower()
+    headers: dict[str, str] = {}
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+
+    icon = "🔴" if severity in {"critical", "error"} else ("🟡" if severity == "warning" else "🟢")
+    plain_text = f"{icon} [StreamWeave] {title}\n{message}"
+
+    if channel == "telegram":
+        base = str(config.get("telegram_api_base") or DEFAULT_TELEGRAM_API_BASE).rstrip("/")
+        token = str(config.get("telegram_bot_token") or "")
+        chat_id = str(config.get("telegram_chat_id") or "")
+        return (
+            f"{base}/bot{token}/sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": plain_text[:4000],
+                "disable_web_page_preview": True,
+            },
+            {},
+        )
+    if channel == "feishu":
+        return (
+            str(config.get("webhook_url") or ""),
+            {"msg_type": "text", "content": {"text": plain_text[:4000]}},
+            headers,
+        )
+    if channel == "wecom":
+        md = f"**{icon} StreamWeave · {title}**\n> {message[:3000]}"
+        return (
+            str(config.get("webhook_url") or ""),
+            {"msg_type": "markdown", "markdown": {"content": md}},
+            headers,
+        )
+    payload: dict = {
+        "event": event,
+        "kind": kind,
+        "severity": severity,
+        "title": title,
+        "message": message,
+        "action_path": action_path,
+    }
+    if incident_id is not None:
+        payload["id"] = incident_id
+    if occurrences is not None:
+        payload["occurrences"] = occurrences
+    return str(config.get("webhook_url") or ""), payload, headers
+
+
+def is_quark_auth_error(error: object) -> bool:
+    """Detect Quark personal-account Cookie expiry / unauthenticated errors."""
+    text = str(error or "").lower()
+    markers = (
+        "http 401",
+        "status 401",
+        "401 unauthorized",
+        "code:31001",
+        '"code":31001',
+        "31001",
+        "need login",
+        "未登录",
+        "登录失效",
+        "cookie 已失效",
+        "cookie无效",
+    )
+    return any(marker in text for marker in markers)
+
+
+async def record_quark_cookie_expired(session: AsyncSession, detail: str) -> Incident:
+    return await record_incident(
+        session,
+        kind="quark_auth",
+        dedup_key="quark:cookie_expired",
+        fingerprint=f"expired:{datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+        title="夸克账号凭据可能已过期",
+        message=f"转存或播放请求返回未登录/认证失败，请前往系统设置重新扫码登录夸克网盘。详情：{redact_text(detail)[:500]}",
+        context={"category": "quark_auth"},
+        action_path="/settings",
+        severity="error",
+    )
 
 
 async def record_incident(
@@ -214,7 +391,7 @@ async def deliver_notifications(session: AsyncSession, *, transport=None, limit:
     after a remote success can resend it; no database can make that HTTP atomic.
     """
     config = await notification_config(session)
-    if not config.get("enabled") or not config.get("webhook_url"):
+    if not config.get("enabled") or not is_notification_configured(config):
         return {"sent": 0, "failed": 0, "enabled": False}
     now = datetime.now(timezone.utc)
     rows = (await session.execute(select(Incident).where(
@@ -226,30 +403,27 @@ async def deliver_notifications(session: AsyncSession, *, transport=None, limit:
         return result
 
     async def _send_one(client: httpx.AsyncClient, row: Incident) -> tuple[Incident, Exception | None]:
-        payload = {
-            "event": "streamweave.incident",
-            "id": row.id,
-            "kind": row.kind,
-            "severity": row.severity,
-            "title": row.title,
-            "message": row.message,
-            "action_path": row.action_path,
-            "occurrences": row.occurrences,
-        }
+        target_url, payload, headers = build_channel_request(
+            config,
+            event="streamweave.incident",
+            incident_id=row.id,
+            kind=row.kind,
+            severity=row.severity,
+            title=row.title,
+            message=row.message,
+            action_path=row.action_path,
+            occurrences=row.occurrences,
+            idempotency_key=f"{row.id}:{row.fingerprint}",
+        )
         try:
-            async with client.stream(
-                "POST",
-                config["webhook_url"],
-                json=payload,
-                headers={"Idempotency-Key": f"{row.id}:{row.fingerprint}"},
-            ) as response:
+            async with client.stream("POST", target_url, json=payload, headers=headers) as response:
                 if not 200 <= response.status_code < 300:
-                    raise ValueError(f"Webhook 返回 HTTP {response.status_code}")
+                    raise ValueError(f"通知接口返回 HTTP {response.status_code}")
             return row, None
         except Exception as exc:
             return row, exc
 
-    async with httpx.AsyncClient(transport=transport, timeout=5.0, follow_redirects=False, trust_env=False) as client:
+    async with httpx.AsyncClient(transport=transport, timeout=8.0, follow_redirects=False, trust_env=False) as client:
         outcomes = await asyncio.gather(*(_send_one(client, row) for row in rows))
     for row, error in outcomes:
         row.notification_attempts += 1
@@ -258,10 +432,108 @@ async def deliver_notifications(session: AsyncSession, *, transport=None, limit:
             row.notification_error, row.next_notification_at = None, None
             result["sent"] += 1
         else:
-            # Exception URLs can carry webhook credentials; never store them.
-            row.notification_error = str(error) if isinstance(error, ValueError) else f"Webhook 请求失败（{type(error).__name__}）"
+            # Exception URLs can carry webhook/bot credentials; never store them.
+            row.notification_error = str(error) if isinstance(error, ValueError) else f"通知请求失败（{type(error).__name__}）"
             row.notification_status = "failed" if row.notification_attempts >= 5 else "retry"
             row.next_notification_at = now + timedelta(minutes=min(60, 2 ** row.notification_attempts))
             result["failed"] += 1
     await session.flush()
     return result
+
+
+async def send_test_notification(
+    session: AsyncSession,
+    *,
+    override_config: dict | None = None,
+    transport=None,
+) -> dict:
+    """Send a single test message to verify the configured or draft notification channel."""
+    config = await notification_config(session)
+    if override_config:
+        merged = dict(config)
+        channel = override_config.get("channel_type")
+        if channel is not None:
+            normalized_channel = str(channel).strip().lower()
+            if normalized_channel not in SUPPORTED_CHANNELS:
+                return {"ok": False, "message": "不支持的通知渠道类型"}
+            merged["channel_type"] = normalized_channel
+        if override_config.get("webhook_url"):
+            try:
+                merged["webhook_url"] = validate_webhook_url(str(override_config["webhook_url"]))
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+        if override_config.get("telegram_bot_token"):
+            merged["telegram_bot_token"] = str(override_config["telegram_bot_token"]).strip()
+        if override_config.get("telegram_chat_id") is not None:
+            chat_val = str(override_config["telegram_chat_id"]).strip()
+            if chat_val:
+                merged["telegram_chat_id"] = chat_val
+        if override_config.get("telegram_api_base"):
+            try:
+                merged["telegram_api_base"] = validate_webhook_url(
+                    str(override_config["telegram_api_base"])
+                ).rstrip("/")
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+        config = merged
+    if not is_notification_configured(config):
+        return {"ok": False, "message": "请先填写完整的通知渠道配置后再测试"}
+    target_url, payload, headers = build_channel_request(
+        config,
+        event="streamweave.test",
+        kind="test",
+        severity="info",
+        title="通知通道测试成功",
+        message="这是一条来自 StreamWeave 的测试通知，表示告警与入库消息通道已连通。",
+        action_path="/incidents",
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, timeout=10.0, follow_redirects=False, trust_env=False
+        ) as client:
+            response = await client.post(target_url, json=payload, headers=headers)
+            if not 200 <= response.status_code < 300:
+                return {"ok": False, "message": f"通知接口返回 HTTP {response.status_code}"}
+        return {"ok": True, "message": "测试通知发送成功，请检查目标客户端是否收到消息"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"测试通知发送失败（{type(exc).__name__}）"}
+
+
+async def send_ingest_summary_notification(
+    session: AsyncSession,
+    *,
+    titles: list[str],
+    total_new: int,
+    source_label: str = "资源自动补库",
+    transport=None,
+) -> bool:
+    """Best-effort summary push when new media titles are ingested."""
+    if total_new <= 0:
+        return False
+    config = await notification_config(session)
+    if (
+        not config.get("enabled")
+        or not config.get("notify_on_ingest")
+        or not is_notification_configured(config)
+    ):
+        return False
+    preview = "、".join(titles[:8])
+    if len(titles) > 8:
+        preview += f" 等共 {total_new} 部"
+    target_url, payload, headers = build_channel_request(
+        config,
+        event="streamweave.ingest",
+        kind="ingest_summary",
+        severity="info",
+        title=f"{source_label}新增 {total_new} 部作品",
+        message=f"本次新上架：{preview}" if preview else f"本次共新增 {total_new} 部作品并已通知 Emby 刷新。",
+        action_path="/media",
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, timeout=8.0, follow_redirects=False, trust_env=False
+        ) as client:
+            response = await client.post(target_url, json=payload, headers=headers)
+            return 200 <= response.status_code < 300
+    except Exception:  # noqa: BLE001
+        return False

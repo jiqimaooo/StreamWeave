@@ -13,8 +13,13 @@ from internal.config.settings import Settings
 from internal.config.runtime import get_effective_settings
 from internal.common.redis import get_redis_client
 from internal.db.base import get_db
-from internal.db.models import AdminUser
-from internal.security.auth import AuthError, require_token_payload
+from internal.db.models import AdminUser, SystemSetting
+from internal.security.auth import (
+    AuthError,
+    is_token_jti_revoked,
+    password_changed_setting_key,
+    require_token_payload,
+)
 
 security = HTTPBearer(auto_error=False)
 
@@ -41,11 +46,25 @@ async def get_current_admin(
         payload = require_token_payload(creds.credentials)
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+    if await is_token_jti_revoked(payload.get("jti")):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token has been revoked")
     username = payload.get("sub")
     result = await db.execute(select(AdminUser).where(AdminUser.username == username))
     user = result.scalar_one_or_none()
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive")
+    changed_row = await db.get(SystemSetting, password_changed_setting_key(user.username))
+    if changed_row and changed_row.value:
+        try:
+            changed_at = float(changed_row.value)
+            token_iat = payload.get("iat")
+            if token_iat is None or float(token_iat) < changed_at:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Password changed; please log in again",
+                )
+        except ValueError:
+            pass
     return user
 
 

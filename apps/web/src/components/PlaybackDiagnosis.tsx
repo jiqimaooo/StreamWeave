@@ -40,7 +40,7 @@ export default function PlaybackDiagnosis({ fileId, filename, onClose, onComplet
       abortRef.current = controller;
       return api<Diagnosis>(
         `/api/v1/catalog/files/${encodeURIComponent(fileId)}/health-check?mode=range&start_seconds=${startSeconds}&end_seconds=${endSeconds}`,
-        { method: "POST", signal: controller.signal },
+        { method: "POST", signal: controller.signal, timeoutMs: 300_000 },
       );
     },
     onSuccess: onComplete,

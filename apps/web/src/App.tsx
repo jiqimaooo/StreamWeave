@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect } from "react";
 import { getToken } from "./lib/api";
-import { navigate, usePathname } from "./lib/router";
+import { navigate, useLocationSearch, usePathname } from "./lib/router";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import Layout from "./components/Layout";
+import { ToastProvider } from "./components/Toast";
 import { LoadingState } from "./components/ui";
 
 /* 页面按路由懒加载：首屏只拉外壳与当前页，其余页面在访问时再取。 */
@@ -31,8 +33,9 @@ function PageFallback({ fullscreen = false }: { fullscreen?: boolean }) {
   return <LoadingState label="正在载入页面…" />;
 }
 
-export default function App() {
+function AppRoutes() {
   const pathname = usePathname().replace(/\/+$/, "") || "/";
+  const search = useLocationSearch();
 
   if (pathname === "/login") {
     return (
@@ -41,7 +44,14 @@ export default function App() {
       </Suspense>
     );
   }
-  if (!getToken()) return <Redirect to="/login" />;
+  if (!getToken()) {
+    const current = `${pathname}${search}`;
+    const target =
+      current && current !== "/"
+        ? `/login?redirect=${encodeURIComponent(current)}`
+        : "/login";
+    return <Redirect to={target} />;
+  }
 
   let page: React.ReactNode;
   switch (pathname) {
@@ -77,7 +87,19 @@ export default function App() {
 
   return (
     <Layout>
-      <Suspense fallback={<PageFallback />}>{page}</Suspense>
+      <ErrorBoundary>
+        <Suspense fallback={<PageFallback />}>{page}</Suspense>
+      </ErrorBoundary>
     </Layout>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <ToastProvider>
+        <AppRoutes />
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }

@@ -69,7 +69,10 @@
 - Solves the classic cross-library duplicate "Continue Watching / Playback History" issue in clients like **SenPlayer** and **Infuse** when the same title exists in both a primary library and a mirrored Douban chart library.
 - Sits transparently on port `8096` (zero client reconfiguration): streams 99.9% of HTTP, artwork, and WebSocket (`/embywebsocket`) traffic untouched, while deduplicating global resume/playback-history JSON responses by `ProviderIds`, always preferring primary-library entries and preserving recency order.
 
-### 5. Modern Web Admin Console
+### 5. Modern Web Admin Console & Multi-Channel Alerts
+- **4-Step Onboarding Wizard**: Automatically tracks readiness across Quark Drive, TMDB, Emby, and search sources on the dashboard, guiding first-time setup and one-click initial chart sync.
+- **Quark App QR Code Login**: Built-in zero-dependency QR login modal lets you scan with the Quark mobile app to capture and encrypt your cookie automatically — no browser DevTools sniffing required.
+- **Multi-Channel Alerting & Ingest Digests**: Supports **Telegram, Feishu (Lark), WeCom, and generic Webhooks** with one-click test delivery, instant Quark cookie expiry alerts, and automatic new-title ingest digests.
 - Built with React, TypeScript, and Vite: real-time catalog dashboard, per-task cron/interval scheduling, search channel health monitoring, **directed search & single-episode source replacement**, live log drawer, and encrypted credential management.
 
 ---
@@ -135,7 +138,7 @@ data/media-library/
 - Docker 20.10+ & Docker Compose
 - Python 3.12+ (for `.env` bootstrap or local development)
 - TMDB API Key / Read Access Token ([get one here](https://www.themoviedb.org/settings/api))
-- Personal Quark Drive Cookie (required only for `direct` mode; you can evaluate with default `mock` mode first)
+- Personal Quark Drive account (required only for `direct` mode; supports **one-click QR code login** in the Web Console, or evaluate with default `mock` mode first)
 
 ### 1. Interactive One-Click Installer (Recommended)
 

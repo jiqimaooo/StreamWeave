@@ -403,6 +403,13 @@ class TransferService:
                             copy.last_verified_at = datetime.now(timezone.utc)
                         await self.session.flush()
                         self.failures.resolve("resource", f"media_file:{media_file_id}")
+                        try:
+                            from internal.incidents import resolve_incident
+                            await resolve_incident(
+                                self.session, "quark:cookie_expired", reset_fingerprint=True
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                         return job
 
                     last_error = tx.message or f"source {source.id} failed"
@@ -474,6 +481,12 @@ class TransferService:
             last_error,
             detail={"media_file_id": media_file_id, "transfer_job_id": job.id},
         )
+        try:
+            from internal.incidents import is_quark_auth_error, record_quark_cookie_expired
+            if is_quark_auth_error(last_error):
+                await record_quark_cookie_expired(self.session, last_error)
+        except Exception:  # noqa: BLE001
+            pass
         await self.session.flush()
         return job
 

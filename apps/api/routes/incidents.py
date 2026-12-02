@@ -3,27 +3,78 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from apps.api.deps import CurrentAdmin, DbSession
 from internal.db.models import Incident
-from internal.incidents import incident_payload, notification_config, save_notification_config
+from internal.incidents import (
+    incident_payload,
+    is_notification_configured,
+    notification_config,
+    save_notification_config,
+    send_test_notification,
+)
+from internal.security.audit import record_audit_log
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
 
 
 class NotificationConfig(BaseModel):
     enabled: bool
+    channel_type: Literal["webhook", "telegram", "feishu", "wecom"] | None = None
     webhook_url: str | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_api_base: str | None = None
+    notify_on_ingest: bool | None = None
+
+
+class NotificationTestDraft(BaseModel):
+    channel_type: Literal["webhook", "telegram", "feishu", "wecom"] | None = None
+    webhook_url: str | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_api_base: str | None = None
+
+
+class BatchIncidentAction(BaseModel):
+    action: Literal["acknowledge", "resolve"]
+    ids: list[str] = Field(default_factory=list, max_length=200)
+    all_open: bool = False
+
+
+def _public_notification_response(config: dict, last_delivery_at=None) -> dict:
+    return {
+        "enabled": bool(config.get("enabled")),
+        "channel_type": config.get("channel_type", "webhook"),
+        "url_configured": bool(config.get("webhook_url")),
+        "telegram_configured": bool(config.get("telegram_bot_token") and config.get("telegram_chat_id")),
+        "telegram_chat_id": config.get("telegram_chat_id") or "",
+        "telegram_api_base": config.get("telegram_api_base") or "https://api.telegram.org",
+        "notify_on_ingest": bool(config.get("notify_on_ingest")),
+        "configured": is_notification_configured(config),
+        "configuration_error": bool(config.get("configuration_error")),
+        "last_delivery_at": last_delivery_at,
+    }
 
 
 @router.get("")
-async def list_incidents(db: DbSession, admin: CurrentAdmin,
-                         status: Literal["open", "acknowledged", "resolved", "all"] = "open",
-                         limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+async def list_incidents(
+    db: DbSession,
+    admin: CurrentAdmin,
+    status: Literal["open", "acknowledged", "resolved", "all"] = "open",
+    kind: str | None = None,
+    severity: Literal["info", "warning", "error", "critical"] | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
     condition = [] if status == "all" else [Incident.status == status]
+    if kind:
+        condition.append(Incident.kind == kind)
+    if severity:
+        condition.append(Incident.severity == severity)
     rows = (await db.execute(select(Incident).where(*condition).order_by(
         Incident.last_seen_at.desc(), Incident.id,
     ).offset(offset).limit(limit))).scalars().all()
@@ -32,21 +83,84 @@ async def list_incidents(db: DbSession, admin: CurrentAdmin,
             "open_count": (await db.execute(select(func.count()).select_from(Incident).where(Incident.status == "open"))).scalar_one()}
 
 
+@router.post("/batch")
+async def batch_update_incidents(body: BatchIncidentAction, db: DbSession, admin: CurrentAdmin):
+    if not body.ids and not body.all_open:
+        raise HTTPException(status_code=422, detail="请选择至少一条记录或开启全部待处理")
+    stmt = select(Incident)
+    if body.all_open:
+        stmt = stmt.where(Incident.status == "open")
+    else:
+        stmt = stmt.where(Incident.id.in_(body.ids))
+    rows = (await db.execute(stmt.with_for_update())).scalars().all()
+    now = datetime.now(timezone.utc)
+    updated = 0
+    for row in rows:
+        if body.action == "acknowledge":
+            if row.status == "open":
+                row.status = "acknowledged"
+                if row.notification_status in {"pending", "retry"}:
+                    row.notification_status = "cancelled"
+                updated += 1
+        elif body.action == "resolve":
+            if row.status != "resolved":
+                row.status, row.resolved_at = "resolved", now
+                if row.notification_status in {"pending", "retry"}:
+                    row.notification_status = "cancelled"
+                updated += 1
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action=f"incidents.batch_{body.action}",
+        detail={"updated": updated, "all_open": body.all_open, "requested": len(body.ids)},
+    )
+    await db.flush()
+    return {"updated": updated}
+
+
 @router.get("/notifications")
 async def get_notifications(db: DbSession, admin: CurrentAdmin):
     config = await notification_config(db)
-    return {"enabled": bool(config.get("enabled")), "url_configured": bool(config.get("webhook_url")),
-            "configuration_error": bool(config.get("configuration_error")),
-            "last_delivery_at": (await db.execute(select(func.max(Incident.notified_at)))).scalar_one()}
+    last_at = (await db.execute(select(func.max(Incident.notified_at)))).scalar_one()
+    return _public_notification_response(config, last_at)
 
 
 @router.put("/notifications")
 async def configure_notifications(body: NotificationConfig, db: DbSession, admin: CurrentAdmin):
     try:
-        config = await save_notification_config(db, enabled=body.enabled, webhook_url=body.webhook_url)
+        config = await save_notification_config(
+            db,
+            enabled=body.enabled,
+            channel_type=body.channel_type,
+            webhook_url=body.webhook_url,
+            telegram_bot_token=body.telegram_bot_token,
+            telegram_chat_id=body.telegram_chat_id,
+            telegram_api_base=body.telegram_api_base,
+            notify_on_ingest=body.notify_on_ingest,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"enabled": config["enabled"], "url_configured": bool(config["webhook_url"])}
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="notifications.updated",
+        detail={
+            "enabled": bool(config.get("enabled")),
+            "channel_type": config.get("channel_type"),
+            "notify_on_ingest": bool(config.get("notify_on_ingest")),
+        },
+    )
+    return _public_notification_response(config)
+
+
+@router.post("/notifications/test")
+async def test_notifications(
+    db: DbSession,
+    admin: CurrentAdmin,
+    body: NotificationTestDraft | None = Body(default=None),
+):
+    override = body.model_dump(exclude_none=True) if body is not None else None
+    return await send_test_notification(db, override_config=override or None)
 
 
 async def _incident(db, incident_id: str) -> Incident:

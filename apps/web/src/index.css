@@ -145,7 +145,7 @@
 *::before,
 *::after {
   box-sizing: border-box;
-  border-color: #e5e7eb;
+  border-color: rgb(var(--sw-line));
 }
 
 html {

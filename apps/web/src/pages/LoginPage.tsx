@@ -1,5 +1,6 @@
 import { FormEvent, useState } from "react";
 import { api, setToken } from "../lib/api";
+import { isSafeInternalPath } from "../lib/format";
 import { navigate } from "../lib/router";
 import { Alert, Button, Field, fieldClassLg, IconButton } from "../components/ui";
 import { BrandMark, CheckIcon, EyeIcon, KeyIcon, RadarIcon, ShieldIcon } from "../components/icons";
@@ -65,7 +66,8 @@ export default function LoginPage() {
       });
       setToken(res.access_token);
       saveRememberedUsername(rememberUsername ? username : null);
-      navigate("/");
+      const redirect = new URLSearchParams(window.location.search).get("redirect");
+      navigate(isSafeInternalPath(redirect) && redirect !== "/login" ? redirect : "/", true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
     } finally {

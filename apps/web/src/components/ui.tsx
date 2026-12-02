@@ -295,7 +295,7 @@ export function Button({
   return (
     <button
       type={type}
-      disabled={disabled}
+      disabled={disabled || loading}
       onClick={onClick}
       title={title}
       className={`sw-focus inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-field font-medium transition duration-150
@@ -644,20 +644,40 @@ export function HoverPanel({
    ========================================================================== */
 
 /**
- * 弹层通用行为：锁定背景滚动、初始聚焦面板、Esc 关闭、Tab 焦点圈禁、
- * 关闭后把焦点还给触发元素。纯交互行为，不涉及业务状态。
+ * 弹层通用行为：弹层栈管理（仅栈顶响应 Esc）、引用计数滚动锁、
+ * 初始聚焦面板、Tab 焦点圈禁、关闭后归还焦点。
  */
+const overlayStack: symbol[] = [];
+let lockedBodyOverflow: string | null = null;
+
 function useOverlayBehavior(
   onClose: () => void,
   panelRef: React.RefObject<HTMLElement | null>,
 ) {
+  const tokenRef = useRef<symbol | null>(null);
+  if (!tokenRef.current) {
+    tokenRef.current = Symbol("sw-overlay");
+  }
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
+    const token = tokenRef.current!;
     const previousFocus = document.activeElement as HTMLElement | null;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    if (overlayStack.length === 0) {
+      lockedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    overlayStack.push(token);
     panelRef.current?.focus({ preventScroll: true });
+
     return () => {
-      document.body.style.overflow = previousOverflow;
+      const idx = overlayStack.lastIndexOf(token);
+      if (idx !== -1) overlayStack.splice(idx, 1);
+      if (overlayStack.length === 0) {
+        document.body.style.overflow = lockedBodyOverflow ?? "";
+        lockedBodyOverflow = null;
+      }
       previousFocus?.focus?.({ preventScroll: true });
     };
     // 仅在挂载/卸载时执行，避免轮询触发的重渲染反复抢焦点
@@ -665,9 +685,12 @@ function useOverlayBehavior(
   }, []);
 
   useEffect(() => {
+    const token = tokenRef.current!;
     const handleKeydown = (event: KeyboardEvent) => {
+      if (overlayStack[overlayStack.length - 1] !== token) return;
       if (event.key === "Escape") {
-        onClose();
+        event.stopPropagation();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -695,7 +718,7 @@ function useOverlayBehavior(
     };
     window.addEventListener("keydown", handleKeydown);
     return () => window.removeEventListener("keydown", handleKeydown);
-  }, [onClose, panelRef]);
+  }, [panelRef]);
 }
 
 export function Modal({
@@ -833,5 +856,66 @@ export function Drawer({
       </aside>
     </div>,
     document.body,
+  );
+}
+
+/** 通用确认弹窗，替代浏览器原生 window.confirm。 */
+export function ConfirmModal({
+  title,
+  desc,
+  confirmLabel = "确认",
+  cancelLabel = "取消",
+  tone = "warning",
+  pending = false,
+  error,
+  onClose,
+  onConfirm,
+  children,
+}: {
+  title: string;
+  desc?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: "warning" | "danger" | "info";
+  pending?: boolean;
+  error?: string | null;
+  onClose: () => void;
+  onConfirm: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <Modal
+      role="alertdialog"
+      size="sm"
+      tone={tone}
+      icon={<AlertTriangleIcon className="size-[1.05rem]" />}
+      title={title}
+      desc={desc}
+      onClose={() => {
+        if (!pending) onClose();
+      }}
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="secondary" disabled={pending} onClick={onClose}>
+            {cancelLabel}
+          </Button>
+          <Button
+            variant={tone === "danger" ? "danger" : "primary"}
+            loading={pending}
+            disabled={pending}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </Button>
+        </div>
+      }
+    >
+      <div className="text-sm leading-6 text-ink-soft">{children}</div>
+      {error && (
+        <div className="mt-4">
+          <Alert tone="danger">{error}</Alert>
+        </div>
+      )}
+    </Modal>
   );
 }

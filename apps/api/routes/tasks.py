@@ -23,6 +23,7 @@ from internal.monitoring import (
 )
 from internal.transfer.cache_cleanup import CacheCleanupConfig
 from internal.playback.resource_check import ResourceCheckConfig
+from internal.security.audit import record_audit_log
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -422,6 +423,12 @@ async def confirm_cache_cleanup(
         separators=(",", ":"),
     )
     state = await request_task_run(db, state.key)
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="tasks.cache_cleanup_confirmed",
+        detail={"candidates": result.get("candidates"), "bytes": result.get("estimated_release_bytes")},
+    )
     await add_event(
         db,
         level="warning",

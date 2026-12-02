@@ -29,8 +29,53 @@ CATEGORY_ORDER = (
 )
 CATALOG_CACHE_TTL_SECONDS = 300
 CATALOG_CACHE_FILENAME = ".streamweave-dashboard.json"
+SERVICE_PROBE_CACHE_TTL_SECONDS = 20
 _catalog_cache: tuple[float, str, list[dict], int] | None = None
 _catalog_refresh_task: asyncio.Task[None] | None = None
+_service_probe_cache: tuple[float, tuple[str, ...], dict, dict] | None = None
+_service_probe_lock = asyncio.Lock()
+
+
+def invalidate_service_probe_cache() -> None:
+    global _service_probe_cache
+    _service_probe_cache = None
+
+
+async def _probe_external_services(settings) -> tuple[dict, dict]:
+    global _service_probe_cache
+    fingerprint = (
+        str(settings.openlist_url or ""),
+        str(settings.emby_url or ""),
+        str(settings.emby_api_key or ""),
+    )
+    now = time.monotonic()
+    cached = _service_probe_cache
+    if cached and cached[1] == fingerprint and now - cached[0] < SERVICE_PROBE_CACHE_TTL_SECONDS:
+        return cached[2], cached[3]
+
+    async with _service_probe_lock:
+        now = time.monotonic()
+        cached = _service_probe_cache
+        if cached and cached[1] == fingerprint and now - cached[0] < SERVICE_PROBE_CACHE_TTL_SECONDS:
+            return cached[2], cached[3]
+
+        openlist_res, emby_res = await asyncio.gather(
+            OpenListClient(settings).ping(),
+            EmbyClient(settings).test_connection(),
+        )
+        openlist_dict = {
+            "ok": openlist_res.ok,
+            "message": openlist_res.message,
+            "optional": True,
+        }
+        emby_dict = {
+            "ok": emby_res.ok,
+            "message": emby_res.message,
+            "server_name": emby_res.server_name,
+            "version": emby_res.version,
+        }
+        _service_probe_cache = (time.monotonic(), fingerprint, openlist_dict, emby_dict)
+        return openlist_dict, emby_dict
 
 
 class CategoryStat(BaseModel):
@@ -170,10 +215,9 @@ async def dashboard(db: DbSession, admin: CurrentAdmin):
     strm_root = lib / "STRM"
     mount = Path(settings.webdav_mount_path)
     from internal.worker_health import worker_status
-    (categories, strm_count), openlist, emby, worker, (lib_exists, mount_exists, mount_ok) = await asyncio.gather(
+    (categories, strm_count), (openlist, emby), worker, (lib_exists, mount_exists, mount_ok) = await asyncio.gather(
         _catalog_stats(strm_root),
-        OpenListClient(settings).ping(),
-        EmbyClient(settings).test_connection(),
+        _probe_external_services(settings),
         worker_status(),
         asyncio.to_thread(_inspect_paths, lib, mount),
     )
@@ -182,13 +226,154 @@ async def dashboard(db: DbSession, admin: CurrentAdmin):
         categories=categories,
         strm_count=strm_count,
         worker=worker,
-        openlist={"ok": openlist.ok, "message": openlist.message},
-        emby={
-            "ok": emby.ok,
-            "message": emby.message,
-            "server_name": emby.server_name,
-            "version": emby.version,
-        },
+        openlist=openlist,
+        emby=emby,
         webdav_mount={"path": str(mount), "exists": mount_exists, "has_content": mount_ok},
         media_library={"path": str(lib), "exists": lib_exists, "strm_count": strm_count},
     )
+
+
+@router.get("/summary")
+async def global_summary(db: DbSession, admin: CurrentAdmin):
+    """Lightweight global status for sidebar badges and topbar health indicator."""
+    from sqlalchemy import func, select
+    from internal.db.models import (
+        CatalogTarget,
+        CatalogTargetStatus,
+        Incident,
+        TaskState,
+        WatchlistEntry,
+    )
+    from internal.monitoring import SCHEDULED_TASK_KEYS, MANUAL_TASK_KEY
+    from internal.worker_health import worker_status
+
+    settings = await get_effective_settings(db)
+    open_incidents = int(
+        (
+            await db.execute(
+                select(func.count()).select_from(Incident).where(Incident.status == "open")
+            )
+        ).scalar()
+        or 0
+    )
+    quark_auth_open = bool(
+        (
+            await db.execute(
+                select(Incident.id)
+                .where(Incident.dedup_key == "quark:cookie_expired", Incident.status != "resolved")
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    )
+    watchlist_waiting = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(WatchlistEntry)
+                .join(CatalogTarget, WatchlistEntry.target_id == CatalogTarget.id)
+                .where(
+                    WatchlistEntry.paused.is_(False),
+                    CatalogTarget.status.notin_([CatalogTargetStatus.matched, CatalogTargetStatus.skipped]),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    tracked_keys = [*SCHEDULED_TASK_KEYS, MANUAL_TASK_KEY]
+    active_rows = (
+        await db.execute(
+            select(TaskState).where(
+                TaskState.key.in_(tracked_keys),
+                TaskState.status.in_(["queued", "running"]),
+            )
+        )
+    ).scalars().all()
+    active_tasks = [
+        {
+            "key": row.key,
+            "label": row.label,
+            "status": row.status,
+            "phase": row.phase,
+            "completed": row.completed,
+            "total": row.total,
+        }
+        for row in active_rows
+    ]
+    worker = await worker_status()
+    return {
+        "open_incidents_count": open_incidents,
+        "quark_cookie_expired": quark_auth_open,
+        "watchlist_waiting_count": watchlist_waiting,
+        "active_tasks": active_tasks,
+        "worker": worker,
+        "quark_adapter_mode": settings.quark_adapter_mode,
+    }
+
+
+@router.get("/onboarding")
+async def onboarding_status(db: DbSession, admin: CurrentAdmin):
+    from sqlalchemy import func, select
+    from internal.db.models import SearchSourceChannel
+
+    settings = await get_effective_settings(db)
+    enabled_channels = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(SearchSourceChannel)
+                .where(SearchSourceChannel.enabled.is_(True))
+            )
+        ).scalar()
+        or 0
+    )
+    quark_ready = settings.quark_adapter_mode == "mock" or bool(settings.quark_cookie)
+    tmdb_ready = bool(settings.tmdb_read_access_token or settings.tmdb_api_key)
+    emby_ready = bool(settings.emby_url and settings.emby_api_key)
+    sources_ready = enabled_channels > 0
+
+    steps = [
+        {
+            "key": "quark",
+            "title": "连接夸克网盘",
+            "desc": (
+                "当前为沙盒 mock 模式"
+                if settings.quark_adapter_mode == "mock"
+                else ("夸克账号凭据已配置" if quark_ready else "扫码登录夸克 App 自动获取并加密保存 Cookie")
+            ),
+            "ready": quark_ready,
+            "action_path": "/settings",
+        },
+        {
+            "key": "tmdb",
+            "title": "配置 TMDB 凭据",
+            "desc": "用于统一影片 ID、中文元数据与上映校验" if not tmdb_ready else "TMDB 凭据已配置",
+            "ready": tmdb_ready,
+            "action_path": "/settings",
+        },
+        {
+            "key": "emby",
+            "title": "连接 Emby 服务器",
+            "desc": "用于自动建库、排序与增量刷新媒体库" if not emby_ready else "Emby API 连接已配置",
+            "ready": emby_ready,
+            "action_path": "/settings",
+        },
+        {
+            "key": "search_sources",
+            "title": "启用搜索来源",
+            "desc": (
+                f"已启用 {enabled_channels} 个搜索频道"
+                if sources_ready
+                else "前往搜索来源同步或导入可用频道，开启自动抓源"
+            ),
+            "ready": sources_ready,
+            "action_path": "/search-sources",
+        },
+    ]
+    completed = sum(1 for s in steps if s["ready"])
+    return {
+        "steps": steps,
+        "completed": completed,
+        "total": len(steps),
+        "all_ready": completed == len(steps),
+        "quark_adapter_mode": settings.quark_adapter_mode,
+    }

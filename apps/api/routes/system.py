@@ -4,16 +4,21 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Query
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, distinct, or_, select
 
 from apps.api.deps import CurrentAdmin, DbSession
 from internal.config.runtime import get_effective_settings
-from internal.db.models import SystemEvent
+from internal.db.models import AuditLog, SystemEvent
 from internal.emby.client import EmbyClient
-from internal.monitoring import add_event
+from internal.monitoring import TASK_DEFINITIONS, MANUAL_TASK_KEY, MANUAL_TASK_LABEL, add_event
 from internal.openlist.client import OpenListClient
+from internal.security.audit import record_audit_log
 
 router = APIRouter(prefix="/system", tags=["system"])
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 @router.get("/status")
@@ -55,8 +60,13 @@ async def system_events(
     if task_key:
         conditions.append(SystemEvent.task_key == task_key)
     if keyword:
-        pattern = f"%{keyword}%"
-        conditions.append(or_(SystemEvent.message.ilike(pattern), SystemEvent.detail.ilike(pattern)))
+        pattern = f"%{_escape_like(keyword)}%"
+        conditions.append(
+            or_(
+                SystemEvent.message.ilike(pattern, escape="\\"),
+                SystemEvent.detail.ilike(pattern, escape="\\"),
+            )
+        )
     if date_from:
         conditions.append(SystemEvent.created_at >= date_from)
     if date_to:
@@ -99,10 +109,87 @@ async def system_events(
     }
 
 
+@router.get("/events/facets")
+async def system_event_facets(db: DbSession, admin: CurrentAdmin):
+    modules = sorted(
+        row
+        for row in (await db.execute(select(distinct(SystemEvent.module)))).scalars().all()
+        if row
+    )
+    observed_tasks = {
+        row
+        for row in (
+            await db.execute(
+                select(distinct(SystemEvent.task_key)).where(SystemEvent.task_key.is_not(None))
+            )
+        ).scalars().all()
+        if row
+    }
+    known_labels = {key: d.label for key, d in TASK_DEFINITIONS.items()}
+    known_labels[MANUAL_TASK_KEY] = MANUAL_TASK_LABEL
+    all_keys = sorted(observed_tasks | set(known_labels))
+    return {
+        "modules": modules,
+        "tasks": [
+            {"key": key, "label": known_labels.get(key, key)}
+            for key in all_keys
+        ],
+    }
+
+
+@router.get("/audit-logs")
+async def list_audit_logs(
+    db: DbSession,
+    admin: CurrentAdmin,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    action: str | None = None,
+):
+    from sqlalchemy import func
+
+    conditions = []
+    if action:
+        pattern = f"%{_escape_like(action.strip())}%"
+        conditions.append(AuditLog.action.ilike(pattern, escape="\\"))
+    total = int(
+        (await db.execute(select(func.count()).select_from(AuditLog).where(*conditions))).scalar() or 0
+    )
+    rows = (
+        await db.execute(
+            select(AuditLog)
+            .where(*conditions)
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+    ).scalars().all()
+    return {
+        "items": [
+            {
+                "id": row.id,
+                "actor": row.actor or "system",
+                "action": row.action,
+                "detail": row.detail,
+                "created_at": row.created_at,
+            }
+            for row in rows
+        ],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    }
+
+
 @router.post("/emby/refresh")
 async def emby_refresh(db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
     result = await EmbyClient(settings).refresh_all_configured()
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="emby.refresh",
+        detail={"ok": bool(result.get("ok"))},
+    )
     await add_event(
         db,
         level="info" if result.get("ok") else "error",
