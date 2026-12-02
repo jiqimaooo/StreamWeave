@@ -11,16 +11,18 @@ import {
   LoadingState,
   Modal,
   PageHeader,
+  Segmented,
 } from "../components/ui";
 import { ChevronDownIcon, DatabaseIcon, FilmIcon, RefreshIcon, SearchIcon } from "../components/icons";
 import PlaybackDiagnosis from "../components/PlaybackDiagnosis";
+import { PosterCard } from "../components/PosterCard";
 import { useToast } from "../components/Toast";
 import { api } from "../lib/api";
 import {
   formatBytes,
   itemStatusLabels,
   mediaTypeLabels,
-  tmdbPosterUrl,
+  resolvePosterUrl,
 } from "../lib/format";
 import { useDebouncedValue } from "../lib/hooks";
 import { navigate, useLocationSearch } from "../lib/router";
@@ -34,6 +36,7 @@ type Media = {
   tmdb_id: string | null;
   status: string;
   poster_path?: string | null;
+  poster_url?: string | null;
   file_count: number;
   available_source_count: number;
   warning_file_count?: number;
@@ -67,6 +70,42 @@ type MediaFile = {
   copies: { id: string; status: string }[];
 };
 
+type ConflictAction =
+  | "delete_conflict"
+  | "replace_owner"
+  | "delete_both"
+  | "keep_both"
+  | "skip";
+
+const conflictActionLabels: Record<ConflictAction, string> = {
+  delete_conflict: "删除冲突项（保留原目录）",
+  replace_owner: "删除原占用者，新条目接管",
+  delete_both: "同时删除双方（双删垃圾/错配）",
+  keep_both: "保留两者（分配独立目录）",
+  skip: "暂不处理（跳过）",
+};
+
+const conflictActionShort: Record<ConflictAction, string> = {
+  delete_conflict: "建议删冲突项",
+  replace_owner: "建议替换原项",
+  delete_both: "建议双删",
+  keep_both: "建议都保留",
+  skip: "跳过",
+};
+
+type ConflictParty = {
+  id: string;
+  title: string;
+  original_title: string | null;
+  year: number | null;
+  media_type: string;
+  tmdb_id: string | null;
+  status: string;
+  file_count: number;
+  available_source_count: number;
+  filenames: string[];
+};
+
 type Conflict = {
   media_item_id: string;
   title: string;
@@ -74,6 +113,10 @@ type Conflict = {
   reason: string;
   existing_owner_id: string | null;
   suggested_path: string;
+  conflict_item?: ConflictParty | null;
+  existing_owner?: ConflictParty | null;
+  recommended_action?: ConflictAction;
+  recommended_reason?: string;
 };
 
 type MediaDetail = Media & {
@@ -81,7 +124,7 @@ type MediaDetail = Media & {
   files: MediaFile[];
   publication: {
     path: string | null;
-    conflict: Omit<Conflict, "title" | "path" | "media_item_id"> | null;
+    conflict: Pick<Conflict, "reason" | "existing_owner_id" | "suggested_path"> | null;
     pending: boolean;
     last_error: string | null;
   };
@@ -111,7 +154,7 @@ type PublicationResult = {
   emby_refresh?: unknown;
 };
 
-export default function MediaPage() {
+export default function MediaPage({ embedded = false }: { embedded?: boolean } = {}) {
   const client = useQueryClient();
   const toast = useToast();
   const locationSearch = useLocationSearch();
@@ -122,6 +165,14 @@ export default function MediaPage() {
   const [status, setStatus] = useState(() => initialParams.get("status") || "all");
   const [mediaType, setMediaType] = useState(() => initialParams.get("media_type") || "all");
   const [healthFilter, setHealthFilter] = useState(() => initialParams.get("health") || "all");
+  const [sort, setSort] = useState<"updated_desc" | "created_desc" | "year_desc" | "title_asc">("updated_desc");
+  const [viewMode, setViewMode] = useState<"grid" | "table">(() => {
+    try {
+      return localStorage.getItem("sw_media_view") === "table" ? "table" : "grid";
+    } catch {
+      return "grid";
+    }
+  });
   const [offset, setOffset] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(() => initialParams.get("item"));
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
@@ -129,6 +180,19 @@ export default function MediaPage() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [directoryIdentityConfirmed, setDirectoryIdentityConfirmed] = useState(false);
   const [diagnosis, setDiagnosis] = useState<MediaFile | null>(null);
+  const [activeConflict, setActiveConflict] = useState<Conflict | null>(null);
+  const [singleConflictAction, setSingleConflictAction] = useState<Exclude<ConflictAction, "skip">>("delete_conflict");
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchDecisions, setBatchDecisions] = useState<Record<string, ConflictAction>>({});
+
+  const changeViewMode = (next: "grid" | "table") => {
+    setViewMode(next);
+    try {
+      localStorage.setItem("sw_media_view", next);
+    } catch {
+      /* ignore */
+    }
+  };
 
   useEffect(() => {
     const params = new URLSearchParams(locationSearch);
@@ -147,13 +211,14 @@ export default function MediaPage() {
   }, [locationSearch]);
 
   const items = useQuery({
-    queryKey: ["media-items", search, status, mediaType, healthFilter, offset],
+    queryKey: ["media-items", search, status, mediaType, healthFilter, sort, offset],
     queryFn: () => {
       const params = new URLSearchParams({
         query: search,
         status,
         media_type: mediaType,
         health: healthFilter,
+        sort,
         offset: String(offset),
         limit: "30",
       });
@@ -275,6 +340,107 @@ export default function MediaPage() {
     onError: showError,
   });
 
+  const resolveConflict = useMutation({
+    mutationFn: ({ itemId, action }: { itemId: string; action: Exclude<ConflictAction, "skip"> }) =>
+      api<{ status: string; errors?: string[] }>(`/api/v1/media/items/${itemId}/directory/resolve`, {
+        method: "POST",
+        timeoutMs: 120_000,
+        body: JSON.stringify({ action }),
+      }),
+    onSuccess: (res, vars) => {
+      setActiveConflict(null);
+      invalidate();
+      if (res.status === "success") {
+        toast.success("目录冲突已处理", conflictActionLabels[vars.action]);
+      } else {
+        toast.warning("处理已完成（含告警）", (res.errors || []).join("；") || "请检查发布状态");
+      }
+    },
+    onError: showError,
+  });
+
+  const resolveBatch = useMutation({
+    mutationFn: (decisions: { media_item_id: string; action: ConflictAction }[]) =>
+      api<{ processed: number; succeeded: number; skipped: number; failed: number }>(
+        "/api/v1/media/conflicts/resolve-batch",
+        {
+          method: "POST",
+          timeoutMs: 300_000,
+          body: JSON.stringify({ decisions }),
+        },
+      ),
+    onSuccess: (res) => {
+      setBatchModalOpen(false);
+      invalidate();
+      if (res.failed > 0) {
+        toast.warning(
+          "一键处理已结束（部分失败）",
+          `成功 ${res.succeeded} 项，跳过 ${res.skipped} 项，失败 ${res.failed} 项。`,
+        );
+      } else {
+        toast.success(
+          "一键处理已完成",
+          `成功处理 ${res.succeeded} 项${res.skipped ? `，跳过 ${res.skipped} 项` : ""}，并已触发媒体库刷新。`,
+        );
+      }
+    },
+    onError: showError,
+  });
+
+  const openSingleConflict = (row: Conflict) => {
+    const rec = row.recommended_action && row.recommended_action !== "skip"
+      ? row.recommended_action
+      : "delete_conflict";
+    setSingleConflictAction(rec);
+    setActiveConflict(row);
+  };
+
+  const openBatchConflictModal = (preset?: "recommended" | Exclude<ConflictAction, "skip">) => {
+    const list = conflicts.data?.items || [];
+    const next: Record<string, ConflictAction> = {};
+    for (const row of list) {
+      if (!preset || preset === "recommended") {
+        next[row.media_item_id] = row.recommended_action || "delete_conflict";
+      } else if (preset === "replace_owner" && !row.existing_owner_id) {
+        next[row.media_item_id] = "delete_conflict";
+      } else {
+        next[row.media_item_id] = preset;
+      }
+    }
+    setBatchDecisions(next);
+    setBatchModalOpen(true);
+  };
+
+  const applyBatchPreset = (preset: "recommended" | Exclude<ConflictAction, "skip">) => {
+    const list = conflicts.data?.items || [];
+    const next: Record<string, ConflictAction> = {};
+    for (const row of list) {
+      if (preset === "recommended") {
+        next[row.media_item_id] = row.recommended_action || "delete_conflict";
+      } else if (preset === "replace_owner" && !row.existing_owner_id) {
+        next[row.media_item_id] = "delete_conflict";
+      } else {
+        next[row.media_item_id] = preset;
+      }
+    }
+    setBatchDecisions(next);
+  };
+
+  const batchSummary = useMemo(() => {
+    const counts: Record<ConflictAction, number> = {
+      delete_conflict: 0,
+      replace_owner: 0,
+      delete_both: 0,
+      keep_both: 0,
+      skip: 0,
+    };
+    for (const row of conflicts.data?.items || []) {
+      const act = batchDecisions[row.media_item_id] || "skip";
+      counts[act] += 1;
+    }
+    return counts;
+  }, [batchDecisions, conflicts.data?.items]);
+
   const syncUrl = (nextItem: string | null, nextType = mediaType, nextHealth = healthFilter) => {
     const params = new URLSearchParams();
     if (nextItem) params.set("item", nextItem);
@@ -306,16 +472,18 @@ export default function MediaPage() {
 
   return (
     <div>
-      <PageHeader
-        title="媒体资源"
-        desc="追溯影片的实际文件和来源，按分类与健康态快速定位异常，支持刷新元数据、目录纠错与单集替换。"
-        action={
-          <Button variant="secondary" onClick={invalidate}>
-            <RefreshIcon className="size-3.5" />
-            刷新
-          </Button>
-        }
-      />
+      {!embedded && (
+        <PageHeader
+          title="媒体资源"
+          desc="追溯影片的实际文件和来源，按分类与健康态快速定位异常，支持刷新元数据、目录纠错与单集替换。"
+          action={
+            <Button variant="secondary" onClick={invalidate}>
+              <RefreshIcon className="size-3.5" />
+              刷新
+            </Button>
+          }
+        />
+      )}
 
       {conflicts.error && (
         <div className="mb-4">
@@ -326,61 +494,177 @@ export default function MediaPage() {
       {!!conflicts.data?.items.length && (
         <Card
           title={`目录冲突 · ${conflicts.data.items.length}`}
-          desc="先核对影片身份和文件内容，确认后处理目录冲突。"
+          desc="已自动比对冲突双方的真实文件名；可选择删除错配/垃圾条目、替换原占用者或保留独立目录。"
           className="mb-5"
+          action={
+            <Button
+              size="sm"
+              disabled={resolveBatch.isPending || resolveConflict.isPending}
+              onClick={() => openBatchConflictModal("recommended")}
+            >
+              一键处理
+            </Button>
+          }
         >
           <div className="divide-y divide-line">
-            {conflicts.data.items.map((row) => (
-              <div
-                key={row.media_item_id}
-                className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
-              >
-                <div className="min-w-0 flex-1">
-                  <button
-                    type="button"
-                    className="sw-focus rounded text-sm font-medium text-ink hover:text-accent-ink"
-                    onClick={() => open(row.media_item_id)}
-                  >
-                    {row.title}
-                  </button>
-                  <p className="mt-1 break-all text-xs text-ink-faint">{row.path}</p>
-                  <p className="mt-1 text-xs text-caution-ink">{row.reason}</p>
-                </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={directory.isPending}
-                  onClick={() => directory.mutate(row.media_item_id)}
+            {conflicts.data.items.map((row) => {
+              const rec = row.recommended_action || "delete_conflict";
+              const recTone =
+                rec === "keep_both" ? "info" : rec === "delete_both" ? "danger" : "warning";
+              return (
+                <div
+                  key={row.media_item_id}
+                  className="space-y-2.5 py-3.5 first:pt-0 last:pb-0"
                 >
-                  预览解决方案
-                </Button>
-              </div>
-            ))}
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          className="sw-focus rounded text-sm font-semibold text-ink hover:text-accent-ink"
+                          onClick={() => open(row.media_item_id)}
+                        >
+                          {row.title}
+                        </button>
+                        <Badge tone={recTone}>{conflictActionShort[rec]}</Badge>
+                      </div>
+                      <p className="mt-1 break-all text-xs text-ink-faint">{row.path}</p>
+                      {row.recommended_reason ? (
+                        <p className="mt-1 text-xs text-caution-ink">{row.recommended_reason}</p>
+                      ) : (
+                        <p className="mt-1 text-xs text-caution-ink">{row.reason}</p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={resolveConflict.isPending || resolveBatch.isPending}
+                        onClick={() => openSingleConflict(row)}
+                      >
+                        处理方案
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* 冲突双方文件名直观对比，一眼辨别真片还是垃圾/错配 */}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="rounded-field border border-line bg-fill/40 px-3 py-2">
+                      <div className="flex items-center justify-between gap-2 text-2xs text-ink-faint">
+                        <span className="font-medium text-ink-soft">待发布冲突项</span>
+                        <span className="sw-num">
+                          TMDB {row.conflict_item?.tmdb_id || "未关联"}
+                          {row.conflict_item?.year ? ` · ${row.conflict_item.year}` : ""}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => open(row.media_item_id)}
+                          className="sw-focus truncate text-left text-xs font-medium text-ink hover:text-accent-ink"
+                        >
+                          {row.conflict_item?.title || row.title}
+                          {row.conflict_item?.original_title &&
+                          row.conflict_item.original_title !== (row.conflict_item?.title || row.title)
+                            ? `（${row.conflict_item.original_title}）`
+                            : ""}
+                        </button>
+                      </div>
+                      <p className="mt-1 break-all text-2xs text-ink-soft">
+                        文件：
+                        {row.conflict_item?.filenames?.length
+                          ? row.conflict_item.filenames.slice(0, 2).join(" / ")
+                          : "无关联文件"}
+                      </p>
+                    </div>
+
+                    <div className="rounded-field border border-line bg-fill/40 px-3 py-2">
+                      <div className="flex items-center justify-between gap-2 text-2xs text-ink-faint">
+                        <span className="font-medium text-ink-soft">当前目录占用者</span>
+                        <span className="sw-num">
+                          {row.existing_owner
+                            ? `TMDB ${row.existing_owner.tmdb_id || "未关联"}${
+                                row.existing_owner.year ? ` · ${row.existing_owner.year}` : ""
+                              }`
+                            : "外部或历史残留"}
+                        </span>
+                      </div>
+                      {row.existing_owner ? (
+                        <>
+                          <div className="mt-1 flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => open(row.existing_owner!.id)}
+                              className="sw-focus truncate text-left text-xs font-medium text-ink hover:text-accent-ink"
+                            >
+                              {row.existing_owner.title}
+                              {row.existing_owner.original_title &&
+                              row.existing_owner.original_title !== row.existing_owner.title
+                                ? `（${row.existing_owner.original_title}）`
+                                : ""}
+                            </button>
+                          </div>
+                          <p className="mt-1 break-all text-2xs text-ink-soft">
+                            文件：
+                            {row.existing_owner.filenames?.length
+                              ? row.existing_owner.filenames.slice(0, 2).join(" / ")
+                              : "无关联文件"}
+                          </p>
+                        </>
+                      ) : (
+                        <p className="mt-1 text-2xs text-ink-faint">
+                          目录内未匹配到库内条目，可能是历史手动文件或旧 NFO。
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </Card>
       )}
 
       <Card bodyClassName="p-0">
-        <div className="grid gap-3 border-b border-line p-4 sm:grid-cols-2 lg:grid-cols-[1fr_130px_130px_150px]">
-          <Field label="搜索媒体" htmlFor="media-search">
-            <div className="relative">
-              <SearchIcon className="pointer-events-none absolute left-3 top-3 size-4 text-ink-faint" />
+        <div className="space-y-3 border-b border-line p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="relative min-w-[14rem] flex-1">
+              <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-ink-faint" />
               <input
                 id="media-search"
+                aria-label="搜索媒体"
                 className="sw-field pl-9"
                 value={query}
-                placeholder="影片名、原名或 TMDB ID"
+                placeholder="搜索影片名、原名或 TMDB ID…"
                 onChange={(event) => {
                   setQuery(event.target.value);
                   setOffset(0);
                 }}
               />
             </div>
-          </Field>
-          <Field label="媒体类型" htmlFor="media-type">
+            <div className="flex flex-wrap items-center gap-2">
+              <Segmented
+                value={viewMode}
+                size="sm"
+                label="展示视图"
+                onChange={changeViewMode}
+                options={[
+                  { value: "grid", label: "海报墙" },
+                  { value: "table", label: "列表" },
+                ]}
+              />
+              <Button variant="secondary" size="sm" onClick={invalidate}>
+                <RefreshIcon className="size-3.5" />
+                刷新
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <select
               id="media-type"
-              className="sw-field"
+              aria-label="媒体类型"
+              className="sw-field !min-h-9 text-xs"
               value={mediaType}
               onChange={(event) => {
                 const next = event.target.value;
@@ -395,11 +679,10 @@ export default function MediaPage() {
               <option value="anime">动漫</option>
               <option value="documentary">纪录片</option>
             </select>
-          </Field>
-          <Field label="条目状态" htmlFor="media-status">
             <select
               id="media-status"
-              className="sw-field"
+              aria-label="条目状态"
+              className="sw-field !min-h-9 text-xs"
               value={status}
               onChange={(event) => {
                 setStatus(event.target.value);
@@ -411,11 +694,10 @@ export default function MediaPage() {
               <option value="invalid">已停用</option>
               <option value="unmatched">未匹配</option>
             </select>
-          </Field>
-          <Field label="健康与问题筛选" htmlFor="media-health">
             <select
               id="media-health"
-              className="sw-field"
+              aria-label="健康与问题筛选"
+              className="sw-field !min-h-9 text-xs"
               value={healthFilter}
               onChange={(event) => {
                 const next = event.target.value;
@@ -429,7 +711,22 @@ export default function MediaPage() {
               <option value="no_source">无可用来源</option>
               <option value="pending_pub">待发布目录</option>
             </select>
-          </Field>
+            <select
+              id="media-sort"
+              aria-label="排序方式"
+              className="sw-field !min-h-9 text-xs"
+              value={sort}
+              onChange={(event) => {
+                setSort(event.target.value as typeof sort);
+                setOffset(0);
+              }}
+            >
+              <option value="updated_desc">最近更新</option>
+              <option value="created_desc">最新入库</option>
+              <option value="year_desc">上映年份</option>
+              <option value="title_asc">片名排序</option>
+            </select>
+          </div>
         </div>
 
         {items.isLoading ? (
@@ -445,6 +742,13 @@ export default function MediaPage() {
           </div>
         ) : items.data?.items.length ? (
           <>
+            {viewMode === "grid" ? (
+              <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                {items.data.items.map((item) => (
+                  <PosterCard key={item.id} item={item} onClick={() => open(item.id)} />
+                ))}
+              </div>
+            ) : (
             <div className="overflow-x-auto">
               <table className="sw-table">
                 <thead>
@@ -458,7 +762,7 @@ export default function MediaPage() {
                 </thead>
                 <tbody>
                   {items.data.items.map((item) => {
-                    const poster = tmdbPosterUrl(item.poster_path, "w92");
+                    const poster = resolvePosterUrl(item, "thumb");
                     return (
                       <tr key={item.id} className="hover:bg-fill/50">
                         <td className="pl-4">
@@ -469,6 +773,9 @@ export default function MediaPage() {
                                   src={poster}
                                   alt=""
                                   loading="lazy"
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = "none";
+                                  }}
                                   className="size-full object-cover"
                                 />
                               ) : (
@@ -545,6 +852,7 @@ export default function MediaPage() {
                 </tbody>
               </table>
             </div>
+            )}
             <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3">
               <span className="text-xs text-ink-faint">
                 共 {items.data.total} 项 · 第 {Math.floor(offset / 30) + 1} 页
@@ -572,11 +880,19 @@ export default function MediaPage() {
         ) : (
           <EmptyState
             icon={<FilmIcon className="size-5" />}
-            title="没有符合条件的媒体"
-            desc="调整关键词、类型或健康筛选，也可以通过定向搜索添加资源。"
+            title={search.trim() ? `片库中暂无「${search.trim()}」` : "没有符合条件的媒体"}
+            desc="调整筛选条件，或直接去搜片与换源查找并一键入库。"
             action={
-              <Button variant="secondary" onClick={() => navigate("/directed-search")}>
-                前往定向搜索
+              <Button
+                onClick={() =>
+                  navigate(
+                    search.trim()
+                      ? `/directed-search?title=${encodeURIComponent(search.trim())}`
+                      : "/directed-search",
+                  )
+                }
+              >
+                {search.trim() ? `定向搜索「${search.trim()}」` : "去搜片与换源"}
               </Button>
             }
           />
@@ -822,6 +1138,230 @@ export default function MediaPage() {
               </label>
             </div>
           )}
+        </Modal>
+      )}
+
+      {activeConflict && (
+        <Modal
+          title={`处理目录冲突：${activeConflict.title}`}
+          onClose={() => setActiveConflict(null)}
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setActiveConflict(null)}>
+                取消
+              </Button>
+              <Button
+                variant={
+                  singleConflictAction === "delete_both" || singleConflictAction === "delete_conflict"
+                    ? "danger"
+                    : "primary"
+                }
+                loading={resolveConflict.isPending}
+                disabled={resolveConflict.isPending}
+                onClick={() =>
+                  resolveConflict.mutate({
+                    itemId: activeConflict.media_item_id,
+                    action: singleConflictAction,
+                  })
+                }
+              >
+                确认执行
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-3">
+            <Alert tone="info">
+              删除操作仅停用条目、拉黑错误分享源并撤回 STRM，不会删除夸克个人网盘里的任何文件。
+            </Alert>
+            <div className="rounded-field border border-line bg-fill/40 p-3 text-xs">
+              <p className="font-medium text-ink">冲突目录：{activeConflict.path}</p>
+              <p className="mt-1 text-ink-soft">
+                待发布项文件：
+                {activeConflict.conflict_item?.filenames?.join(" / ") || "无关联文件"}
+              </p>
+              <p className="mt-1 text-ink-soft">
+                原占用者文件：
+                {activeConflict.existing_owner
+                  ? activeConflict.existing_owner.filenames?.join(" / ") || "无关联文件"
+                  : "未匹配到库内条目"}
+              </p>
+            </div>
+            <div className="space-y-2">
+              {(
+                [
+                  {
+                    value: "delete_conflict" as const,
+                    title: "删除待发布冲突项（保留原目录）",
+                    desc: "停用新条目并拉黑其来源，保持原占用目录不变。",
+                    disabled: false,
+                  },
+                  {
+                    value: "replace_owner" as const,
+                    title: "删除原占用者，由新条目接管",
+                    desc: "撤回并停用旧占用目录（拉黑其来源），将新条目发布到标准目录。",
+                    disabled: !activeConflict.existing_owner_id,
+                  },
+                  {
+                    value: "delete_both" as const,
+                    title: "同时删除双方（双删错配/垃圾）",
+                    desc: "同时停用冲突双方、拉黑两边来源并清理残留目录。",
+                    disabled: !activeConflict.existing_owner_id,
+                  },
+                  {
+                    value: "keep_both" as const,
+                    title: "保留两者（分配独立目录）",
+                    desc: `仅同名不同真片适用：新条目将发布至 ${activeConflict.suggested_path}`,
+                    disabled: false,
+                  },
+                ]
+              ).map((opt) => (
+                <label
+                  key={opt.value}
+                  className={`flex cursor-pointer items-start gap-2.5 rounded-field border p-3 transition ${
+                    opt.disabled
+                      ? "cursor-not-allowed border-line/60 bg-fill/30 opacity-50"
+                      : singleConflictAction === opt.value
+                        ? "border-accent-line bg-accent-soft/40"
+                        : "border-line hover:bg-fill/40"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="single-conflict-action"
+                    className="mt-0.5 accent-accent"
+                    disabled={opt.disabled}
+                    checked={singleConflictAction === opt.value}
+                    onChange={() => setSingleConflictAction(opt.value)}
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2 text-xs font-medium text-ink">
+                      {opt.title}
+                      {activeConflict.recommended_action === opt.value && (
+                        <Badge tone="accent">推荐</Badge>
+                      )}
+                    </span>
+                    <span className="mt-0.5 block break-all text-2xs text-ink-faint">{opt.desc}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {batchModalOpen && !!conflicts.data?.items.length && (
+        <Modal
+          title={`一键批量处理目录冲突（共 ${conflicts.data.items.length} 条）`}
+          onClose={() => setBatchModalOpen(false)}
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setBatchModalOpen(false)}>
+                取消
+              </Button>
+              <Button
+                loading={resolveBatch.isPending}
+                disabled={
+                  resolveBatch.isPending ||
+                  batchSummary.delete_conflict +
+                    batchSummary.replace_owner +
+                    batchSummary.delete_both +
+                    batchSummary.keep_both ===
+                    0
+                }
+                onClick={() =>
+                  resolveBatch.mutate(
+                    conflicts.data!.items.map((row) => ({
+                      media_item_id: row.media_item_id,
+                      action: batchDecisions[row.media_item_id] || "skip",
+                    })),
+                  )
+                }
+              >
+                确认一键处理（
+                {batchSummary.delete_conflict +
+                  batchSummary.replace_owner +
+                  batchSummary.delete_both +
+                  batchSummary.keep_both}{" "}
+                项）
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-2xs font-medium text-ink-faint">统一预设：</span>
+              <Button size="sm" variant="secondary" onClick={() => applyBatchPreset("recommended")}>
+                按智能推荐
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => applyBatchPreset("delete_conflict")}>
+                全部删冲突项
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => applyBatchPreset("delete_both")}>
+                全部双删
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => applyBatchPreset("keep_both")}>
+                全部保留独立目录
+              </Button>
+            </div>
+
+            <div className="max-h-[48vh] space-y-2 overflow-y-auto pr-1">
+              {conflicts.data.items.map((row) => {
+                const chosen = batchDecisions[row.media_item_id] || "skip";
+                return (
+                  <div
+                    key={row.media_item_id}
+                    className="rounded-field border border-line bg-surface p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-semibold text-ink">{row.title}</p>
+                        <p className="truncate text-2xs text-ink-faint">{row.path}</p>
+                      </div>
+                      <select
+                        aria-label={`${row.title} 处理动作`}
+                        className="sw-field !min-h-8 w-auto text-xs"
+                        value={chosen}
+                        onChange={(e) =>
+                          setBatchDecisions((cur) => ({
+                            ...cur,
+                            [row.media_item_id]: e.target.value as ConflictAction,
+                          }))
+                        }
+                      >
+                        <option value="delete_conflict">{conflictActionLabels.delete_conflict}</option>
+                        {row.existing_owner_id && (
+                          <option value="replace_owner">{conflictActionLabels.replace_owner}</option>
+                        )}
+                        {row.existing_owner_id && (
+                          <option value="delete_both">{conflictActionLabels.delete_both}</option>
+                        )}
+                        <option value="keep_both">{conflictActionLabels.keep_both}</option>
+                        <option value="skip">{conflictActionLabels.skip}</option>
+                      </select>
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-1 gap-1 text-2xs text-ink-soft sm:grid-cols-2">
+                      <p className="truncate" title={row.conflict_item?.filenames?.join(" / ")}>
+                        新：{row.conflict_item?.filenames?.[0] || "无文件"}
+                      </p>
+                      <p className="truncate" title={row.existing_owner?.filenames?.join(" / ")}>
+                        原：{row.existing_owner?.filenames?.[0] || "无库内条目"}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="rounded-field bg-fill/60 px-3 py-2 text-2xs text-ink-soft">
+              本次执行计划：删冲突项 <strong className="text-ink">{batchSummary.delete_conflict}</strong> ·
+              替换原项 <strong className="text-ink">{batchSummary.replace_owner}</strong> ·
+              双删 <strong className="text-critical-ink">{batchSummary.delete_both}</strong> ·
+              保留独立目录 <strong className="text-ink">{batchSummary.keep_both}</strong> ·
+              跳过 <strong className="text-ink">{batchSummary.skip}</strong>。
+              仅停用条目并撤回 STRM，不会删夸克网盘原文件。
+            </div>
+          </div>
         </Modal>
       )}
 

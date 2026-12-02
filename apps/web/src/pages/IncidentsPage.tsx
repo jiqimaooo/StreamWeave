@@ -68,7 +68,7 @@ const kindFilterOptions = [
   { value: "resource_found", label: "资源已找到" },
 ];
 
-export default function IncidentsPage() {
+export default function IncidentsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const client = useQueryClient();
   const toast = useToast();
   const [status, setStatus] = useState("open");
@@ -167,30 +167,54 @@ export default function IncidentsPage() {
 
   return (
     <div>
-      <PageHeader
-        title="待处理异常"
-        desc="把失败原因、重复次数和处理入口放在一起，支持筛选与批量跟进。"
-        action={
-          <>
-            <Button variant="secondary" onClick={refresh}>
-              <RefreshIcon className="size-3.5" />
-              刷新
-            </Button>
-            {status === "open" && (incidents.data?.open_count ?? 0) > 0 && (
-              <Button
-                variant="secondary"
-                disabled={batchAction.isPending}
-                onClick={() => setConfirmBatchResolve("all_open")}
-              >
-                全部标记解决
+      {!embedded && (
+        <PageHeader
+          title="待处理异常"
+          desc="把失败原因、重复次数和处理入口放在一起，支持筛选与批量跟进。"
+          action={
+            <>
+              <Button variant="secondary" onClick={refresh}>
+                <RefreshIcon className="size-3.5" />
+                刷新
               </Button>
-            )}
-            <Button variant="secondary" onClick={() => setSettingsOpen(true)} disabled={!settings.data}>
-              通知设置
+              {status === "open" && (incidents.data?.open_count ?? 0) > 0 && (
+                <Button
+                  variant="secondary"
+                  disabled={batchAction.isPending}
+                  onClick={() => setConfirmBatchResolve("all_open")}
+                >
+                  全部标记解决
+                </Button>
+              )}
+              <Button variant="secondary" onClick={() => setSettingsOpen(true)} disabled={!settings.data}>
+                通知设置
+              </Button>
+            </>
+          }
+        />
+      )}
+
+      {embedded && (
+        <div className="mb-4 flex flex-wrap items-center justify-end gap-2">
+          <Button variant="secondary" size="sm" onClick={refresh}>
+            <RefreshIcon className="size-3.5" />
+            刷新
+          </Button>
+          {status === "open" && (incidents.data?.open_count ?? 0) > 0 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={batchAction.isPending}
+              onClick={() => setConfirmBatchResolve("all_open")}
+            >
+              全部标记解决
             </Button>
-          </>
-        }
-      />
+          )}
+          <Button variant="secondary" size="sm" onClick={() => setSettingsOpen(true)} disabled={!settings.data}>
+            通知设置
+          </Button>
+        </div>
+      )}
 
       {settings.error && (
         <div className="mb-4">

@@ -1094,12 +1094,121 @@ async def op_catalog_update() -> dict:
             publish=False,
             wait_for_lock=True,
             report_key="tmdb_sync",
+            max_batches=8,
         ))
+
+
+async def op_quality_upgrade() -> dict:
+    from internal.discovery.quality_upgrade import (
+        QUALITY_UPGRADE_TASK_KEY,
+        parse_quality_upgrade_config,
+        run_quality_upgrade,
+    )
+
+    settings = await _settings()
+    factory = get_session_factory()
+    async with factory() as session:
+        await ensure_task_states(session)
+        state = await session.get(TaskState, QUALITY_UPGRADE_TASK_KEY)
+        assert state is not None
+        config = parse_quality_upgrade_config(state.task_config)
+        try:
+            previous_detail = json.loads(state.result_detail or "{}")
+        except (TypeError, ValueError):
+            previous_detail = {}
+        previous_checked = (
+            previous_detail.get("_checked_at")
+            if isinstance(previous_detail.get("_checked_at"), dict)
+            else {}
+        )
+
+    enabled = config.enabled_libraries()
+    if not enabled:
+        return {
+            "status": "skipped",
+            "skipped": True,
+            "completed": 0,
+            "total": 0,
+            "success": 0,
+            "failed": 0,
+            "phase": "未勾选任何需要洗版的媒体库",
+        }
+
+    async def _report_progress(
+        phase: str, completed: int, total: int, success: int, failed: int
+    ) -> None:
+        async with factory() as ps:
+            await update_task_progress(
+                ps,
+                QUALITY_UPGRADE_TASK_KEY,
+                phase=phase,
+                completed=completed,
+                total=total,
+                success_count=success,
+                failure_count=failed,
+            )
+            await ps.commit()
+
+    async def _check_stop() -> bool:
+        async with factory() as cs:
+            row = await cs.get(TaskState, QUALITY_UPGRADE_TASK_KEY)
+            return bool(row and row.cancel_requested)
+
+    report = await run_quality_upgrade(
+        settings,
+        config,
+        previous_checked_at=previous_checked,
+        on_progress=_report_progress,
+        is_stop_requested=_check_stop,
+    )
+
+    async with factory() as session:
+        state = await session.get(TaskState, QUALITY_UPGRADE_TASK_KEY)
+        if state is not None:
+            state.result_detail = json.dumps(
+                report.to_result_detail(),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        if report.upgraded_items > 0:
+            try:
+                from internal.incidents import send_ingest_summary_notification
+
+                titles = [
+                    f"{row['title']}（{row['to_spec']}）"
+                    for row in report.recent_upgrades[:8]
+                ]
+                await send_ingest_summary_notification(
+                    session,
+                    titles=titles,
+                    total_new=report.upgraded_items,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        await session.commit()
+
+    phase = (
+        f"已按要求停止：扫描 {report.scanned} 部，升级 {report.upgraded_items} 部"
+        if report.stopped_early
+        else f"洗版完成：扫描 {report.scanned} 部，升级 {report.upgraded_items} 部（{report.upgraded_files} 个文件）"
+    )
+    return {
+        "scanned": report.scanned,
+        "upgraded_items": report.upgraded_items,
+        "upgraded_files": report.upgraded_files,
+        "mismatch_fixed": report.mismatch_fixed,
+        "completed": report.scanned,
+        "total": report.scanned,
+        "success": report.upgraded_items,
+        "failed": report.errors,
+        "phase": phase,
+    }
 
 
 OPERATIONS: dict[str, Operation] = {
     "catalog_supplement": op_supplement,
     "tmdb_sync": op_catalog_update,
+    "quality_upgrade": op_quality_upgrade,
     "quark_cache_cleanup": op_quark_cache_cleanup,
     "resource_availability": op_library_maintenance,
     RESOURCE_MATCH_AUDIT_KEY: op_resource_match_audit,
@@ -1219,6 +1328,7 @@ async def run_catalog_supplement(
     publish: bool = True,
     wait_for_lock: bool = False,
     report_key: str = "catalog_supplement",
+    max_batches: int | None = None,
 ) -> dict:
     """Drain productive supplement batches, then return to the idle schedule."""
     if not wait_for_lock and supplement_drain_lock.locked():
@@ -1227,6 +1337,7 @@ async def run_catalog_supplement(
         return await _drain_catalog_supplement(
             allow_disabled=allow_disabled, request_only=request_only,
             after_batch=after_batch, publish=publish, report_key=report_key,
+            max_batches=max_batches,
         )
 
 
@@ -1237,7 +1348,9 @@ async def _drain_catalog_supplement(
     after_batch: Callable[[dict], Awaitable[None]] | None = None,
     publish: bool = True,
     report_key: str = "catalog_supplement",
+    max_batches: int | None = None,
 ) -> dict:
+    from adapters.quark.share_guard import is_share_circuit_open
     affected_ids: set[str] = set()
     first_batch = True
     batches_run = 0
@@ -1307,6 +1420,17 @@ async def _drain_catalog_supplement(
         if int(batch.get("work_progressed", 0)) <= 0:
             await reset_catalog_supplement_idle_schedule()
             return _aggregate()
+        if is_share_circuit_open():
+            aggregated = _aggregate()
+            aggregated["status"] = "partial"
+            aggregated["phase"] = "夸克分享接口触发限流，已保存本轮补库进度并提前进入目录发布"
+            return aggregated
+        if max_batches is not None and batches_run >= max_batches:
+            aggregated = _aggregate()
+            if int(last_result.get("queue_remaining") or 0) > 0:
+                aggregated["status"] = "partial"
+                aggregated["phase"] = f"本轮已完成 {batches_run} 批补库，剩余目标留待下次继续"
+            return aggregated
         if not await _catalog_work_remaining():
             await reset_catalog_supplement_idle_schedule(
                 recheck_work=True,

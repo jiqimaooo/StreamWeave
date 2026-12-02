@@ -83,7 +83,7 @@ const providerCopy: Record<Provider, { title: string; desc: string; tag: string 
   },
 };
 
-export default function SearchSourcesPage() {
+export default function SearchSourcesPage({ embedded = false }: { embedded?: boolean } = {}) {
   const client = useQueryClient();
   const toast = useToast();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -302,10 +302,12 @@ export default function SearchSourcesPage() {
 
   return (
     <div>
-      <PageHeader
-        title="搜索来源"
-        desc="选择频道目录、在线管理自定义频道，并支持按健康度排序和批量启停"
-      />
+      {!embedded && (
+        <PageHeader
+          title="搜索来源"
+          desc="选择频道目录、在线管理自定义频道，并支持按健康度排序和批量启停"
+        />
+      )}
 
       <section className="mb-4 grid gap-3 md:grid-cols-2" aria-label="搜索来源类型">
         {(["pansou", "custom"] as Provider[]).map((provider) => {

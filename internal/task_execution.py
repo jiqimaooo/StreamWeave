@@ -19,7 +19,7 @@ from internal.db.models import TaskState
 from internal.monitoring import add_event, ensure_task_states, update_task_progress
 
 logger = get_logger(__name__)
-TASK_LEASE_SECONDS = 60
+TASK_LEASE_SECONDS = 120
 TASK_HEARTBEAT_SECONDS = 10
 current_task_owner: ContextVar[tuple[str, str] | None] = ContextVar("task_owner", default=None)
 
@@ -58,7 +58,7 @@ async def _heartbeat(key: str, owner: str) -> None:
     while True:
         await asyncio.sleep(TASK_HEARTBEAT_SECONDS)
         now = datetime.now(timezone.utc)
-        async with asyncio.timeout(TASK_HEARTBEAT_SECONDS), factory() as session:
+        async with asyncio.timeout(max(15, TASK_HEARTBEAT_SECONDS)), factory() as session:
             result = await session.execute(
                 update(TaskState).execution_options(synchronize_session=False).where(
                     TaskState.key == key, TaskState.run_owner == owner,

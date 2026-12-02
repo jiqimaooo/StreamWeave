@@ -103,7 +103,12 @@ async def test_recent_channel_index_is_reused(session):
 @pytest.mark.asyncio
 async def test_public_api_exposes_three_workflows_and_protects_internal_schedules(client, auth_headers, session):
     response = await client.get("/api/v1/tasks", headers=auth_headers)
-    assert [row["key"] for row in response.json()] == ["resource_availability", "tmdb_sync", "quark_cache_cleanup"]
+    assert [row["key"] for row in response.json()] == [
+        "resource_availability",
+        "tmdb_sync",
+        "quality_upgrade",
+        "quark_cache_cleanup",
+    ]
     assert (await client.patch("/api/v1/tasks/catalog_cleanup/schedule", headers=auth_headers,
                                json={"enabled": True})).status_code == 404
     assert (await client.post("/api/v1/tasks/catalog_cleanup/run", headers=auth_headers)).status_code == 404

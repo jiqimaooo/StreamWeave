@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 from PIL import Image, ImageDraw, ImageFont
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -241,18 +241,31 @@ class CatalogGenerator:
             if credit.person is not None
         ]
 
+    @staticmethod
+    def _persist_nfo_text(path: Path, content: str, relative_parent: str) -> bool:
+        update_plan = plan_nfo_update(path, content, relative_parent)
+        return write_nfo_update(update_plan)
+
     def _write_item_nfo(self, path: Path, item: MediaItem) -> bool:
         content = render_item_nfo(
             item,
             self._credit_views(list(item.credits)),
             path.parent,
         )
-        update = plan_nfo_update(
+        return self._persist_nfo_text(path, content, str(path.parent.relative_to(self.root)))
+
+    async def _write_item_nfo_async(self, path: Path, item: MediaItem) -> bool:
+        content = render_item_nfo(
+            item,
+            self._credit_views(list(item.credits)),
+            path.parent,
+        )
+        return await publication_io(
+            self._persist_nfo_text,
             path,
             content,
             str(path.parent.relative_to(self.root)),
         )
-        return write_nfo_update(update)
 
     def _write_movie_nfo(self, path: Path, item: MediaItem) -> bool:
         return self._write_item_nfo(path, item)
@@ -260,16 +273,14 @@ class CatalogGenerator:
     def _write_tvshow_nfo(self, path: Path, item: MediaItem) -> bool:
         return self._write_item_nfo(path, item)
 
-    def _write_episode_nfo(
+    def _render_episode_nfo_text(
         self,
         path: Path,
         item: MediaItem,
         episode: MediaEpisode | None,
         season: int,
         ep_num: int,
-        metadata: dict | None = None,
-    ) -> bool:
-        del metadata
+    ) -> str:
         resolved = episode or MediaEpisode(
             id=f"{item.id}:{season}:{ep_num}",
             media_item_id=item.id,
@@ -290,13 +301,36 @@ class CatalogGenerator:
             tmdb_id=resolved.tmdb_id,
         )
         credits = self._credit_views(list(resolved.credits)) if episode else []
-        content = render_episode_nfo(item, view, credits, path)
-        update = plan_nfo_update(
+        return render_episode_nfo(item, view, credits, path)
+
+    def _write_episode_nfo(
+        self,
+        path: Path,
+        item: MediaItem,
+        episode: MediaEpisode | None,
+        season: int,
+        ep_num: int,
+        metadata: dict | None = None,
+    ) -> bool:
+        del metadata
+        content = self._render_episode_nfo_text(path, item, episode, season, ep_num)
+        return self._persist_nfo_text(path, content, str(path.parent.parent.relative_to(self.root)))
+
+    async def _write_episode_nfo_async(
+        self,
+        path: Path,
+        item: MediaItem,
+        episode: MediaEpisode | None,
+        season: int,
+        ep_num: int,
+    ) -> bool:
+        content = self._render_episode_nfo_text(path, item, episode, season, ep_num)
+        return await publication_io(
+            self._persist_nfo_text,
             path,
             content,
             str(path.parent.parent.relative_to(self.root)),
         )
-        return write_nfo_update(update)
 
     @staticmethod
     def _write_xml(path: Path, root: ET.Element) -> None:
@@ -446,33 +480,20 @@ class CatalogGenerator:
             (self.strm_root / sub).mkdir(parents=True, exist_ok=True)
 
         result = GenerateResult()
-        q = select(MediaItem).options(
-            selectinload(MediaItem.files)
-            .selectinload(MediaFile.episode)
-            .selectinload(MediaEpisode.credits)
-            .selectinload(MediaCredit.person),
-            selectinload(MediaItem.files).selectinload(MediaFile.sources),
-            selectinload(MediaItem.credits).selectinload(MediaCredit.person),
-            selectinload(MediaItem.episodes)
-            .selectinload(MediaEpisode.credits)
-            .selectinload(MediaCredit.person),
-        ).execution_options(populate_existing=True)
+        id_query = select(MediaItem.id).order_by(MediaItem.id)
         if not include_inactive and item_ids is None and not preserve_item_ids:
-            q = q.where(MediaItem.status.in_([ItemStatus.active, ItemStatus.unmatched]))
+            id_query = id_query.where(MediaItem.status.in_([ItemStatus.active, ItemStatus.unmatched]))
         if item_ids is not None:
             if not item_ids:
                 if cleanup_hot:
                     result.removed += await publication_io(self._remove_stale_hot_files, set())
                 return result
-            q = q.where(MediaItem.id.in_(item_ids))
+            id_query = id_query.where(MediaItem.id.in_(item_ids))
 
-        rows = (await self.session.execute(q)).scalars().all()
-        previous_logical_paths = {
-            item.id: {
-                media_file.id: media_file.logical_path for media_file in item.files
-            }
-            for item in rows
-        }
+        target_ids = list((await self.session.execute(id_query)).scalars().all())
+        batch_size = 200
+        multi_batch = item_ids is None and len(target_ids) > batch_size
+
         douban_hot_items = {
             item_id: rank
             for item_id, rank in (
@@ -536,10 +557,24 @@ class CatalogGenerator:
                 douban_variety_items[target.matched_media_item_id] = rank
         expected_dirs: set[Path] = set()
         expected_files: set[Path] = set()
-        processed_items: dict[str, MediaItem] = {}
+        previous_logical_paths: dict[str, dict[str, str | None]] = {}
+        cleanup_items: dict[str, SimpleNamespace] = {}
+        unpublishable_item_ids: set[str] = set()
         expected_files_by_item: dict[str, set[Path]] = {}
-        if preserve_item_ids:
-            owners = {row.id for item in rows if item.id in preserve_item_ids for row in item.files}
+        preserve_set = set(preserve_item_ids or set())
+        if preserve_set:
+            preserve_list = list(preserve_set)
+            owners: set[str] = set()
+            for start in range(0, len(preserve_list), 1000):
+                owners.update(
+                    (
+                        await self.session.execute(
+                            select(MediaFile.id).where(
+                                MediaFile.media_item_id.in_(preserve_list[start : start + 1000])
+                            )
+                        )
+                    ).scalars()
+                )
 
             def _scan_preserved() -> tuple[set[Path], set[Path]]:
                 kept_files: set[Path] = set()
@@ -559,192 +594,225 @@ class CatalogGenerator:
             expected_files.update(preserved_files)
             expected_dirs.update(preserved_dirs)
 
+        def _snapshot_processed(item: MediaItem, *, publishable: bool) -> None:
+            cleanup_items[item.id] = SimpleNamespace(
+                id=item.id,
+                files=[
+                    SimpleNamespace(id=row.id, logical_path=row.logical_path)
+                    for row in item.files
+                ],
+            )
+            if not publishable:
+                unpublishable_item_ids.add(item.id)
+
+        work_ids = [mid for mid in target_ids if mid not in preserve_set]
         image_client = httpx.AsyncClient(
             timeout=20,
             follow_redirects=True,
             transport=self.transport,
         )
         try:
-            for item in rows:
-                await asyncio.sleep(0)
-                if item.id in (preserve_item_ids or set()):
-                    continue
-                if item.media_type == MediaType.movie:
-                    cleaned_year = explicit_release_year(item.title or "") or item.year
-                    if item.year != cleaned_year:
-                        item.year = cleaned_year
-                    cleaned_title = clean_media_title(item.title or "", cleaned_year)
-                elif is_short_drama(item):
-                    cleaned_title = clean_short_drama_title(item.title or "")
-                else:
-                    cleaned_title = clean_media_title(item.title or "", item.year)
-                if item.title != cleaned_title:
-                    item.title = cleaned_title
-                if not is_publishable_media(item):
-                    processed_items[item.id] = item
-                    expected_files_by_item[item.id] = set()
-                    continue
-                try:
-                    if (
-                        fetch_episode_metadata
-                        and item.media_type
-                        in {MediaType.tv, MediaType.anime, MediaType.documentary}
-                        and item.tmdb_id
-                        and '"episode_metadata_schema_version":2'
-                        not in (item.extra_meta or "")
-                    ):
-                        tmdb = TMDBClient(self.settings, self.transport)
-                        if tmdb.configured:
-                            episode_errors = await persist_existing_episode_metadata(
-                                self.session, tmdb, item
-                            )
-                            result.errors.extend(
-                                f"{item.title}: {error}" for error in episode_errors
-                            )
-                            item = (
-                                await self.session.execute(
-                                    select(MediaItem)
-                                    .where(MediaItem.id == item.id)
-                                    .options(
-                                        selectinload(MediaItem.files)
-                                        .selectinload(MediaFile.episode)
-                                        .selectinload(MediaEpisode.credits)
-                                        .selectinload(MediaCredit.person),
-                                        selectinload(MediaItem.files).selectinload(
-                                            MediaFile.sources
-                                        ),
-                                        selectinload(MediaItem.credits).selectinload(
-                                            MediaCredit.person
-                                        ),
-                                        selectinload(MediaItem.episodes)
-                                        .selectinload(MediaEpisode.credits)
-                                        .selectinload(MediaCredit.person),
-                                    )
-                                    .execution_options(populate_existing=True)
-                                )
-                            ).scalar_one()
-                    cache_artwork = any(
-                        is_remote_artwork_url(value)
-                        for value in (item.poster_path, item.backdrop_path)
-                    )
+            for start in range(0, len(work_ids), batch_size):
+                batch_ids = work_ids[start : start + batch_size]
+                q = select(MediaItem).where(MediaItem.id.in_(batch_ids)).options(
+                    selectinload(MediaItem.files)
+                    .selectinload(MediaFile.episode)
+                    .selectinload(MediaEpisode.credits)
+                    .selectinload(MediaCredit.person),
+                    selectinload(MediaItem.files).selectinload(MediaFile.sources),
+                    selectinload(MediaItem.credits).selectinload(MediaCredit.person),
+                    selectinload(MediaItem.episodes)
+                    .selectinload(MediaEpisode.credits)
+                    .selectinload(MediaCredit.person),
+                ).execution_options(populate_existing=True)
+                rows = (await self.session.execute(q)).scalars().all()
+                for item in rows:
+                    previous_logical_paths[item.id] = {
+                        media_file.id: media_file.logical_path for media_file in item.files
+                    }
+                for item in rows:
+                    await asyncio.sleep(0)
                     if item.media_type == MediaType.movie:
-                        dirs, files = await self._generate_movie(
-                            item, result, image_client, cache_artwork
+                        cleaned_year = explicit_release_year(item.title or "") or item.year
+                        if item.year != cleaned_year:
+                            item.year = cleaned_year
+                        cleaned_title = clean_media_title(item.title or "", cleaned_year)
+                    elif is_short_drama(item):
+                        cleaned_title = clean_short_drama_title(item.title or "")
+                    else:
+                        cleaned_title = clean_media_title(item.title or "", item.year)
+                    if item.title != cleaned_title:
+                        item.title = cleaned_title
+                    if not is_publishable_media(item):
+                        _snapshot_processed(item, publishable=False)
+                        expected_files_by_item[item.id] = set()
+                        continue
+                    try:
+                        if (
+                            fetch_episode_metadata
+                            and item.media_type
+                            in {MediaType.tv, MediaType.anime, MediaType.documentary}
+                            and item.tmdb_id
+                            and '"episode_metadata_schema_version":2'
+                            not in (item.extra_meta or "")
+                        ):
+                            tmdb = TMDBClient(self.settings, self.transport)
+                            if tmdb.configured:
+                                episode_errors = await persist_existing_episode_metadata(
+                                    self.session, tmdb, item
+                                )
+                                result.errors.extend(
+                                    f"{item.title}: {error}" for error in episode_errors
+                                )
+                                item = (
+                                    await self.session.execute(
+                                        select(MediaItem)
+                                        .where(MediaItem.id == item.id)
+                                        .options(
+                                            selectinload(MediaItem.files)
+                                            .selectinload(MediaFile.episode)
+                                            .selectinload(MediaEpisode.credits)
+                                            .selectinload(MediaCredit.person),
+                                            selectinload(MediaItem.files).selectinload(
+                                                MediaFile.sources
+                                            ),
+                                            selectinload(MediaItem.credits).selectinload(
+                                                MediaCredit.person
+                                            ),
+                                            selectinload(MediaItem.episodes)
+                                            .selectinload(MediaEpisode.credits)
+                                            .selectinload(MediaCredit.person),
+                                        )
+                                        .execution_options(populate_existing=True)
+                                    )
+                                ).scalar_one()
+                        cache_artwork = any(
+                            is_remote_artwork_url(value)
+                            for value in (item.poster_path, item.backdrop_path)
                         )
-                        expected_dirs.update(dirs)
-                        expected_files.update(files)
-                        item_files = set(files)
-                        if item.id in douban_hot_items:
-                            hot_dirs, hot_files = await publication_io(self._mirror_hot_paths,
-                                files,
-                                self.strm_root / "电影",
-                                self.strm_root / DOUBAN_HOT_MOVIE_ROOT,
-                                douban_hot_items[item.id],
+                        if item.media_type == MediaType.movie:
+                            dirs, files = await self._generate_movie(
+                                item, result, image_client, cache_artwork
                             )
-                            expected_dirs.update(hot_dirs)
-                            expected_files.update(hot_files)
-                            item_files.update(hot_files)
-                        if item.id in douban_top250_items:
-                            top_rank = douban_top250_items[item.id]
-                            top_dirs, top_files = await publication_io(self._mirror_hot_paths,
-                                files,
-                                self.strm_root / "电影",
-                                self.strm_root / DOUBAN_TOP250_ROOT,
-                                top_rank,
-                                prefix_strm=f"Top {top_rank:03d}. ",
-                                title_prefix=f"Top {top_rank}. ",
+                            expected_dirs.update(dirs)
+                            expected_files.update(files)
+                            item_files = set(files)
+                            if item.id in douban_hot_items:
+                                hot_dirs, hot_files = await publication_io(self._mirror_hot_paths,
+                                    files,
+                                    self.strm_root / "电影",
+                                    self.strm_root / DOUBAN_HOT_MOVIE_ROOT,
+                                    douban_hot_items[item.id],
+                                )
+                                expected_dirs.update(hot_dirs)
+                                expected_files.update(hot_files)
+                                item_files.update(hot_files)
+                            if item.id in douban_top250_items:
+                                top_rank = douban_top250_items[item.id]
+                                top_dirs, top_files = await publication_io(self._mirror_hot_paths,
+                                    files,
+                                    self.strm_root / "电影",
+                                    self.strm_root / DOUBAN_TOP250_ROOT,
+                                    top_rank,
+                                    prefix_strm=f"Top {top_rank:03d}. ",
+                                    title_prefix=f"Top {top_rank}. ",
+                                )
+                                expected_dirs.update(top_dirs)
+                                expected_files.update(top_files)
+                                item_files.update(top_files)
+                            result.movies += 1
+                        elif item.media_type in (
+                            MediaType.tv,
+                            MediaType.anime,
+                            MediaType.documentary,
+                        ):
+                            episode_image_size = (
+                                "original"
+                                if (
+                                    item.id in douban_hot_items
+                                    or item.id in douban_top250_items
+                                    or item.id in douban_variety_items
+                                )
+                                else "w780"
                             )
-                            expected_dirs.update(top_dirs)
-                            expected_files.update(top_files)
-                            item_files.update(top_files)
-                        result.movies += 1
-                    elif item.media_type in (
-                        MediaType.tv,
-                        MediaType.anime,
-                        MediaType.documentary,
-                    ):
-                        episode_image_size = (
-                            "original"
+                            dirs, files = await self._generate_series(
+                                item,
+                                result,
+                                image_client,
+                                cache_artwork,
+                                fetch_episode_metadata,
+                                episode_image_size,
+                            )
+                            expected_dirs.update(dirs)
+                            expected_files.update(files)
+                            item_files = set(files)
                             if (
                                 item.id in douban_hot_items
-                                or item.id in douban_top250_items
-                                or item.id in douban_variety_items
+                                and item.media_type == MediaType.tv
+                                and not is_short_drama(item)
+                                and not is_variety(item)
+                            ):
+                                hot_dirs, hot_files = await publication_io(self._mirror_hot_paths,
+                                    files,
+                                    self.strm_root / "电视剧",
+                                    self.strm_root / DOUBAN_HOT_TV_ROOT,
+                                    douban_hot_items[item.id],
+                                )
+                                expected_dirs.update(hot_dirs)
+                                expected_files.update(hot_files)
+                                item_files.update(hot_files)
+                            if (
+                                item.id in douban_variety_items
+                                and is_variety(item)
+                            ):
+                                variety_dirs, variety_files = await publication_io(self._mirror_hot_paths,
+                                    files,
+                                    self.strm_root / "综艺",
+                                    self.strm_root / DOUBAN_HOT_VARIETY_ROOT,
+                                    douban_variety_items[item.id],
+                                )
+                                expected_dirs.update(variety_dirs)
+                                expected_files.update(variety_files)
+                                item_files.update(variety_files)
+                            result.shows += 1
+                        _snapshot_processed(item, publishable=True)
+                        expected_files_by_item[item.id] = item_files
+                        await publication_io(self.failures.resolve, "generate", f"media_item:{item.id}")
+                        await resolve_incident(self.session, f"directory:{item.id}", reset_fingerprint=True)
+                    except Exception as exc:  # noqa: BLE001
+                        if isinstance(exc, PublishPathConflict):
+                            _snapshot_processed(item, publishable=True)
+                            expected_files_by_item[item.id] = set()
+                            await record_incident(
+                                self.session, kind="directory", dedup_key=f"directory:{item.id}",
+                                title=f"目录冲突：{item.title}", message=str(exc), fingerprint=str(exc),
+                                context={"media_item_id": item.id}, action_path=f"/media?item={item.id}",
                             )
-                            else "w780"
+                        logger.exception("Generate failed for %s", item.title)
+                        result.errors.append(f"{item.title}: {exc}")
+                        await publication_io(
+                            self.failures.record,
+                            "generate",
+                            f"media_item:{item.id}",
+                            item.title,
+                            str(exc),
+                            detail={"media_item_id": item.id},
                         )
-                        dirs, files = await self._generate_series(
-                            item,
-                            result,
-                            image_client,
-                            cache_artwork,
-                            fetch_episode_metadata,
-                            episode_image_size,
-                        )
-                        expected_dirs.update(dirs)
-                        expected_files.update(files)
-                        item_files = set(files)
-                        if (
-                            item.id in douban_hot_items
-                            and item.media_type == MediaType.tv
-                            and not is_short_drama(item)
-                            and not is_variety(item)
-                        ):
-                            hot_dirs, hot_files = await publication_io(self._mirror_hot_paths,
-                                files,
-                                self.strm_root / "电视剧",
-                                self.strm_root / DOUBAN_HOT_TV_ROOT,
-                                douban_hot_items[item.id],
-                            )
-                            expected_dirs.update(hot_dirs)
-                            expected_files.update(hot_files)
-                            item_files.update(hot_files)
-                        if (
-                            item.id in douban_variety_items
-                            and is_variety(item)
-                        ):
-                            variety_dirs, variety_files = await publication_io(self._mirror_hot_paths,
-                                files,
-                                self.strm_root / "综艺",
-                                self.strm_root / DOUBAN_HOT_VARIETY_ROOT,
-                                douban_variety_items[item.id],
-                            )
-                            expected_dirs.update(variety_dirs)
-                            expected_files.update(variety_files)
-                            item_files.update(variety_files)
-                        result.shows += 1
-                    processed_items[item.id] = item
-                    expected_files_by_item[item.id] = item_files
-                    self.failures.resolve("generate", f"media_item:{item.id}")
-                    await resolve_incident(self.session, f"directory:{item.id}", reset_fingerprint=True)
-                except Exception as exc:  # noqa: BLE001
-                    if isinstance(exc, PublishPathConflict):
-                        processed_items[item.id] = item
-                        expected_files_by_item[item.id] = set()
-                        await record_incident(
-                            self.session, kind="directory", dedup_key=f"directory:{item.id}",
-                            title=f"目录冲突：{item.title}", message=str(exc), fingerprint=str(exc),
-                            context={"media_item_id": item.id}, action_path=f"/media?item={item.id}",
-                        )
-                    logger.exception("Generate failed for %s", item.title)
-                    result.errors.append(f"{item.title}: {exc}")
-                    self.failures.record(
-                        "generate",
-                        f"media_item:{item.id}",
-                        item.title,
-                        str(exc),
-                        detail={"media_item_id": item.id},
-                    )
+                await self.session.flush()
+                if multi_batch:
+                    # Release heavy selectinload graphs between batches so large libraries
+                    # never stall the event loop or exhaust worker memory.
+                    self.session.expire_all()
+                await asyncio.sleep(0)
         finally:
             await image_client.aclose()
 
         # Filesystem traversal can take minutes on large libraries. Snapshot only
         # loaded scalars so the thread never accesses or mutates ORM instances.
-        cleanup_items = {
-            key: SimpleNamespace(id=item.id, files=[
-                SimpleNamespace(id=row.id, logical_path=row.logical_path)
-                for row in item.files
-            ])
-            for key, item in processed_items.items()
+        before_cleanup_paths = {
+            row.id: row.logical_path
+            for snapshot in cleanup_items.values()
+            for row in snapshot.files
         }
         removed, changed_paths = await publication_io(
             self._remove_stale_item_files, cleanup_items,
@@ -752,10 +820,14 @@ class CatalogGenerator:
             preserve_artwork=preserve_artwork,
         )
         for key, snapshot in cleanup_items.items():
-            paths_by_id = {row.id: row.logical_path for row in snapshot.files}
-            for media_file in processed_items[key].files:
-                media_file.logical_path = paths_by_id[media_file.id]
-            if not is_publishable_media(processed_items[key]):
+            for row in snapshot.files:
+                if row.logical_path != before_cleanup_paths.get(row.id):
+                    await self.session.execute(
+                        update(MediaFile)
+                        .where(MediaFile.id == row.id)
+                        .values(logical_path=row.logical_path)
+                    )
+            if key in unpublishable_item_ids:
                 # Withdrawn media no longer competes for a publication directory.
                 await publication_io(self.failures.resolve, "generate", f"media_item:{key}")
                 await resolve_incident(self.session, f"directory:{key}")
@@ -1192,7 +1264,7 @@ class CatalogGenerator:
         )
         folder = ensure_within(self.root, region_dir.relative_to(self.root) / folder_name)
         await publication_io(self._ensure_entry_available, folder, self._identity_snapshot(item))
-        folder.mkdir(parents=True, exist_ok=True)
+        await publication_io(folder.mkdir, parents=True, exist_ok=True)
 
         active_files = [
             f
@@ -1218,7 +1290,7 @@ class CatalogGenerator:
         )
         primary = active_files[0]
         strm_path = folder / movie_strm_name(item.title, item.year)
-        changed = self._write_strm(strm_path, primary.id)
+        changed = await publication_io(self._write_strm, strm_path, primary.id)
         result.strm_files += 1
         logical_path = str(strm_path.relative_to(self.root))
         if primary.logical_path != logical_path:
@@ -1236,7 +1308,7 @@ class CatalogGenerator:
             generated.extend(artwork_paths)
             self._set_artwork_cache_state(item, artwork_complete)
         nfo_path = folder / "movie.nfo"
-        if self._write_movie_nfo(nfo_path, item):
+        if await self._write_item_nfo_async(nfo_path, item):
             changed = True
         generated.append(nfo_path)
         result.nfo_files += 1
@@ -1267,7 +1339,7 @@ class CatalogGenerator:
         )
         show_dir = ensure_within(self.root, region_dir.relative_to(self.root) / folder_name)
         await publication_io(self._ensure_entry_available, show_dir, self._identity_snapshot(item))
-        show_dir.mkdir(parents=True, exist_ok=True)
+        await publication_io(show_dir.mkdir, parents=True, exist_ok=True)
         strm_paths: list[Path] = []
         episode_rows: list[
             tuple[MediaFile, MediaEpisode | None, int, int, Path, str]
@@ -1306,10 +1378,9 @@ class CatalogGenerator:
             used_slots.add((season, ep_num))
 
             season_dir = show_dir / season_folder(season)
-            season_dir.mkdir(parents=True, exist_ok=True)
             base = episode_basename(item.title, season, ep_num, item.year)
             strm = season_dir / f"{base}.strm"
-            if self._write_strm(strm, mf.id):
+            if await publication_io(self._write_strm, strm, mf.id):
                 changed = True
             strm_paths.append(strm)
             episode_rows.append((mf, ep_obj, season, ep_num, season_dir, base))
@@ -1342,7 +1413,7 @@ class CatalogGenerator:
                 strm_paths.extend(artwork_paths)
                 self._set_artwork_cache_state(item, artwork_complete)
             nfo_path = show_dir / "tvshow.nfo"
-            if self._write_tvshow_nfo(nfo_path, item):
+            if await self._write_item_nfo_async(nfo_path, item):
                 changed = True
             strm_paths.append(nfo_path)
             result.nfo_files += 1
@@ -1410,7 +1481,7 @@ class CatalogGenerator:
                 generated.append(thumb_path)
             if image_ready:
                 checked.add(key)
-            if self._write_episode_nfo(nfo_path, item, episode, season, ep_num):
+            if await self._write_episode_nfo_async(nfo_path, item, episode, season, ep_num):
                 changed = True
             generated.append(nfo_path)
             result.nfo_files += 1

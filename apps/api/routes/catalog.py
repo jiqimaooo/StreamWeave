@@ -21,6 +21,7 @@ from internal.db.models import (
 )
 from internal.emby.client import EmbyClient
 from internal.generator.catalog_generator import CatalogGenerator
+from internal.metadata.poster import build_poster_url
 from internal.catalog.quark_expand import expand_quark_shares
 from internal.catalog.coordination import catalog_transaction
 from internal.discovery.tmdb import (
@@ -122,6 +123,7 @@ async def tmdb_match(
 @router.get("/items")
 async def list_items(
     db: DbSession,
+    settings: AppSettings,
     admin: CurrentAdmin,
     query: str | None = None,
     limit: int = 50,
@@ -154,6 +156,7 @@ async def list_items(
             "status": i.status.value,
             "tmdb_id": i.tmdb_id,
             "poster_path": i.poster_path,
+            "poster_url": build_poster_url(i, settings),
             "current_file": ({"filename": primary_file.filename, "file_size": primary_file.file_size, "resolution": primary_file.resolution, "hdr": primary_file.hdr_type, "codec": primary_file.codec, "source_count": len(sources), "primary_source_channel": (primary_source.source_channel or primary_source.provider) if primary_source else None} if primary_file else None),
         })
     return payload

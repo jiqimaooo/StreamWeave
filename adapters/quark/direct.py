@@ -195,7 +195,13 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         return lock
 
     async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
-        from adapters.quark.share_guard import QuarkShareUnavailable, share_request
+        from adapters.quark.share_guard import (
+            QuarkShareThrottled,
+            QuarkShareUnavailable,
+            record_share_success,
+            record_share_throttle,
+            share_request,
+        )
 
         if self.authenticated and self._session_cookies:
             headers = dict(kwargs.get("headers") or {})
@@ -213,7 +219,16 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
                     raise QuarkShareUnavailable("夸克分享接口连接失败") from exc
                 self._record_response_cookies(response)
-                response.raise_for_status()
+                if response.status_code in {403, 429}:
+                    opened = record_share_throttle(response.status_code)
+                    if opened:
+                        raise QuarkShareThrottled(
+                            f"夸克分享接口连续触发风控限流（HTTP {response.status_code}），已熔断冷却"
+                        )
+                    response.raise_for_status()
+                else:
+                    record_share_success()
+                    response.raise_for_status()
                 return response
         async with self._client_scope() as client:
             response = await client.request(method, f"{self.BASE}{path}", **kwargs)

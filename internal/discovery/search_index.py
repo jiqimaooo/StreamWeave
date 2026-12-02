@@ -220,8 +220,35 @@ async def search_local_candidates(
             )
         ).scalars().all()
     title_years = extract_years(title)
+    title_counts: dict[str, int] = {}
+    for row in rows:
+        if row.raw_title:
+            title_counts[row.raw_title] = title_counts.get(row.raw_title, 0) + 1
+
+    def _focus_score(raw: str) -> int:
+        lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
+        first = normalize_resource_text(lines[0]) if lines else ""
+        in_first = bool(target and target in first)
+        if in_first and len(lines) <= 2 and len(raw or "") <= 160:
+            return 3
+        if in_first and len(lines) <= 5:
+            return 2
+        if len(lines) <= 3 and len(raw or "") <= 220:
+            return 1
+        return 0
+
     result = []
-    for row in sorted(rows, key=lambda value: video_quality_rank({"file_name": value.raw_title}), reverse=True):
+    for row in sorted(
+        rows,
+        key=lambda value: (
+            _focus_score(value.raw_title or ""),
+            video_quality_rank({"file_name": value.raw_title}),
+        ),
+        reverse=True,
+    ):
+        # Drop multi-link digest spam walls where a single message attaches >=4 unrelated share links.
+        if title_counts.get(row.raw_title or "", 0) >= 4:
+            continue
         if len(target) <= 3:
             if not resource_text_contains_alias(row.raw_title, title):
                 continue

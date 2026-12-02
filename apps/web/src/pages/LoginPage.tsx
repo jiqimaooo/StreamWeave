@@ -2,8 +2,18 @@ import { FormEvent, useState } from "react";
 import { api, setToken } from "../lib/api";
 import { isSafeInternalPath } from "../lib/format";
 import { navigate } from "../lib/router";
+import { resolveTheme, useTheme } from "../lib/theme";
 import { Alert, Button, Field, fieldClassLg, IconButton } from "../components/ui";
-import { BrandMark, CheckIcon, EyeIcon, KeyIcon, RadarIcon, ShieldIcon } from "../components/icons";
+import {
+  BrandMark,
+  CheckIcon,
+  EyeIcon,
+  FilmIcon,
+  MoonIcon,
+  RadarIcon,
+  ShieldIcon,
+  SunIcon,
+} from "../components/icons";
 
 const REMEMBERED_USERNAME_KEY = "streamweave_remembered_username";
 const LEGACY_REMEMBERED_LOGIN_KEY = "streamweave_remembered_login";
@@ -41,12 +51,26 @@ function saveRememberedUsername(username: string | null) {
 }
 
 const highlights = [
-  { icon: RadarIcon, title: "多源发现", desc: "频道目录与健康度评估自动排序可用来源" },
-  { icon: ShieldIcon, title: "受控入库", desc: "语义校验与可用性探测通过后才写入媒体库" },
-  { icon: KeyIcon, title: "凭据隔离", desc: "敏感配置加密保存，按分组独立读取与保存" },
+  {
+    icon: RadarIcon,
+    title: "自动寻片与追更",
+    desc: "热门榜单与想看清单自动找源，持续补齐缺集",
+  },
+  {
+    icon: FilmIcon,
+    title: "直连影院与自愈",
+    desc: "海报墙与 Emby 无缝同步，遇到失效片源后台自动换源",
+  },
+  {
+    icon: ShieldIcon,
+    title: "私有加密部署",
+    desc: "数据与网盘凭据均加密留存本地服务器，只属于你",
+  },
 ];
 
 export default function LoginPage() {
+  const { mode, setMode } = useTheme();
+  const isDark = resolveTheme(mode) === "dark";
   const [rememberedUsername] = useState(readRememberedUsername);
   const [username, setUsername] = useState(rememberedUsername);
   const [password, setPassword] = useState("");
@@ -90,20 +114,18 @@ export default function LoginPage() {
         />
 
         <div className="relative flex items-center gap-3">
-          <span className="grid size-9 place-items-center rounded-field bg-brand-ink/10 ring-1 ring-inset ring-brand-ink/20">
-            <BrandMark className="size-5" />
-          </span>
+          <BrandMark variant="auto" className="size-10 shrink-0" />
           <div>
             <div className="text-sm font-semibold tracking-[-0.01em]">StreamWeave</div>
-            <div className="text-3xs uppercase tracking-eyebrow opacity-55">媒体资源控制台</div>
+            <div className="text-3xs uppercase tracking-eyebrow opacity-55">私人云端影库</div>
           </div>
         </div>
 
         <div className="relative max-w-md">
           <h2 className="text-[1.75rem] font-semibold leading-[1.3] tracking-[-0.02em]">
-            把分散的资源，
+            汇云端好片，
             <br />
-            编织成一座可靠媒体库。
+            织私人影院。
           </h2>
           <ul className="mt-9 space-y-5">
             {highlights.map((item) => {
@@ -123,25 +145,35 @@ export default function LoginPage() {
           </ul>
         </div>
 
-        <p className="relative text-2xs opacity-45">仅处理你有权访问的资源</p>
+        <p className="relative text-2xs tracking-[0.04em] opacity-40">
+          StreamWeave · Self-Hosted
+        </p>
       </section>
 
       {/* 表单面 */}
-      <section className="flex items-center justify-center px-5 py-12 sm:px-10">
+      <section className="relative flex items-center justify-center px-5 py-12 sm:px-10">
+        <div className="absolute right-5 top-5 sm:right-8 sm:top-8">
+          <IconButton
+            label={isDark ? "切换浅色模式" : "切换深色模式"}
+            onClick={() => setMode(isDark ? "light" : "dark")}
+            size="sm"
+          >
+            {isDark ? <SunIcon className="size-4" /> : <MoonIcon className="size-4" />}
+          </IconButton>
+        </div>
+
         <div className="w-full max-w-sm">
           <div className="mb-8 flex flex-col items-center text-center lg:hidden">
-            <span className="grid size-11 place-items-center rounded-panel bg-solid text-solid-ink">
-              <BrandMark className="size-6" />
-            </span>
+            <BrandMark variant="auto" className="size-12 text-ink" />
             <div className="mt-3 text-base font-semibold tracking-[-0.01em] text-ink">StreamWeave</div>
             <div className="mt-0.5 text-2xs uppercase tracking-eyebrow text-ink-faint">
-              媒体资源控制台
+              私人云端影库
             </div>
           </div>
 
           <div className="hidden lg:block">
-            <h1 className="text-display font-semibold text-ink">登录管理后台</h1>
-            <p className="mt-1.5 text-sm text-ink-soft">使用管理员账号继续</p>
+            <h1 className="text-display font-semibold text-ink">欢迎回来</h1>
+            <p className="mt-1.5 text-sm text-ink-soft">登录以管理你的私人云端影库</p>
           </div>
 
           <form onSubmit={onSubmit} className="mt-7 [&>*+*]:mt-4">
@@ -202,7 +234,6 @@ export default function LoginPage() {
                 {rememberUsername && <CheckIcon className="size-3" />}
               </span>
               <span>记住用户名</span>
-              <span className="text-2xs text-ink-faint">密码请交由浏览器密码管理器保存</span>
             </label>
 
             {error && <Alert tone="danger">{error}</Alert>}
@@ -211,12 +242,6 @@ export default function LoginPage() {
               {loading ? "登录中…" : "登录"}
             </Button>
           </form>
-
-          <p className="mt-6 text-center text-2xs leading-5 text-ink-faint">
-            默认账号见 <code className="rounded bg-fill px-1 py-0.5 font-mono text-3xs">.env</code>
-            {" · "}
-            仅处理你有权访问的资源
-          </p>
         </div>
       </section>
     </div>

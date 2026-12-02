@@ -5,7 +5,22 @@ import re
 from typing import Any
 
 
+_DEGRADED_CUT_RE = re.compile(
+    r"有删减|删减版|阉割版|枪版|抢先版|(?<![a-z0-9])(?:cam|ts|tc)(?![a-z0-9])",
+    re.I,
+)
+_FAKE_4K_RESTORE_RE = re.compile(r"4k\s*(?:修复|重制|精修|蓝光修复)", re.I)
+
+
 def _resolution(text: str) -> str | None:
+    # A 1080p encode mastered from a 4K restoration (e.g. "1080P.法版4K修复蓝光") is 1080p, not 2160p.
+    cleaned = text
+    if (
+        re.search(r"(?<!\d)1080(?:p|i)?(?!\d)", text)
+        and not re.search(r"(?<!\d)2160(?:p)?(?!\d)", text)
+        and _FAKE_4K_RESTORE_RE.search(text)
+    ):
+        cleaned = _FAKE_4K_RESTORE_RE.sub(" ", text)
     for pattern, label in (
         (
             r"(?<!\d)4320(?:p)?(?!\d)|(?<![a-z0-9])8k(?:(?=\s*(?:60|120)\s*帧)|(?![a-z0-9]))",
@@ -20,7 +35,7 @@ def _resolution(text: str) -> str | None:
         (r"(?<!\d)720(?:p)?(?!\d)", "720p"),
         (r"(?<!\d)480(?:p)?(?!\d)", "480p"),
     ):
-        if re.search(pattern, text):
+        if re.search(pattern, cleaned):
             return label
     return None
 
@@ -148,3 +163,76 @@ def video_quality_rank(video: dict[str, Any]) -> tuple[int, int, int, int, int]:
 def is_uhd_original(video: dict[str, Any]) -> bool:
     rank = video_quality_rank(video)
     return rank[0] >= 5 and rank[1] == 4
+
+
+def is_degraded_release(filename: str, size: int | None = None) -> bool:
+    """Detect cut/censored/cam or low-bitrate AI-interpolated variants that should not replace normal masters."""
+    text = filename or ""
+    if _DEGRADED_CUT_RE.search(text):
+        return True
+    # Avoid replacing BluRay/REMUX with small 120fps AI-interpolated mp4 encodes
+    if (
+        re.search(r"(?<!\d)120\s*(?:fps|帧)", text, re.I)
+        and not re.search(r"remux|原盘|bdmv|blu[. _-]?ray", text, re.I)
+        and (size is None or int(size) < 25 * 1024**3)
+    ):
+        return True
+    return False
+
+
+def is_strict_quality_upgrade(
+    cur_rank: tuple[int, int, int, int, int],
+    new_rank: tuple[int, int, int, int, int],
+    *,
+    cur_filename: str = "",
+    new_filename: str = "",
+    is_mismatch: bool = False,
+) -> bool:
+    """Decide whether new_rank is a genuine, non-regressive upgrade over cur_rank."""
+    if is_mismatch:
+        return True
+    # Never let a cut/interpolated rip overwrite a normal master
+    if is_degraded_release(new_filename, new_rank[4]) and not is_degraded_release(cur_filename, cur_rank[4]):
+        return False
+    # Never let a tiny low-bitrate 4K WEB-DL (<8GB) overwrite a high-bitrate 1080p BluRay/REMUX (>=15GB)
+    if (
+        new_rank[0] >= 5
+        and new_rank[1] <= 2
+        and 0 < new_rank[4] < 8 * 1024**3
+        and cur_rank[0] == 3
+        and cur_rank[1] >= 3
+        and cur_rank[4] >= 15 * 1024**3
+    ):
+        return False
+    # Never let a smaller WEB-DL/WEBRip overwrite a much larger unlabeled high-bitrate file at the same resolution
+    # (e.g. 40.9GB 4K UHD DoVi without explicit "BluRay" tag -> 20.9GB 4K WEB-DL SDR)
+    if (
+        new_rank[0] == cur_rank[0]
+        and cur_rank[1] == 0
+        and new_rank[1] in {1, 2}
+        and cur_rank[4] > 0
+        and cur_rank[4] >= int(new_rank[4] * 1.2)
+    ):
+        return False
+    # Higher resolution, source tier, HDR tier, or lossless audio tier
+    if new_rank[:4] > cur_rank[:4]:
+        # Avoid replacing a 1080p REMUX/BluRay (>=18GB) with an unlabeled 4K of smaller size unless >=12GB
+        if (
+            new_rank[0] >= 5
+            and new_rank[1] == 0
+            and 0 < new_rank[4] < 12 * 1024**3
+            and cur_rank[0] == 3
+            and cur_rank[1] >= 3
+            and cur_rank[4] >= 18 * 1024**3
+        ):
+            return False
+        return True
+    # Same quality tier: require substantial bitrate/size upgrade
+    if new_rank[:4] == cur_rank[:4]:
+        old_size = cur_rank[4]
+        new_size = new_rank[4]
+        if old_size <= 0 and new_size > 0:
+            return True
+        if new_size >= int(old_size * 1.8) and (new_size - old_size) >= 4 * 1024**3:
+            return True
+    return False

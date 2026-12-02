@@ -98,7 +98,7 @@ export function Card({
     <section className={`sw-card overflow-hidden ${className}`}>
       {(title || action) && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3.5 sm:px-5">
-          <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             {icon && <IconChip>{icon}</IconChip>}
             <div className="min-w-0">
               <h2 className="truncate text-sm font-semibold text-ink">{title}</h2>
@@ -194,11 +194,13 @@ export function Badge({
   tone = "default",
   dot = false,
   className = "",
+  title,
 }: {
   children: React.ReactNode;
   tone?: Tone | "accent" | "outline";
   dot?: boolean;
   className?: string;
+  title?: string;
 }) {
   const map: Record<string, string> = {
     default: "bg-fill text-ink-soft ring-line",
@@ -220,6 +222,7 @@ export function Badge({
   };
   return (
     <span
+      title={title}
       className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-2xs font-medium ring-1 ring-inset ${map[tone]} ${className}`}
     >
       {dot && <span className={`size-1.5 shrink-0 rounded-full ${dotColor[tone]}`} />}
@@ -539,10 +542,12 @@ export function MetricPill({
   label,
   value,
   tone = "default",
+  title,
 }: {
   label: string;
   value: React.ReactNode;
   tone?: Tone;
+  title?: string;
 }) {
   const colors: Record<Tone, string> = {
     default: "text-ink-soft",
@@ -552,8 +557,15 @@ export function MetricPill({
     danger: "text-critical-ink",
   };
   return (
-    <span className="inline-flex items-baseline gap-1.5 rounded-md bg-fill px-2 py-1 text-2xs">
-      <span className="text-ink-faint">{label}</span>
+    <span
+      title={title}
+      className={`inline-flex items-baseline gap-1.5 rounded-md bg-fill px-2 py-1 text-2xs ${
+        title ? "cursor-help" : ""
+      }`}
+    >
+      <span className={`text-ink-faint ${title ? "underline decoration-dotted underline-offset-2" : ""}`}>
+        {label}
+      </span>
       <span className={`sw-num font-semibold ${colors[tone]}`}>{value}</span>
     </span>
   );
@@ -917,5 +929,61 @@ export function ConfirmModal({
         </div>
       )}
     </Modal>
+  );
+}
+
+/** 工作台顶部标签栏，用于整合型页面的子视图切换。 */
+export function Tabs<T extends string>({
+  value,
+  options,
+  onChange,
+  label,
+  extra,
+}: {
+  value: T;
+  options: Array<{
+    value: T;
+    label: string;
+    icon?: React.ReactNode;
+    badge?: number | string;
+    badgeTone?: Tone | "accent";
+  }>;
+  onChange: (value: T) => void;
+  label?: string;
+  extra?: React.ReactNode;
+}) {
+  return (
+    <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-line">
+      <div role="tablist" aria-label={label} className="-mb-px flex items-center gap-1 overflow-x-auto">
+        {options.map((opt) => {
+          const active = opt.value === value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onChange(opt.value)}
+              className={`sw-focus relative inline-flex shrink-0 items-center gap-2 border-b-2 px-3.5 py-2.5 text-sm font-medium transition-colors ${
+                active
+                  ? "border-accent text-ink"
+                  : "border-transparent text-ink-soft hover:border-line-strong hover:text-ink"
+              }`}
+            >
+              {opt.icon && (
+                <span className={active ? "text-accent" : "text-ink-faint"}>{opt.icon}</span>
+              )}
+              <span>{opt.label}</span>
+              {opt.badge !== undefined && opt.badge !== 0 && opt.badge !== "" && (
+                <Badge tone={opt.badgeTone || (active ? "accent" : "default")} className="sw-num px-1.5 py-0 text-3xs">
+                  {opt.badge}
+                </Badge>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      {extra && <div className="pb-2">{extra}</div>}
+    </div>
   );
 }

@@ -2,7 +2,7 @@
  * 统一图标集：24×24 线性图标，1.7 描边，跟随 currentColor。
  * 纯展示组件，不含任何状态或副作用。
  */
-import type { SVGProps } from "react";
+import { useId, type SVGProps } from "react";
 
 type IconProps = SVGProps<SVGSVGElement>;
 
@@ -477,30 +477,126 @@ export function SpinnerIcon({ className = "size-4", ...props }: IconProps) {
   );
 }
 
-/** 品牌标记：编织的三条流线。 */
-export function BrandMark({ className = "size-5", ...props }: IconProps) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className} {...props}>
-      <path
-        d="M4 7.5c3.6 0 4.4 4.5 8 4.5s4.4-4.5 8-4.5"
-        stroke="currentColor"
-        strokeWidth={1.9}
-        strokeLinecap="round"
+/**
+ * 品牌标记（方案 A · 流光播放 Prism Weave）：
+ * - variant="color"：蓝紫流光丝带编织播放三角（完整圆角彩标）；
+ * - variant="mono"：极简黑白编织播放线条（跟随 currentColor，适合侧边栏徽章与纯色场景）；
+ * - variant="auto"：浅色模式自动展示流光彩标，深色模式自动切换为极简黑白徽标。
+ */
+export function BrandMark({
+  className = "size-8",
+  variant = "auto",
+  boxed = false,
+  ...props
+}: IconProps & { variant?: "color" | "mono" | "auto"; boxed?: boolean }) {
+  const uid = useId().replace(/:/g, "");
+
+  const colorSvg = (extraClass = "") => (
+    <svg
+      viewBox="0 0 48 48"
+      fill="none"
+      aria-hidden="true"
+      className={`${className} ${extraClass}`.trim()}
+      {...props}
+    >
+      <defs>
+        <linearGradient id={`sw_bg_${uid}`} x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#1E1B4B" />
+          <stop offset="0.55" stopColor="#312E81" />
+          <stop offset="1" stopColor="#0F172A" />
+        </linearGradient>
+        <linearGradient id={`sw_rib1_${uid}`} x1="12" y1="12" x2="38" y2="32" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#38BDF8" />
+          <stop offset="0.5" stopColor="#818CF8" />
+          <stop offset="1" stopColor="#C084FC" />
+        </linearGradient>
+        <linearGradient id={`sw_rib2_${uid}`} x1="14" y1="36" x2="36" y2="18" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#6366F1" />
+          <stop offset="1" stopColor="#A855F7" />
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="44" height="44" rx="12" fill={`url(#sw_bg_${uid})`} />
+      <rect
+        x="2.75"
+        y="2.75"
+        width="42.5"
+        height="42.5"
+        rx="11.25"
+        stroke="white"
+        strokeOpacity="0.14"
+        strokeWidth="1.5"
       />
       <path
-        d="M4 12c3.6 0 4.4 4.5 8 4.5s4.4-4.5 8-4.5"
-        stroke="currentColor"
-        strokeWidth={1.9}
-        strokeLinecap="round"
-        opacity={0.62}
+        d="M16.5 32.5V21.5C16.5 18.8 19.4 17.2 21.7 18.6L32.8 25.4C34.4 26.4 34.4 28.7 32.8 29.7L21.3 36.2C18.9 37.5 16.5 35.8 16.5 32.5Z"
+        fill={`url(#sw_rib2_${uid})`}
+        fillOpacity="0.82"
       />
       <path
-        d="M4 16.5c3.6 0 4.4 4 8 4s4.4-4 8-4"
-        stroke="currentColor"
-        strokeWidth={1.9}
+        d="M14.5 15.6C14.5 13.4 16.9 12.1 18.8 13.2L34.2 22.4C36.1 23.5 36.1 26.2 34.2 27.3L25.4 32.5C29.4 26.5 23.4 22.8 14.5 23.8V15.6Z"
+        fill={`url(#sw_rib1_${uid})`}
+      />
+      <path
+        d="M10.5 25.5C15.5 24.2 19.8 27.4 25.2 26.4C29.1 25.7 32.2 23.8 35.8 23.9"
+        stroke="white"
+        strokeOpacity="0.72"
+        strokeWidth="2"
         strokeLinecap="round"
-        opacity={0.3}
       />
     </svg>
+  );
+
+  const monoSvg = (withBox: boolean, extraClass = "") => (
+    <svg
+      viewBox="0 0 48 48"
+      fill="none"
+      aria-hidden="true"
+      className={`${className} ${extraClass}`.trim()}
+      {...props}
+    >
+      {withBox && (
+        <>
+          <rect x="2" y="2" width="44" height="44" rx="12" fill="currentColor" fillOpacity="0.12" />
+          <rect
+            x="2.75"
+            y="2.75"
+            width="42.5"
+            height="42.5"
+            rx="11.25"
+            stroke="currentColor"
+            strokeOpacity="0.2"
+            strokeWidth="1.5"
+          />
+        </>
+      )}
+      <path
+        d="M16 14.5C16 12.9 17.75 11.95 19.1 12.8L34.4 22.3C35.65 23.08 35.65 24.92 34.4 25.7L19.1 35.2C17.75 36.05 16 35.1 16 33.5V14.5Z"
+        stroke="currentColor"
+        strokeWidth="2.8"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M10.5 20.5C15.2 20.5 18 26.5 23.8 26.5C28.5 26.5 31.3 22.8 36.5 22.8"
+        stroke="currentColor"
+        strokeWidth="2.8"
+        strokeLinecap="round"
+      />
+      <path
+        d="M10.5 27.5C15.6 27.5 19 22.2 25.2 22.2"
+        stroke="currentColor"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        opacity="0.52"
+      />
+    </svg>
+  );
+
+  if (variant === "color") return colorSvg();
+  if (variant === "mono") return monoSvg(boxed);
+
+  return (
+    <>
+      {colorSvg("sw-brand-light-only")}
+      {monoSvg(true, "sw-brand-dark-only")}
+    </>
   );
 }

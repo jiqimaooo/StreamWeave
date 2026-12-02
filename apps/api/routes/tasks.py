@@ -23,6 +23,12 @@ from internal.monitoring import (
 )
 from internal.transfer.cache_cleanup import CacheCleanupConfig
 from internal.playback.resource_check import ResourceCheckConfig
+from internal.discovery.quality_upgrade import (
+    QUALITY_UPGRADE_LIBRARIES,
+    QUALITY_UPGRADE_TASK_KEY,
+    QualityUpgradeConfig,
+    parse_quality_upgrade_config,
+)
 from internal.security.audit import record_audit_log
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -61,6 +67,20 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
             "config": rc_config,
             "result": {key: value for key, value in detail.items() if not str(key).startswith("_")} if detail else None,
         }
+    quality_upgrade = None
+    if row.key == QUALITY_UPGRADE_TASK_KEY:
+        qu_config = parse_quality_upgrade_config(task_config).model_dump()
+        quality_upgrade = {
+            "config": qu_config,
+            "libraries_meta": list(QUALITY_UPGRADE_LIBRARIES),
+            "result": {
+                key: value
+                for key, value in detail.items()
+                if not str(key).startswith("_")
+            }
+            if detail
+            else None,
+        }
     workflow = detail.get("_workflow") if isinstance(detail.get("_workflow"), dict) else {}
     workflow_stages = workflow.get("stages") if isinstance(workflow.get("stages"), dict) else {}
     stages = [{"key": key, **{field: stage[field] for field in (
@@ -97,6 +117,7 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "catalog": catalog,
         "cache_cleanup": cache_cleanup,
         "resource_check": resource_check,
+        "quality_upgrade": quality_upgrade,
         "stages": stages,
         "catalog_update": {"auto_catalog": bool(task_config.get("auto_catalog"))} if row.key == "tmdb_sync" else None,
     }
@@ -111,6 +132,7 @@ class TaskSchedulePatch(BaseModel):
     cron_expression: str | None = None
     confirm_destructive: StrictBool | None = None
     resource_check: ResourceCheckConfig | None = None
+    quality_upgrade: QualityUpgradeConfig | None = None
     auto_catalog: StrictBool | None = None
 
 
@@ -129,6 +151,8 @@ def _validate_schedule_patch(
         raise HTTPException(status_code=422, detail="当前任务不接受清理确认")
     if "resource_check" in fields and (key != "resource_availability" or payload.resource_check is None):
         raise HTTPException(status_code=422, detail="仅资源巡检任务接受有效的巡检设置")
+    if "quality_upgrade" in fields and (key != QUALITY_UPGRADE_TASK_KEY or payload.quality_upgrade is None):
+        raise HTTPException(status_code=422, detail="仅画质自动洗版任务接受有效的洗版设置")
     if "auto_catalog" in fields and (key != "tmdb_sync" or payload.auto_catalog is None):
         raise HTTPException(status_code=422, detail="仅影视更新任务接受有效的自动入库设置")
 
@@ -228,6 +252,8 @@ async def update_task_schedule(
 
     if payload.resource_check is not None:
         state.task_config = payload.resource_check.model_dump_json()
+    if payload.quality_upgrade is not None:
+        state.task_config = payload.quality_upgrade.model_dump_json()
     if payload.auto_catalog is not None:
         state.task_config = json.dumps({"auto_catalog": payload.auto_catalog})
 
@@ -327,6 +353,13 @@ async def retry_stage(key: str, stage: str, db: DbSession, admin: CurrentAdmin):
 
 @router.post("/{key}/run")
 async def run_task(key: str, db: DbSession, admin: CurrentAdmin):
+    if key == QUALITY_UPGRADE_TASK_KEY:
+        await ensure_task_states(db)
+        state = await db.get(TaskState, key)
+        assert state is not None
+        qu_cfg = parse_quality_upgrade_config(state.task_config)
+        if not qu_cfg.enabled_libraries():
+            raise HTTPException(status_code=422, detail="请至少开启一个需要洗版的媒体库开关后再运行")
     if key == "quark_cache_cleanup":
         await ensure_task_states(db)
         state = await db.get(TaskState, key)
@@ -338,6 +371,42 @@ async def run_task(key: str, db: DbSession, admin: CurrentAdmin):
         )
         return await _command(key, "run", db, preserve_payload=True)
     return await _command(key, "run", db)
+
+
+@router.patch("/quality_upgrade/config")
+async def update_quality_upgrade_config(
+    payload: QualityUpgradeConfig,
+    db: DbSession,
+    admin: CurrentAdmin,
+):
+    await ensure_task_states(db)
+    state = await db.get(TaskState, QUALITY_UPGRADE_TASK_KEY)
+    assert state is not None
+    state.task_config = payload.model_dump_json()
+    enabled_libs = payload.enabled_libraries()
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="tasks.quality_upgrade_config_updated",
+        detail={
+            "enabled_libraries": enabled_libs,
+            "max_items_per_run": payload.max_items_per_run,
+            "cooldown_days": payload.cooldown_days,
+            "use_remote_search": payload.use_remote_search,
+        },
+    )
+    await add_event(
+        db,
+        level="info",
+        module="tasks",
+        event_type="task.quality_upgrade.config.updated",
+        task_key=state.key,
+        message=f"画质自动洗版配置已更新（已选 {len(enabled_libs)} 个媒体库）",
+        detail=payload.model_dump(),
+    )
+    await db.flush()
+    await db.refresh(state)
+    return _serialize(state)
 
 
 class CacheCleanupConfigPatch(BaseModel):

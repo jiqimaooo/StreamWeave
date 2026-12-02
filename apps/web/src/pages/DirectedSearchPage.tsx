@@ -89,7 +89,7 @@ function coverageLabel(coverage: CoverageDetail) {
   return `${coverage.found_total || 0}/${coverage.expected_total} 集`;
 }
 
-export default function DirectedSearchPage() {
+export default function DirectedSearchPage({ embedded = false }: { embedded?: boolean } = {}) {
   const client = useQueryClient();
   const toast = useToast();
   const locationSearch = useLocationSearch();
@@ -256,10 +256,12 @@ export default function DirectedSearchPage() {
 
   return (
     <div>
-      <PageHeader
-        title="定向搜索"
-        desc="手动查找缺失影片或更高清的替代资源。搜索和精确探测不会转存文件，也不会直接修改媒体库。"
-      />
+      {!embedded && (
+        <PageHeader
+          title="定向搜索"
+          desc="手动查找缺失影片或更高清的替代资源。搜索和精确探测不会转存文件，也不会直接修改媒体库。"
+        />
+      )}
 
       <Card
         className="!overflow-visible"

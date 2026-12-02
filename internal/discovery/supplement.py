@@ -692,10 +692,12 @@ async def _search_and_verify_target(
                         if is_permanent_source_error(exc):
                             invalid_urls.add(candidate.share_url)
                         else:
-                            verification_errors.append(str(exc) or type(exc).__name__)
+                            verification_errors.append(str(exc).strip() or type(exc).__name__)
                         return None
 
             async def verify(candidates: list[SearchCandidate]):
+                from adapters.quark.share_guard import is_share_circuit_open
+
                 ordered = sorted(
                     candidates,
                     key=lambda row: video_quality_rank({"file_name": row.title}),
@@ -705,6 +707,9 @@ async def _search_and_verify_target(
                 max_inspect = batch_size * 3
                 complete: list[tuple] = []
                 for offset in range(0, min(len(ordered), max_inspect), batch_size):
+                    if is_share_circuit_open():
+                        verification_errors.append("夸克分享接口触发风控限流(403/429)，已熔断冷却")
+                        break
                     chunk = ordered[offset : offset + batch_size]
                     tasks = [asyncio.create_task(inspect(row)) for row in chunk]
                     try:
@@ -781,6 +786,24 @@ async def _search_and_verify_target(
                         {local_verified[0].share_url}
                     ),
                     used_local_index=True,
+                    tmdb_details=details,
+                    expected_episodes=expected_episodes,
+                )
+
+            from adapters.quark.share_guard import QuarkShareThrottled, is_share_circuit_open
+
+            if is_share_circuit_open():
+                return TargetSearchOutcome(
+                    target=target,
+                    verified=local_verified,
+                    invalid_urls=invalid_urls,
+                    error=(
+                        None
+                        if local_verified
+                        else QuarkShareThrottled("夸克分享接口触发风控限流(403/429)，已熔断冷却")
+                    ),
+                    remote_searched=False,
+                    used_local_index=bool(local_verified),
                     tmdb_details=details,
                     expected_episodes=expected_episodes,
                 )
@@ -1188,13 +1211,14 @@ async def supplement_catalog(
             if outcome.error:
                 # Infrastructure/rate-limit failures are not evidence that a title
                 # has no resource. Back off and stop after repeated infrastructure failures.
-                await _target_failure(session, target, outcome.error, datetime.now(timezone.utc))
-                result.errors.append(f"{target.title}: {outcome.error}")
+                err_text = str(outcome.error).strip() or type(outcome.error).__name__
+                await _target_failure(session, target, err_text, datetime.now(timezone.utc))
+                result.errors.append(f"{target.title}: {err_text}")
                 failures.record(
                     "resource",
                     f"catalog_target:{target.id}",
                     f"{target.title} ({target.year})" if target.year else target.title,
-                    str(outcome.error),
+                    err_text,
                     detail={"target_id": target.id, "tmdb_id": target.tmdb_id},
                 )
                 continue

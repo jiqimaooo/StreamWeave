@@ -50,7 +50,7 @@ const subscribeMediaLabels: Record<string, string> = {
   anime: "动漫",
 };
 
-export default function WatchlistPage() {
+export default function WatchlistPage({ embedded = false }: { embedded?: boolean } = {}) {
   const client = useQueryClient();
   const toast = useToast();
   const [status, setStatus] = useState<"all" | "waiting" | "found" | "paused" | "stopped">("all");
@@ -147,26 +147,28 @@ export default function WatchlistPage() {
 
   return (
     <div>
-      <PageHeader
-        title="持续找资源"
-        desc="暂时找不到的影片可以留在清单中，后台按补搜计划持续查找，找到后可从这里直达媒体详情。"
-        action={
-          <>
-            <Button variant="secondary" onClick={refresh}>
-              <RefreshIcon className="size-3.5" />
-              刷新
-            </Button>
-            <Button
-              onClick={() => {
-                add.reset();
-                setAdding(true);
-              }}
-            >
-              添加关注
-            </Button>
-          </>
-        }
-      />
+      {!embedded && (
+        <PageHeader
+          title="持续找资源"
+          desc="暂时找不到的影片可以留在清单中，后台按补搜计划持续查找，找到后可从这里直达媒体详情。"
+          action={
+            <>
+              <Button variant="secondary" onClick={refresh}>
+                <RefreshIcon className="size-3.5" />
+                刷新
+              </Button>
+              <Button
+                onClick={() => {
+                  add.reset();
+                  setAdding(true);
+                }}
+              >
+                添加关注
+              </Button>
+            </>
+          }
+        />
+      )}
 
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <Segmented
@@ -184,18 +186,31 @@ export default function WatchlistPage() {
             { value: "stopped", label: "已停止" },
           ]}
         />
-        <div className="relative w-full sm:w-64">
-          <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-ink-faint" />
-          <input
-            value={searchInput}
-            onChange={(e) => {
-              setSearchInput(e.target.value);
-              setOffset(0);
-            }}
-            placeholder="筛选片名或 TMDB ID"
-            aria-label="筛选片名或 TMDB ID"
-            className={`${fieldClass} !min-h-9 pl-9 text-xs`}
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-60">
+            <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-ink-faint" />
+            <input
+              value={searchInput}
+              onChange={(e) => {
+                setSearchInput(e.target.value);
+                setOffset(0);
+              }}
+              placeholder="筛选片名或 TMDB ID"
+              aria-label="筛选片名或 TMDB ID"
+              className={`${fieldClass} !min-h-9 pl-9 text-xs`}
+            />
+          </div>
+          {embedded && (
+            <Button
+              size="sm"
+              onClick={() => {
+                add.reset();
+                setAdding(true);
+              }}
+            >
+              添加关注
+            </Button>
+          )}
         </div>
       </div>
 

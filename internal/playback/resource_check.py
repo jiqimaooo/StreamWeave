@@ -13,6 +13,7 @@ from sqlalchemy.orm import aliased
 from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
 from adapters.quark.factory import get_quark_adapter
+from adapters.quark.share_guard import is_share_circuit_open
 from internal.catalog.coordination import catalog_transaction
 from internal.common.logging import redact_text
 from internal.db.models import CopyStatus, ItemStatus, MediaFile, MediaSource, PersonalCopy, SourceStatus, TaskState
@@ -153,6 +154,7 @@ async def check_resources(session, settings, *, share_adapter=None, copy_adapter
         await session.commit()
 
     outage = False
+    consecutive_error_batches = 0
     try:
         await save()
         while not result["share_cycle_complete"]:
@@ -174,12 +176,20 @@ async def check_resources(session, settings, *, share_adapter=None, copy_adapter
                 groups[row["share_url"]].append(dict(row))
             await session.commit()
             for start in range(0, len(urls), config.concurrency):
+                if is_share_circuit_open():
+                    outage = True
+                    break
                 batch = urls[start:start + config.concurrency]
                 checked = await asyncio.gather(*(_inspect_share(public, groups[url]) for url in batch))
                 affected = set()
+                batch_errors = 0
+                batch_throttled = 0
                 async with catalog_transaction(session):
                     for url, (missing, error) in zip(batch, checked):
                         if error:
+                            batch_errors += 1
+                            if "403" in error or "429" in error or "风控限流" in error:
+                                batch_throttled += 1
                             result["unknown"] += 1
                             if len(result["findings"]) < 20:
                                 result["findings"].append({"kind": "unknown_share", "message": error})
@@ -209,7 +219,15 @@ async def check_resources(session, settings, *, share_adapter=None, copy_adapter
                 result["checked_shares"] += len(batch)
                 result["_share_cursor"] = batch[-1]
                 await save()
-                if result["checked_shares"] >= 6 and result["unknown"] == result["checked_shares"]:
+                if batch_errors == len(batch) and batch_throttled > 0:
+                    consecutive_error_batches += 1
+                else:
+                    consecutive_error_batches = 0
+                if (
+                    is_share_circuit_open()
+                    or consecutive_error_batches >= 2
+                    or (result["checked_shares"] >= 6 and result["unknown"] == result["checked_shares"])
+                ):
                     outage = True
                     break
             if outage:

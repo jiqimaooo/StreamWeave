@@ -79,11 +79,35 @@ export function formatDuration(seconds?: number | null): string {
   return h ? `${h} 小时 ${m} 分` : `${m} 分钟`;
 }
 
+const TMDB_IMAGE_URL_RE = /^(https?:\/\/image\.tmdb\.org\/t\/p\/)(?:original|w\d+)(\/.+)$/i;
+
 export function tmdbPosterUrl(posterPath?: string | null, size = "w185"): string | null {
   if (!posterPath) return null;
-  if (posterPath.startsWith("http://") || posterPath.startsWith("https://")) return posterPath;
-  const normalized = posterPath.startsWith("/") ? posterPath : `/${posterPath}`;
+  const trimmed = posterPath.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    const match = trimmed.match(TMDB_IMAGE_URL_RE);
+    return match ? `${match[1]}${size}${match[2]}` : trimmed;
+  }
+  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
   return `https://image.tmdb.org/t/p/${size}${normalized}`;
+}
+
+/** 优先使用服务器本地海报接口（直读 STRM 目录 poster.jpg 或本地缩略图缓存），仅未入库条目回退 TMDB 缩略图。 */
+export function resolvePosterUrl(
+  item: { poster_url?: string | null; poster_path?: string | null },
+  size: "thumb" | "card" | "original" = "card",
+): string | null {
+  const localUrl = item.poster_url?.trim();
+  if (localUrl) {
+    if (localUrl.includes("w=")) {
+      return localUrl.replace(/([?&])w=[^&]+/, `$1w=${size}`);
+    }
+    const sep = localUrl.includes("?") ? "&" : "?";
+    return `${localUrl}${sep}w=${size}`;
+  }
+  const fallbackSize = size === "thumb" ? "w185" : size === "original" ? "w780" : "w342";
+  return tmdbPosterUrl(item.poster_path, fallbackSize);
 }
 
 export function isSafeInternalPath(path?: string | null): path is string {

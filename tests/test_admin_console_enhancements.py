@@ -189,3 +189,185 @@ async def test_search_sources_batch_custom_crud_and_export(client, auth_headers,
     deleted = await client.delete(f"/api/v1/search-sources/custom/channels/{ch_id}", headers=auth_headers)
     assert deleted.status_code == 200
     assert deleted.json()["channels"] == []
+
+
+@pytest.mark.asyncio
+async def test_local_first_poster_endpoint_and_signature_guard(client, auth_headers, session):
+    from internal.config.settings import get_settings
+    from internal.generator.catalog_generator import CatalogGenerator
+
+    settings = get_settings()
+    item = MediaItem(
+        id="item-local-poster-1",
+        media_type=MediaType.movie,
+        title="本地海报测试电影",
+        year=2025,
+        tmdb_id="889900",
+        poster_path="https://image.tmdb.org/t/p/original/demo.jpg",
+        status=ItemStatus.active,
+        extra_meta='{"region":"华语","artwork_cached":true}',
+    )
+    session.add(item)
+    await session.commit()
+
+    # 在本地 STRM 影片目录放置 poster.jpg，验证接口优先读本地不走外网
+    folder = CatalogGenerator(session, settings)._artwork_folder(item)
+    folder.mkdir(parents=True, exist_ok=True)
+    tiny_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    (folder / "poster.jpg").write_bytes(tiny_jpeg)
+
+    listing = await client.get("/api/v1/media/items?query=本地海报测试电影", headers=auth_headers)
+    assert listing.status_code == 200
+    poster_url = listing.json()["items"][0]["poster_url"]
+    assert poster_url and poster_url.startswith("/api/v1/media/items/item-local-poster-1/poster?")
+
+    # 无签名且无鉴权头时拒绝访问
+    unauth = await client.get(f"/api/v1/media/items/{item.id}/poster")
+    assert unauth.status_code == 401
+
+    # 凭列表返回的签名 URL 直接命中本地 STRM poster.jpg
+    served = await client.get(poster_url)
+    assert served.status_code == 200
+    assert served.headers.get("x-poster-source") == "local-strm"
+    assert served.content == tiny_jpeg
+
+
+@pytest.mark.asyncio
+async def test_directory_conflicts_multi_strategy_and_batch_resolve(client, auth_headers, session):
+    from internal.config.settings import get_settings
+    from internal.db.models import ResourceRejection
+    from internal.failures.registry import FailureRegistry
+    from internal.generator.catalog_generator import CatalogGenerator
+
+    settings = get_settings()
+    owner = MediaItem(
+        id="conflict-owner-1",
+        media_type=MediaType.movie,
+        title="破冰测试",
+        year=2023,
+        tmdb_id="1216756",
+        status=ItemStatus.active,
+        extra_meta='{"metadata_hydrated":true,"region":"其他"}',
+    )
+    owner_file = MediaFile(
+        id="conflict-owner-file-1",
+        media_item_id=owner.id,
+        filename="聊天万能开场白教程.mp4",
+        status=ItemStatus.active,
+    )
+    owner_src = MediaSource(
+        id="conflict-owner-src-1",
+        media_file_id=owner_file.id,
+        share_url="https://pan.quark.cn/s/junk-owner",
+        share_file_id="fid-junk-owner",
+        status=SourceStatus.available,
+    )
+    newcomer = MediaItem(
+        id="conflict-new-1",
+        media_type=MediaType.movie,
+        title="破冰测试",
+        year=2023,
+        tmdb_id="965642",
+        status=ItemStatus.active,
+        extra_meta='{"metadata_hydrated":true,"region":"其他"}',
+    )
+    new_file = MediaFile(
+        id="conflict-new-file-1",
+        media_item_id=newcomer.id,
+        filename="DAY1：解风情聊天课程.mp4",
+        status=ItemStatus.active,
+    )
+    new_src = MediaSource(
+        id="conflict-new-src-1",
+        media_file_id=new_file.id,
+        share_url="https://pan.quark.cn/s/junk-new",
+        share_file_id="fid-junk-new",
+        status=SourceStatus.available,
+    )
+    session.add_all([owner, owner_file, owner_src, newcomer, new_file, new_src])
+    await session.commit()
+
+    # 先发布原占用者，再登记新条目的生成冲突记录
+    gen = CatalogGenerator(session, settings)
+    await gen.generate_all(item_ids={owner.id}, fetch_episode_metadata=False)
+    FailureRegistry(settings).record(
+        "generate",
+        f"media_item:{newcomer.id}",
+        newcomer.title,
+        "发布目录已属于其他媒体条目",
+        detail={"media_item_id": newcomer.id},
+    )
+
+    resp = await client.get("/api/v1/media/conflicts", headers=auth_headers)
+    assert resp.status_code == 200
+    rows = resp.json()["items"]
+    assert len(rows) == 1
+    assert rows[0]["recommended_action"] == "delete_both"
+    assert rows[0]["conflict_item"]["filenames"] == ["DAY1：解风情聊天课程.mp4"]
+    assert rows[0]["existing_owner"]["filenames"] == ["聊天万能开场白教程.mp4"]
+
+    batch = await client.post(
+        "/api/v1/media/conflicts/resolve-batch",
+        headers=auth_headers,
+        json={"decisions": [{"media_item_id": newcomer.id, "action": "delete_both"}]},
+    )
+    assert batch.status_code == 200
+    assert batch.json()["succeeded"] == 1
+
+    await session.refresh(owner)
+    await session.refresh(newcomer)
+    assert owner.status == ItemStatus.invalid
+    assert newcomer.status == ItemStatus.invalid
+    rejections = (await session.execute(select(ResourceRejection))).scalars().all()
+    assert {"https://pan.quark.cn/s/junk-owner", "https://pan.quark.cn/s/junk-new"}.issubset(
+        {r.share_url for r in rejections}
+    )
+
+    after = await client.get("/api/v1/media/conflicts", headers=auth_headers)
+    assert after.status_code == 200
+    assert after.json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_quark_share_guard_403_backoff_and_circuit_breaker(monkeypatch):
+    from adapters.quark import share_guard
+
+    share_guard.reset_share_guard()
+    monkeypatch.setattr(share_guard, "THROTTLE_BACKOFF_SECONDS", (0.01, 0.01))
+    monkeypatch.setattr(share_guard, "CIRCUIT_OPEN_SECONDS", 60.0)
+    try:
+        assert share_guard.record_share_throttle(403) is False
+        assert share_guard.record_share_throttle(403) is False
+        assert share_guard.is_share_circuit_open() is False
+        assert share_guard.record_share_throttle(403) is True
+        assert share_guard.is_share_circuit_open() is True
+        with pytest.raises(share_guard.QuarkShareThrottled):
+            async with share_guard.share_request():
+                pass
+        share_guard.record_share_success()
+        assert share_guard.is_share_circuit_open() is False
+    finally:
+        share_guard.reset_share_guard()
+
+
+@pytest.mark.asyncio
+async def test_tmdb_sync_continues_publication_when_supplement_fails(session):
+    from unittest.mock import AsyncMock
+    from internal.library_maintenance import _run_workflow
+    from internal.monitoring import ensure_task_states
+
+    await ensure_task_states(session)
+    await session.commit()
+    sync_op = AsyncMock(return_value={"completed": 10, "total": 10, "success": 10})
+    supp_op = AsyncMock(return_value={"status": "failed", "failed": 10, "phase": "夸克 403 限流"})
+    pub_op = AsyncMock(return_value={"success": 5, "failed": 0, "paths": []})
+    ref_op = AsyncMock(return_value={"success": 1})
+
+    outcome = await _run_workflow(
+        "tmdb_sync",
+        {"synchronize": sync_op, "supplement": supp_op, "publication": pub_op, "refresh": ref_op},
+        continue_on_partial_stages={"supplement"},
+    )
+    assert outcome["status"] == "partial"
+    pub_op.assert_awaited_once()
+    ref_op.assert_awaited_once()

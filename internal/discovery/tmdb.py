@@ -6,7 +6,7 @@ import json
 import re
 import asyncio
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import delete, select
@@ -928,14 +928,53 @@ async def persist_existing_episode_metadata(
     for episode in episodes:
         by_season.setdefault(episode.season_number, []).append(episode)
 
+    try:
+        metadata = json.loads(item.extra_meta or "{}")
+    except (TypeError, ValueError):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    now_utc = datetime.now(timezone.utc)
+    previously_missing: set[str] = set()
+    checked_at_raw = metadata.get("missing_tmdb_episodes_checked_at")
+    if checked_at_raw:
+        try:
+            checked_at = datetime.fromisoformat(str(checked_at_raw))
+            if checked_at.tzinfo is None:
+                checked_at = checked_at.replace(tzinfo=timezone.utc)
+            if now_utc - checked_at < timedelta(days=7):
+                previously_missing = {
+                    str(code)
+                    for code in (metadata.get("missing_tmdb_episodes") or [])
+                    if code
+                }
+        except ValueError:
+            previously_missing = set()
+
     errors: list[str] = []
+    network_errors: list[str] = []
+    observed_missing: set[str] = set()
     for season_number, season_episodes in by_season.items():
+        pending_episodes = [
+            ep
+            for ep in season_episodes
+            if f"S{season_number:02d}E{ep.episode_number:02d}" not in previously_missing
+        ]
+        if not pending_episodes:
+            observed_missing.update(
+                f"S{season_number:02d}E{ep.episode_number:02d}"
+                for ep in season_episodes
+            )
+            continue
         try:
             season_details = await client.season_details(
                 str(item.tmdb_id), season_number
             )
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"S{season_number:02d}: {exc}")
+            msg = f"S{season_number:02d}: {str(exc).strip() or type(exc).__name__}"
+            errors.append(msg)
+            network_errors.append(msg)
             continue
         details_by_number = {
             int(raw.get("episode_number") or 0): raw
@@ -943,20 +982,24 @@ async def persist_existing_episode_metadata(
             if int(raw.get("episode_number") or 0) > 0
         }
         for episode in season_episodes:
+            code = f"S{season_number:02d}E{episode.episode_number:02d}"
             details = details_by_number.get(episode.episode_number)
             if details is None:
-                errors.append(
-                    f"S{season_number:02d}E{episode.episode_number:02d}: "
-                    "TMDB metadata unavailable"
-                )
+                observed_missing.add(code)
+                if code not in previously_missing:
+                    errors.append(f"{code}: TMDB metadata unavailable")
                 continue
             await persist_episode_metadata(session, episode, details)
 
-    try:
-        metadata = json.loads(item.extra_meta or "{}")
-    except (TypeError, ValueError):
-        metadata = {}
-    if errors:
+    if observed_missing:
+        metadata["missing_tmdb_episodes"] = sorted(observed_missing)[:200]
+        if not previously_missing or not observed_missing.issubset(previously_missing):
+            metadata["missing_tmdb_episodes_checked_at"] = now_utc.isoformat()
+    else:
+        metadata.pop("missing_tmdb_episodes", None)
+        metadata.pop("missing_tmdb_episodes_checked_at", None)
+
+    if network_errors or errors:
         metadata.pop("episode_metadata_schema_version", None)
     else:
         metadata["episode_metadata_schema_version"] = FULL_METADATA_VERSION

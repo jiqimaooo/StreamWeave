@@ -266,6 +266,12 @@ def _bdmv_stream_root(video: dict[str, Any]) -> str | None:
     return rel[: match.start()].rstrip("/").casefold()
 
 
+_NUMBERED_EPISODE_STEM_RE = re.compile(
+    r"^(?:ep|e|第)?\s*\d{1,3}(?:[_.\-\s]*(?:集|话|60fps|120fps|4k|2160p|1080p|720p|hdr|dv|国语|粤语|英语|日语|韩语|中字|双语|原声|hq|修复|版))*$",
+    re.I,
+)
+
+
 def movie_video_is_serialized(candidate_context: str, video: dict[str, Any]) -> bool:
     """A shared movie title does not turn a short series/episode into a feature."""
     filename = str(video.get("file_name") or video.get("name") or "")
@@ -274,7 +280,7 @@ def movie_video_is_serialized(candidate_context: str, video: dict[str, Any]) -> 
         return True
     if _bdmv_stream_root(video) is not None:
         return False
-    return bool(re.fullmatch(r"\d{1,3}", PurePosixPath(filename or path).stem.strip()))
+    return bool(_NUMBERED_EPISODE_STEM_RE.fullmatch(PurePosixPath(filename or path).stem.strip()))
 
 
 def match_movie_video(

@@ -5,15 +5,15 @@ import { api, logoutSession } from "../lib/api";
 import { Link, navigate, usePathname } from "../lib/router";
 import { useTheme, type ThemeMode } from "../lib/theme";
 import { ChangePasswordModal } from "./ChangePasswordModal";
+import { CommandPalette } from "./CommandPalette";
 import { Badge, IconButton, Segmented, StatusDot } from "./ui";
 import LogsDrawer from "./LogsDrawer";
 import {
   AlertTriangleIcon,
+  BoltIcon,
   BrandMark,
   ChevronRightIcon,
-  ClockIcon,
   CloseIcon,
-  CrosshairIcon,
   FilmIcon,
   GaugeIcon,
   InboxIcon,
@@ -22,14 +22,15 @@ import {
   MenuIcon,
   MonitorIcon,
   MoonIcon,
-  RadarIcon,
   ScrollTextIcon,
+  SearchIcon,
   SlidersIcon,
   SunIcon,
 } from "./icons";
 
 type NavItem = {
   to: string;
+  matchPaths: string[];
   label: string;
   hint: string;
   icon: React.ComponentType<{ className?: string }>;
@@ -56,34 +57,57 @@ type MeResponse = {
   is_active: boolean;
 };
 
-const navGroups: Array<{ label: string; items: NavItem[] }> = [
+/* 方案 A：5 个清晰心智主入口，兼容全部历史路由 */
+const navItems: NavItem[] = [
   {
-    label: "概览",
-    items: [{ to: "/", label: "仪表盘", hint: "资源库与计划任务", icon: GaugeIcon }],
+    to: "/",
+    matchPaths: ["/"],
+    label: "首页总览",
+    hint: "最近入库与运行态势",
+    icon: GaugeIcon,
   },
   {
-    label: "资源发现",
-    items: [
-      { to: "/media", label: "媒体资源", hint: "资源详情与纠错", icon: FilmIcon },
-      { to: "/search-sources", label: "搜索来源", hint: "频道目录与健康度", icon: RadarIcon },
-      { to: "/directed-search", label: "定向搜索", hint: "补齐与升级资源", icon: CrosshairIcon },
-      { to: "/watchlist", label: "持续找资源", hint: "关注影片与后续补搜", icon: ClockIcon },
-    ],
+    to: "/media",
+    matchPaths: ["/media", "/directed-search", "/watchlist"],
+    label: "影视中心",
+    hint: "片库、搜片换源与追更",
+    icon: FilmIcon,
   },
   {
-    label: "系统",
-    items: [
-      { to: "/incidents", label: "待处理异常", hint: "定位问题与跟进处理", icon: InboxIcon },
-      { to: "/settings", label: "系统设置", hint: "服务凭据与参数", icon: SlidersIcon },
-    ],
+    to: "/automation",
+    matchPaths: ["/automation", "/search-sources"],
+    label: "任务与源",
+    hint: "自动任务、频道与审计",
+    icon: BoltIcon,
+  },
+  {
+    to: "/incidents",
+    matchPaths: ["/incidents", "/logs", "/audit"],
+    label: "消息与日志",
+    hint: "异常处理、事件与审计",
+    icon: InboxIcon,
+  },
+  {
+    to: "/settings",
+    matchPaths: ["/settings"],
+    label: "系统设置",
+    hint: "网盘、通知与运行参数",
+    icon: SlidersIcon,
   },
 ];
 
-/* 面包屑用的页面元数据：/logs 不在侧栏（入口在顶栏日志面板），但保留完整页路由 */
-const pageMeta: NavItem[] = [
-  ...navGroups.flatMap((group) => group.items),
-  { to: "/logs", label: "系统日志", hint: "事件与异常追溯", icon: ScrollTextIcon },
-];
+const routeBreadcrumbs: Record<string, { section: string; sub?: string }> = {
+  "/": { section: "首页总览" },
+  "/media": { section: "影视中心", sub: "我的片库" },
+  "/directed-search": { section: "影视中心", sub: "搜片与换源" },
+  "/watchlist": { section: "影视中心", sub: "追更清单" },
+  "/automation": { section: "任务与源", sub: "计划任务" },
+  "/search-sources": { section: "任务与源", sub: "搜索来源" },
+  "/incidents": { section: "消息与日志", sub: "待处理异常" },
+  "/logs": { section: "消息与日志", sub: "系统日志" },
+  "/audit": { section: "消息与日志", sub: "操作审计" },
+  "/settings": { section: "系统设置" },
+};
 
 const themeOptions: Array<{ value: ThemeMode; label: React.ReactNode; title: string }> = [
   { value: "system", label: <MonitorIcon className="size-3.5" />, title: "跟随系统" },
@@ -96,9 +120,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname().replace(/\/+$/, "") || "/";
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const { mode, setMode } = useTheme();
-  const current = pageMeta.find((item) => item.to === pathname);
+  const crumb = routeBreadcrumbs[pathname] || { section: "控制台" };
 
   const meQuery = useQuery({
     queryKey: ["auth-me"],
@@ -115,6 +140,18 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   });
 
   const summary = summaryQuery.data;
+
+  /* 全局 Cmd+K / Ctrl+K 唤起搜片与命令面板 */
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCmdOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   /* 切换页面后收起移动端抽屉 */
   useEffect(() => setDrawerOpen(false), [pathname]);
@@ -141,7 +178,6 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-canvas text-ink">
-      {/* 移动端遮罩 */}
       {drawerOpen && (
         <div
           className="fixed inset-0 z-40 animate-fade bg-overlay/50 backdrop-blur-[2px] lg:hidden"
@@ -167,23 +203,41 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           </IconButton>
 
           <nav aria-label="面包屑" className="flex min-w-0 items-center gap-1.5 text-sm">
-            <span className="hidden shrink-0 text-ink-faint sm:inline">StreamWeave</span>
-            <ChevronRightIcon className="hidden size-3.5 shrink-0 text-ink-faint sm:inline" />
-            <span className="truncate font-medium text-ink">{current?.label || "控制台"}</span>
-            {current?.hint && (
+            <span className="truncate font-semibold text-ink">{crumb.section}</span>
+            {crumb.sub && (
               <>
-                <span className="hidden shrink-0 text-line-strong md:inline">·</span>
-                <span className="hidden truncate text-xs text-ink-faint md:inline">{current.hint}</span>
+                <ChevronRightIcon className="hidden size-3.5 shrink-0 text-ink-faint sm:inline" />
+                <span className="hidden truncate text-xs text-ink-soft sm:inline">{crumb.sub}</span>
               </>
             )}
           </nav>
 
+          {/* 全局快捷搜片与指令触发栏 */}
+          <button
+            type="button"
+            onClick={() => setCmdOpen(true)}
+            className="sw-focus ml-2 hidden h-9 w-full max-w-xs items-center gap-2 rounded-field border border-line bg-surface px-3 text-left text-xs text-ink-faint shadow-inset transition hover:border-line-strong hover:text-ink-soft md:flex lg:ml-6 lg:max-w-sm"
+          >
+            <SearchIcon className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">搜片库、找新片或跳转页面…</span>
+            <kbd className="rounded border border-line bg-fill px-1.5 py-0.5 font-mono text-3xs text-ink-faint">
+              ⌘K
+            </kbd>
+          </button>
+
           <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
-            {/* 全局态势指示器：在任意页面都能第一时间看到关键异常或运行中任务 */}
+            <IconButton
+              label="快速搜索"
+              onClick={() => setCmdOpen(true)}
+              className="border border-line bg-surface shadow-card md:hidden"
+            >
+              <SearchIcon className="size-4" />
+            </IconButton>
+
             {summary && !summary.worker?.ok && (
               <button
                 type="button"
-                onClick={() => navigate("/")}
+                onClick={() => navigate("/automation")}
                 className="sw-focus hidden items-center gap-1.5 rounded-full border border-critical-line bg-critical-soft px-2.5 py-1 text-2xs font-medium text-critical-ink transition hover:opacity-85 sm:inline-flex"
                 title={summary.worker?.message || "后台 Worker 离线"}
               >
@@ -205,13 +259,13 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             {summary && summary.active_tasks.length > 0 && (
               <button
                 type="button"
-                onClick={() => navigate("/")}
-                className="sw-focus hidden items-center gap-1.5 rounded-full border border-accent-line bg-accent-soft px-2.5 py-1 text-2xs font-medium text-accent-ink transition hover:opacity-85 md:inline-flex"
+                onClick={() => navigate("/automation")}
+                className="sw-focus hidden items-center gap-1.5 rounded-full border border-accent-line bg-accent-soft px-2.5 py-1 text-2xs font-medium text-accent-ink transition hover:opacity-85 xl:inline-flex"
                 title={summary.active_tasks.map((t) => `${t.label}：${t.phase || t.status}`).join("；")}
               >
                 <StatusDot tone="info" pulse />
                 {summary.active_tasks.length === 1
-                  ? `${summary.active_tasks[0].label}进行中`
+                  ? `${summary.active_tasks[0].label}中`
                   : `${summary.active_tasks.length} 项任务运行中`}
               </button>
             )}
@@ -239,6 +293,13 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       </div>
 
       {logsOpen && <LogsDrawer onClose={() => setLogsOpen(false)} />}
+      {cmdOpen && (
+        <CommandPalette
+          onClose={() => setCmdOpen(false)}
+          onOpenLogs={() => setLogsOpen(true)}
+          onOpenPassword={() => setPasswordModalOpen(true)}
+        />
+      )}
       {passwordModalOpen && (
         <ChangePasswordModal
           username={meQuery.data?.username || "admin"}
@@ -275,12 +336,12 @@ function Sidebar({
     >
       <div className="flex h-topbar shrink-0 items-center gap-2.5 border-b border-line px-4">
         <span className="grid size-8 shrink-0 place-items-center rounded-field bg-solid text-solid-ink">
-          <BrandMark className="size-5" />
+          <BrandMark variant="mono" className="size-6" />
         </span>
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-semibold tracking-[-0.01em] text-ink">StreamWeave</div>
           <div className="truncate text-3xs uppercase tracking-eyebrow text-ink-faint">
-            媒体资源控制台
+            私人云端影库
           </div>
         </div>
         <IconButton label="收起导航" onClick={onClose} size="sm" className="lg:hidden">
@@ -288,49 +349,51 @@ function Sidebar({
         </IconButton>
       </div>
 
-      <nav className="min-h-0 flex-1 space-y-5 overflow-y-auto px-3 py-4">
-        {navGroups.map((group) => (
-          <div key={group.label}>
-            <div className="mb-1.5 px-2.5 text-3xs font-semibold uppercase tracking-eyebrow text-ink-faint">
-              {group.label}
-            </div>
-            <div className="space-y-0.5">
-              {group.items.map((item) => {
-                const Icon = item.icon;
-                const active = pathname === item.to;
-                const incidentBadge =
-                  item.to === "/incidents" && summary && summary.open_incidents_count > 0
-                    ? summary.open_incidents_count
-                    : 0;
-                const watchlistBadge =
-                  item.to === "/watchlist" && summary && summary.watchlist_waiting_count > 0
-                    ? summary.watchlist_waiting_count
-                    : 0;
-                return (
-                  <Link
-                    key={item.to}
-                    to={item.to}
-                    aria-current={active ? "page" : undefined}
-                    className={`sw-nav-item ${active ? "is-active" : ""}`}
-                  >
-                    <Icon className={`size-4 shrink-0 ${active ? "text-accent" : "text-ink-faint"}`} />
-                    <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                    {incidentBadge > 0 && (
-                      <Badge tone="danger" className="sw-num px-1.5 py-0 text-3xs">
-                        {incidentBadge > 99 ? "99+" : incidentBadge}
-                      </Badge>
-                    )}
-                    {watchlistBadge > 0 && (
-                      <Badge tone="default" className="sw-num px-1.5 py-0 text-3xs">
-                        {watchlistBadge > 99 ? "99+" : watchlistBadge}
-                      </Badge>
-                    )}
-                  </Link>
-                );
-              })}
-            </div>
-          </div>
-        ))}
+      <nav className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3 py-4">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = item.matchPaths.includes(pathname);
+          const incidentBadge =
+            item.to === "/incidents" && summary && summary.open_incidents_count > 0
+              ? summary.open_incidents_count
+              : 0;
+          const watchlistBadge =
+            item.to === "/media" && summary && summary.watchlist_waiting_count > 0
+              ? summary.watchlist_waiting_count
+              : 0;
+          const activeTaskBadge =
+            item.to === "/automation" && summary && summary.active_tasks.length > 0
+              ? summary.active_tasks.length
+              : 0;
+
+          return (
+            <Link
+              key={item.to}
+              to={item.to}
+              aria-current={active ? "page" : undefined}
+              className={`sw-nav-item !min-h-11 py-2 ${active ? "is-active" : ""}`}
+            >
+              <Icon className={`size-4 shrink-0 ${active ? "text-accent" : "text-ink-faint"}`} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm leading-5">{item.label}</span>
+                <span className="block truncate text-3xs leading-4 text-ink-faint">{item.hint}</span>
+              </span>
+              {incidentBadge > 0 && (
+                <Badge tone="danger" className="sw-num px-1.5 py-0 text-3xs">
+                  {incidentBadge > 99 ? "99+" : incidentBadge}
+                </Badge>
+              )}
+              {activeTaskBadge > 0 && (
+                <StatusDot tone="info" pulse />
+              )}
+              {watchlistBadge > 0 && (
+                <Badge tone="default" className="sw-num px-1.5 py-0 text-3xs" title={`${watchlistBadge} 部追更查找中`}>
+                  {watchlistBadge > 99 ? "99+" : watchlistBadge}
+                </Badge>
+              )}
+            </Link>
+          );
+        })}
       </nav>
 
       <div className="shrink-0 space-y-1 border-t border-line p-3">

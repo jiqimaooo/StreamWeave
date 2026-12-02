@@ -6,16 +6,13 @@ import Layout from "./components/Layout";
 import { ToastProvider } from "./components/Toast";
 import { LoadingState } from "./components/ui";
 
-/* 页面按路由懒加载：首屏只拉外壳与当前页，其余页面在访问时再取。 */
+/* 页面按路由懒加载：整合型工作台兼容全部既有路由与外部书签。 */
 const LoginPage = lazy(() => import("./pages/LoginPage"));
 const DashboardPage = lazy(() => import("./pages/DashboardPage"));
+const MediaHubPage = lazy(() => import("./pages/MediaHubPage"));
+const AutomationHubPage = lazy(() => import("./pages/AutomationHubPage"));
+const MessagesHubPage = lazy(() => import("./pages/MessagesHubPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
-const LogsPage = lazy(() => import("./pages/LogsPage"));
-const SearchSourcesPage = lazy(() => import("./pages/SearchSourcesPage"));
-const DirectedSearchPage = lazy(() => import("./pages/DirectedSearchPage"));
-const MediaPage = lazy(() => import("./pages/MediaPage"));
-const WatchlistPage = lazy(() => import("./pages/WatchlistPage"));
-const IncidentsPage = lazy(() => import("./pages/IncidentsPage"));
 
 function Redirect({ to }: { to: string }) {
   useEffect(() => navigate(to, true), [to]);
@@ -58,26 +55,22 @@ function AppRoutes() {
     case "/":
       page = <DashboardPage />;
       break;
-    case "/settings":
-      page = <SettingsPage />;
-      break;
-    case "/search-sources":
-      page = <SearchSourcesPage />;
-      break;
-    case "/directed-search":
-      page = <DirectedSearchPage />;
-      break;
-    case "/logs":
-      page = <LogsPage />;
-      break;
     case "/media":
-      page = <MediaPage />;
-      break;
+    case "/directed-search":
     case "/watchlist":
-      page = <WatchlistPage />;
+      page = <MediaHubPage />;
+      break;
+    case "/automation":
+    case "/search-sources":
+      page = <AutomationHubPage />;
       break;
     case "/incidents":
-      page = <IncidentsPage />;
+    case "/logs":
+    case "/audit":
+      page = <MessagesHubPage />;
+      break;
+    case "/settings":
+      page = <SettingsPage />;
       break;
     case "/transfers":
       return <Redirect to="/" />;

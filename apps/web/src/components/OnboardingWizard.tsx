@@ -23,11 +23,13 @@ type OnboardingResponse = {
 };
 
 const DISMISS_KEY = "streamweave_onboarding_dismissed_v1";
+const FORCE_OPEN_KEY = "streamweave_onboarding_force_open_v1";
 const REOPEN_EVENT = "streamweave:reopen-onboarding";
 
 export function reopenOnboardingWizard() {
   try {
     window.localStorage.removeItem(DISMISS_KEY);
+    window.sessionStorage.setItem(FORCE_OPEN_KEY, "1");
   } catch {
     /* ignore */
   }
@@ -42,14 +44,26 @@ export function isOnboardingDismissed(): boolean {
   }
 }
 
+function isOnboardingForceOpen(): boolean {
+  try {
+    return window.sessionStorage.getItem(FORCE_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 export function OnboardingWizard({ forceHighlightQuark = false }: { forceHighlightQuark?: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
   const [dismissed, setDismissed] = useState<boolean>(isOnboardingDismissed);
+  const [forcedOpen, setForcedOpen] = useState<boolean>(isOnboardingForceOpen);
   const [qrOpen, setQrOpen] = useState(false);
 
   useEffect(() => {
-    const reopen = () => setDismissed(false);
+    const reopen = () => {
+      setDismissed(false);
+      setForcedOpen(true);
+    };
     window.addEventListener(REOPEN_EVENT, reopen);
     return () => window.removeEventListener(REOPEN_EVENT, reopen);
   }, []);
@@ -74,13 +88,15 @@ export function OnboardingWizard({ forceHighlightQuark = false }: { forceHighlig
 
   const data = query.data;
   if (!data) return null;
-  if (data.all_ready && !forceHighlightQuark) return null;
-  if (dismissed && !forceHighlightQuark) return null;
+  if (data.all_ready && !forceHighlightQuark && !forcedOpen) return null;
+  if (dismissed && !forceHighlightQuark && !forcedOpen) return null;
 
   const handleDismiss = () => {
     setDismissed(true);
+    setForcedOpen(false);
     try {
       window.localStorage.setItem(DISMISS_KEY, "1");
+      window.sessionStorage.removeItem(FORCE_OPEN_KEY);
     } catch {
       /* ignore storage errors */
     }
@@ -128,7 +144,7 @@ export function OnboardingWizard({ forceHighlightQuark = false }: { forceHighlig
           )}
           {!forceHighlightQuark && (
             <Button variant="secondary" size="sm" onClick={handleDismiss}>
-              暂不显示
+              {data.all_ready ? "关闭引导" : "暂不显示"}
             </Button>
           )}
         </div>

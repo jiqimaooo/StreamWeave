@@ -66,7 +66,8 @@ def _workflow_totals(workflow: dict) -> dict:
     }
 
 
-async def _run_workflow(key, operations):
+async def _run_workflow(key, operations, *, continue_on_partial_stages: set[str] | None = None):
+    allow_continue = continue_on_partial_stages or set()
     async with get_session_factory()() as session:
         state = await session.get(TaskState, key)
         previous = json.loads(state.result_detail or "{}")
@@ -97,7 +98,8 @@ async def _run_workflow(key, operations):
             # An unfinished availability pass must resume before any destructive phase.
             finished = status not in {"failed", "interrupted"} and (
                 name != "availability" or result.get("scan_complete", False))
-            workflow["stages"][name] = {"status": status, "label": label, "finished": finished,
+            non_blocking = name in allow_continue and status in {"failed", "partial"}
+            workflow["stages"][name] = {"status": status, "label": label, "finished": finished or non_blocking,
                 "completed": result.get("completed", 0), "total": result.get("total", result.get("completed", 0)),
                 "failed": result.get("failed", 0),
                 "message": redact_text(str(result.get("phase") or result_error(result, status) or "已完成")),
@@ -111,7 +113,7 @@ async def _run_workflow(key, operations):
             await _save(key, workflow, f"{label}失败，可单独重试")
             raise
         await _save(key, workflow, f"{label}：{status}")
-        if not finished:
+        if not finished and not non_blocking:
             return {
                 **_workflow_totals(workflow),
                 "status": "partial",
@@ -119,15 +121,17 @@ async def _run_workflow(key, operations):
             }
     workflow["complete"] = True
     await _save(key, workflow, "本轮流程已完成")
-    partial = any(s["status"] == "partial" for s in workflow["stages"].values())
+    partial = any(s["status"] in {"partial", "failed"} for s in workflow["stages"].values())
     return {
         **_workflow_totals(workflow),
         "status": "partial" if partial else "success",
-        "phase": "本轮流程已完成，部分项目待重试" if partial else "本轮流程已完成",
+        "phase": "本轮流程已完成（部分补库受限留待下次重试）" if partial else "本轮流程已完成",
     }
 
 
 async def _publication(settings, *, item_ids=None, cleanup_hot=False):
+    import asyncio
+
     async with get_session_factory()() as session:
         async with catalog_transaction(session):
             repair_pending = set((await session.scalars(select(MediaFile.media_item_id).join(
@@ -144,28 +148,56 @@ async def _publication(settings, *, item_ids=None, cleanup_hot=False):
                 CatalogTarget.status == CatalogTargetStatus.not_found,
                 CatalogTarget.matched_media_item_id.is_not(None),
             ))).all())
-            items = (await session.scalars(select(MediaItem).where(
-                *([MediaItem.id.in_(item_ids)] if item_ids is not None else []),
-            ).options(
-                selectinload(MediaItem.files).selectinload(MediaFile.sources),
-            ))).all()
-            publishable_ids = {item.id for item in items if is_publishable_media(item)}
+            saved_files = set((await session.scalars(select(MediaFile.id).join(
+                PersonalCopy, PersonalCopy.media_file_id == MediaFile.id,
+            ).where(PersonalCopy.status == CopyStatus.ready))).all())
+
+            # Compute publishable and protected item sets in bounded batches so
+            # 10k+ title libraries never load the entire catalog ORM into memory at once.
+            scan_ids = (
+                list(item_ids)
+                if item_ids is not None
+                else list((await session.scalars(select(MediaItem.id).order_by(MediaItem.id))).all())
+            )
+            publishable_ids: set[str] = set()
+            protected_unpublishable: set[str] = set()
+            saved_protected: set[str] = set()
+            for start in range(0, len(scan_ids), 500):
+                batch_ids = scan_ids[start : start + 500]
+                batch_items = (await session.scalars(select(MediaItem).where(
+                    MediaItem.id.in_(batch_ids),
+                ).options(
+                    selectinload(MediaItem.files).selectinload(MediaFile.sources),
+                ))).all()
+                for item in batch_items:
+                    if is_publishable_media(item):
+                        publishable_ids.add(item.id)
+                        continue
+                    if item.id not in not_found or any(
+                        source.status != SourceStatus.invalid
+                        for file in item.files
+                        for source in file.sources
+                    ):
+                        protected_unpublishable.add(item.id)
+                    if any(
+                        file.id in saved_files
+                        and not any(
+                            source.status == SourceStatus.available and source.share_file_id
+                            for source in file.sources
+                        )
+                        for file in item.files
+                    ):
+                        saved_protected.add(item.id)
+                if item_ids is None and len(scan_ids) > 500:
+                    session.expire_all()
+                await asyncio.sleep(0)
+
             # Keep pending target protection for items that would otherwise be removed;
             # already-publishable ongoing series should still publish newly added episodes.
             pending = repair_pending | (target_pending - publishable_ids)
             # Metadata failure, absent identity, pending search and unknown sources are
             # not proof that a published directory should be withdrawn.
-            protected = pending | {item.id for item in items
-                if item.id not in publishable_ids and (item.id not in not_found or any(
-                    source.status != SourceStatus.invalid for file in item.files for source in file.sources))}
-            saved_files = set((await session.scalars(select(MediaFile.id).join(
-                PersonalCopy, PersonalCopy.media_file_id == MediaFile.id,
-            ).where(PersonalCopy.status == CopyStatus.ready))).all())
-            protected.update(item.id for item in items if item.id not in publishable_ids and any(
-                file.id in saved_files and not any(
-                    source.status == SourceStatus.available and source.share_file_id for source in file.sources
-                ) for file in item.files
-            ))
+            protected = pending | protected_unpublishable | saved_protected
             generated = await CatalogGenerator(session, settings).generate_all(
                 item_ids=item_ids, preserve_item_ids=protected, fetch_episode_metadata=False,
                 cleanup_hot=cleanup_hot, preserve_artwork=True)
@@ -257,7 +289,7 @@ async def run_catalog_update(settings, *, synchronize, prefetch, supplement):
     return await _run_workflow("tmdb_sync", {
         "synchronize": synchronize, "prefetch": lambda: prefetch_if_due(prefetch), "supplement": supplement,
         "publication": publish_updates, "refresh": lambda: _refresh(settings, "tmdb_sync"),
-    })
+    }, continue_on_partial_stages={"supplement"})
 
 
 async def continue_library_cleanup(settings, *, repair=None):

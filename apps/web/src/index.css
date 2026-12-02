@@ -396,4 +396,18 @@ input[type="number"]::-webkit-inner-spin-button {
   .sw-num {
     @apply tabular-nums tracking-tight;
   }
+
+  /* 品牌徽标随深浅模式无闪烁切换：浅色用流光彩色，深色用极简黑白 */
+  .sw-brand-light-only {
+    display: block;
+  }
+  .sw-brand-dark-only {
+    display: none;
+  }
+  [data-theme="dark"] .sw-brand-light-only {
+    display: none;
+  }
+  [data-theme="dark"] .sw-brand-dark-only {
+    display: block;
+  }
 }

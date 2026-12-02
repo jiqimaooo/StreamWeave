@@ -25,7 +25,7 @@ class TaskDefinition:
     key: str
     label: str
     description: str
-    schedule_type: Literal["daily", "cron"]
+    schedule_type: Literal["daily", "weekly", "cron"]
     default_schedule_time: str | None = None
     default_cron_expression: str | None = None
     default_paused: bool = False
@@ -77,6 +77,14 @@ TASK_DEFINITIONS = {
             default_cron_expression="0 * * * *",
         ),
         TaskDefinition(
+            key="quality_upgrade",
+            label="画质自动洗版",
+            description="按勾选的媒体库扫描存量影视，从 4K 原盘/REMUX 到 1080p 蓝光只升不降，原地替换并刷新 Emby。",
+            schedule_type="weekly",
+            default_schedule_time="04:00",
+            default_paused=True,
+        ),
+        TaskDefinition(
             key="quark_cache_cleanup",
             label="夸克缓存清理",
             description="按保留时间或播放后宽限期清理 StreamWeave 转存的夸克缓存副本。",
@@ -87,7 +95,12 @@ TASK_DEFINITIONS = {
     )
 }
 
-SCHEDULED_TASK_KEYS = ("resource_availability", "tmdb_sync", "quark_cache_cleanup")
+SCHEDULED_TASK_KEYS = (
+    "resource_availability",
+    "tmdb_sync",
+    "quality_upgrade",
+    "quark_cache_cleanup",
+)
 INTERNAL_TASK_KEYS = set(TASK_DEFINITIONS) - set(SCHEDULED_TASK_KEYS)
 TASK_LABELS = {key: TASK_DEFINITIONS[key].label for key in SCHEDULED_TASK_KEYS}
 
@@ -284,6 +297,10 @@ async def ensure_task_states(session: AsyncSession) -> None:
                 },
                 separators=(",", ":"),
             )
+        if key == "quality_upgrade" and not state.task_config:
+            from internal.discovery.quality_upgrade import QualityUpgradeConfig
+
+            state.task_config = QualityUpgradeConfig().model_dump_json()
         apply_task_defaults(state, definition)
         if key == "tmdb_sync" and not state.task_config:
             state.task_config = '{"auto_catalog":false}'
@@ -345,6 +362,10 @@ async def get_task_state(session: AsyncSession, key: str) -> TaskState:
                 },
                 separators=(",", ":"),
             )
+        if key == "quality_upgrade":
+            from internal.discovery.quality_upgrade import QualityUpgradeConfig
+
+            state.task_config = QualityUpgradeConfig().model_dump_json()
         apply_task_defaults(state, definition)
         await session.flush()
     return state

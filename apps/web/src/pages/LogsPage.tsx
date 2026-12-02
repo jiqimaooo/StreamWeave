@@ -2,6 +2,13 @@ import { FormEvent, useEffect, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { formatDateTime } from "../lib/format";
+import {
+  formatLogEventType,
+  formatLogLevel,
+  formatLogModule,
+  formatLogTask,
+  localizeLogMessage,
+} from "../lib/logFormat";
 import { navigate, useLocationSearch } from "../lib/router";
 import {
   Alert,
@@ -73,7 +80,7 @@ function readFiltersFromSearch(search: string): Filters {
   };
 }
 
-export default function LogsPage() {
+export default function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const toast = useToast();
   const locationSearch = useLocationSearch();
   const [draft, setDraft] = useState<Filters>(() => readFiltersFromSearch(window.location.search));
@@ -168,29 +175,49 @@ export default function LogsPage() {
 
   return (
     <div>
-      <PageHeader
-        title="系统日志"
-        desc="任务、配置、播放异常和服务事件；支持 URL 书签筛选与日志导出"
-        action={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" disabled={!rows.length} onClick={exportLogs}>
-              <ArrowDownIcon className="size-3.5" />
-              导出日志
-            </Button>
-            <span className="inline-flex items-center gap-2.5 rounded-full border border-line bg-surface px-3 py-1.5 shadow-card">
-              <span className="inline-flex items-center gap-1.5 text-xs text-ink-soft">
-                <StatusDot tone={autoRefresh ? "success" : "default"} pulse={autoRefresh} />
-                自动刷新
+      {!embedded ? (
+        <PageHeader
+          title="系统日志"
+          desc="任务、配置、播放异常和服务事件；支持 URL 书签筛选与日志导出"
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="secondary" size="sm" disabled={!rows.length} onClick={exportLogs}>
+                <ArrowDownIcon className="size-3.5" />
+                导出日志
+              </Button>
+              <span className="inline-flex items-center gap-2.5 rounded-full border border-line bg-surface px-3 py-1.5 shadow-card">
+                <span className="inline-flex items-center gap-1.5 text-xs text-ink-soft">
+                  <StatusDot tone={autoRefresh ? "success" : "default"} pulse={autoRefresh} />
+                  自动刷新
+                </span>
+                <Switch
+                  checked={autoRefresh}
+                  label="自动刷新日志"
+                  onChange={() => setAutoRefresh((value) => !value)}
+                />
               </span>
-              <Switch
-                checked={autoRefresh}
-                label="自动刷新日志"
-                onChange={() => setAutoRefresh((value) => !value)}
-              />
+            </div>
+          }
+        />
+      ) : (
+        <div className="mb-4 flex flex-wrap items-center justify-end gap-2">
+          <Button variant="secondary" size="sm" disabled={!rows.length} onClick={exportLogs}>
+            <ArrowDownIcon className="size-3.5" />
+            导出日志
+          </Button>
+          <span className="inline-flex items-center gap-2.5 rounded-full border border-line bg-surface px-3 py-1 shadow-card">
+            <span className="inline-flex items-center gap-1.5 text-xs text-ink-soft">
+              <StatusDot tone={autoRefresh ? "success" : "default"} pulse={autoRefresh} />
+              自动刷新
             </span>
-          </div>
-        }
-      />
+            <Switch
+              checked={autoRefresh}
+              label="自动刷新日志"
+              onChange={() => setAutoRefresh((value) => !value)}
+            />
+          </span>
+        </div>
+      )}
 
       <section className="sw-card overflow-hidden">
         <form onSubmit={apply} className="border-b border-line px-4 py-3.5 sm:px-5">
@@ -245,11 +272,14 @@ export default function LogsPage() {
                 {draft.module && !moduleOptions.includes(draft.module) && (
                   <option value={draft.module}>{draft.module}</option>
                 )}
-                {moduleOptions.map((mod) => (
-                  <option key={mod} value={mod}>
-                    {mod}
-                  </option>
-                ))}
+                {moduleOptions.map((mod) => {
+                  const label = formatLogModule(mod);
+                  return (
+                    <option key={mod} value={mod}>
+                      {label !== mod ? `${label} (${mod})` : mod}
+                    </option>
+                  );
+                })}
               </select>
             </Field>
             <Field label="任务标识" htmlFor="log-task">
@@ -315,25 +345,34 @@ export default function LogsPage() {
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
-                <tr
-                  key={row.id}
-                  onClick={() => setSelected(row)}
-                  className="cursor-pointer hover:bg-fill/70"
-                >
-                  <td className="sw-num whitespace-nowrap pl-4 text-xs text-ink-faint">
-                    {formatDateTime(row.created_at, { withSeconds: true })}
-                  </td>
-                  <td>
-                    <Level level={row.level} />
-                  </td>
-                  <td className="whitespace-nowrap text-xs">{row.module}</td>
-                  <td className="whitespace-nowrap font-mono text-2xs text-ink-faint">
-                    {row.event_type}
-                  </td>
-                  <td className="max-w-lg truncate pr-4 text-ink">{row.message}</td>
-                </tr>
-              ))}
+              {rows.map((row) => {
+                const localized = localizeLogMessage(row);
+                const moduleLabel = formatLogModule(row.module);
+                const eventLabel = formatLogEventType(row.event_type);
+                return (
+                  <tr
+                    key={row.id}
+                    onClick={() => setSelected(row)}
+                    className="cursor-pointer hover:bg-fill/70"
+                  >
+                    <td className="sw-num whitespace-nowrap pl-4 text-xs text-ink-faint">
+                      {formatDateTime(row.created_at, { withSeconds: true })}
+                    </td>
+                    <td>
+                      <Level level={row.level} />
+                    </td>
+                    <td className="whitespace-nowrap text-xs" title={row.module}>
+                      {moduleLabel}
+                    </td>
+                    <td className="whitespace-nowrap text-xs text-ink-faint" title={row.event_type}>
+                      {eventLabel}
+                    </td>
+                    <td className="max-w-lg truncate pr-4 text-ink" title={row.message}>
+                      {localized.title}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
           {!rows.length && !query.isLoading && (
@@ -391,6 +430,10 @@ export default function LogsPage() {
 
 function Detail({ event, onClose }: { event: EventRow; onClose: () => void }) {
   const toast = useToast();
+  const localized = localizeLogMessage(event);
+  const moduleLabel = formatLogModule(event.module);
+  const taskLabel = formatLogTask(event.task_key);
+  const eventLabel = formatLogEventType(event.event_type);
 
   const copyDetail = async () => {
     const content = JSON.stringify(event, null, 2);
@@ -405,7 +448,7 @@ function Detail({ event, onClose }: { event: EventRow; onClose: () => void }) {
   return (
     <Drawer
       title="日志详情"
-      desc={event.event_type}
+      desc={eventLabel !== event.event_type ? `${eventLabel} · ${event.event_type}` : event.event_type}
       onClose={onClose}
       footer={
         <div className="flex justify-end gap-2">
@@ -420,26 +463,30 @@ function Detail({ event, onClose }: { event: EventRow; onClose: () => void }) {
     >
       <div className="mb-5 flex flex-wrap items-center gap-2">
         <Level level={event.level} />
-        <Badge tone="outline">{event.module}</Badge>
-        {event.task_key && <Badge tone="accent">{event.task_key}</Badge>}
+        <Badge tone="outline">{moduleLabel}</Badge>
+        {taskLabel && <Badge tone="accent">{taskLabel}</Badge>}
         <span className="sw-num text-2xs text-ink-faint">
           {formatDateTime(event.created_at, { withSeconds: true })}
         </span>
       </div>
 
       <div className="rounded-card border border-line bg-fill/60 p-3.5">
-        <div className="text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">消息</div>
-        <p className="mt-1.5 whitespace-pre-wrap break-all text-sm leading-6 text-ink">
-          {event.message}
+        <div className="text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">中文摘要</div>
+        <p className="mt-1.5 whitespace-pre-wrap break-words text-sm font-medium leading-6 text-ink">
+          {localized.title}
         </p>
+        {localized.hint && (
+          <p className="mt-2 text-xs leading-5 text-ink-soft">{localized.hint}</p>
+        )}
       </div>
 
       <dl className="mt-4 space-y-3.5">
+        <DetailRow label="原始消息" value={event.message} mono />
         <DetailRow label="时间" value={formatDateTime(event.created_at, { withSeconds: true })} mono />
-        <DetailRow label="级别" value={event.level} />
-        <DetailRow label="模块" value={event.module} />
-        <DetailRow label="事件" value={event.event_type} mono />
-        <DetailRow label="任务" value={event.task_key || "—"} mono />
+        <DetailRow label="级别" value={`${formatLogLevel(event.level)} (${event.level})`} />
+        <DetailRow label="模块" value={moduleLabel !== event.module ? `${moduleLabel} (${event.module})` : event.module} />
+        <DetailRow label="事件" value={eventLabel !== event.event_type ? `${eventLabel} (${event.event_type})` : event.event_type} mono />
+        <DetailRow label="任务" value={taskLabel ? `${taskLabel} (${event.task_key})` : "—"} mono />
         <DetailRow label="详情" value={event.detail || "—"} mono />
       </dl>
     </Drawer>
@@ -474,7 +521,7 @@ function Level({ level }: { level: string }) {
   return (
     <Badge tone={tone}>
       {icon}
-      {level}
+      {formatLogLevel(level)}
     </Badge>
   );
 }

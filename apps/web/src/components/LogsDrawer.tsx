@@ -6,6 +6,12 @@ import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { formatShortTime } from "../lib/format";
+import {
+  formatLogEventType,
+  formatLogModule,
+  formatLogTask,
+  localizeLogMessage,
+} from "../lib/logFormat";
 import { navigate } from "../lib/router";
 import {
   Alert,
@@ -113,6 +119,10 @@ export default function LogsDrawer({ onClose }: { onClose: () => void }) {
             <ol className="-mx-2 space-y-0.5">
               {rows.map((row) => {
                 const expanded = expandedId === row.id;
+                const localized = localizeLogMessage(row);
+                const moduleLabel = formatLogModule(row.module);
+                const taskLabel = formatLogTask(row.task_key);
+                const eventLabel = formatLogEventType(row.event_type);
                 return (
                   <li key={row.id}>
                     <button
@@ -126,12 +136,12 @@ export default function LogsDrawer({ onClose }: { onClose: () => void }) {
                       />
                       <LevelDot level={row.level} />
                       <span className="min-w-0 flex-1">
-                        <span className={`block text-xs leading-5 text-ink ${expanded ? "break-words" : "truncate"}`}>
-                          {row.message}
+                        <span className={`block text-xs leading-5 text-ink ${expanded ? "break-words font-medium" : "truncate"}`}>
+                          {localized.title}
                         </span>
                         <span className="sw-num mt-0.5 block text-2xs text-ink-faint">
-                          {formatShortTime(row.created_at, { withSeconds: true })} · {row.module}
-                          {row.task_key ? ` · ${row.task_key}` : ""}
+                          {formatShortTime(row.created_at, { withSeconds: true })} · {moduleLabel}
+                          {taskLabel ? ` · ${taskLabel}` : ""}
                         </span>
                       </span>
                     </button>
@@ -139,15 +149,33 @@ export default function LogsDrawer({ onClose }: { onClose: () => void }) {
                       <div className="mb-1.5 ml-[2.35rem] mr-2 space-y-2 rounded-field bg-fill px-3 py-2.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <LevelBadge level={row.level} />
-                          <Badge tone="outline">{row.module}</Badge>
-                          {row.task_key && <Badge tone="accent">{row.task_key}</Badge>}
-                          <span className="font-mono text-3xs text-ink-faint">{row.event_type}</span>
+                          <Badge tone="outline">{moduleLabel}</Badge>
+                          {taskLabel && <Badge tone="accent">{taskLabel}</Badge>}
+                          <span className="text-3xs text-ink-faint" title={row.event_type}>
+                            {eventLabel}
+                            {eventLabel !== row.event_type && (
+                              <span className="ml-1 font-mono opacity-75">({row.event_type})</span>
+                            )}
+                          </span>
                         </div>
-                        <p className="whitespace-pre-wrap break-all text-xs leading-5 text-ink-soft">{row.message}</p>
+                        {localized.hint && (
+                          <p className="rounded-md bg-surface/80 px-2.5 py-1.5 text-2xs leading-5 text-ink-soft">
+                            说明：{localized.hint}
+                          </p>
+                        )}
+                        <div>
+                          <div className="text-3xs font-medium text-ink-faint">原始消息</div>
+                          <p className="mt-0.5 whitespace-pre-wrap break-all font-mono text-2xs leading-5 text-ink-soft">
+                            {row.message}
+                          </p>
+                        </div>
                         {row.detail && (
-                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md bg-surface px-2.5 py-2 font-mono text-3xs leading-4 text-ink-faint">
-                            {row.detail}
-                          </pre>
+                          <div>
+                            <div className="text-3xs font-medium text-ink-faint">详细信息</div>
+                            <pre className="mt-0.5 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md bg-surface px-2.5 py-2 font-mono text-3xs leading-4 text-ink-faint">
+                              {row.detail}
+                            </pre>
+                          </div>
                         )}
                       </div>
                     )}
