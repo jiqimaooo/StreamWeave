@@ -212,10 +212,11 @@ main() {
     quark_mode="mock"
   fi
 
-  local existing_tmdb tmdb_key=""
-  existing_tmdb="$(get_env TMDB_API_KEY)"
-  if [[ -z "$existing_tmdb" ]]; then
-    read -r -p "5) 可选：输入 TMDB API Key（回车跳过，稍后可在 Web 后台配置）: " tmdb_key || true
+  local current_tmdb=""
+  local tmdb_input=""
+  current_tmdb="$(get_env TMDB_API_KEY)"
+  if [[ -z "$current_tmdb" ]]; then
+    read -r -p "5) 可选：输入 TMDB API Key（回车跳过，稍后可在 Web 后台配置）: " tmdb_input || true
   fi
 
   # --- Persist configuration into .env ---
@@ -223,7 +224,7 @@ main() {
   upsert_env WEB_PORT "$web_port"
   upsert_env PLAYBACK_MODE "proxy"
   upsert_env QUARK_ADAPTER_MODE "$quark_mode"
-  [[ -n "$tmdb_key" ]] && upsert_env TMDB_API_KEY "$tmdb_key"
+  [[ -n "$tmdb_input" ]] && upsert_env TMDB_API_KEY "$tmdb_input"
 
   local compose_files="docker-compose.yml"
   if [[ "$install_emby" == "yes" ]]; then

@@ -1,3 +1,6 @@
 # Historical encryption-key example, verified as a fixed demo value (not a private credential).
 # Narrow fingerprint only; other values in this file and later commits remain scanned.
 0c1da1a063fd083bb7d59107bc41431196f4df48:.env.example:generic-api-key:8
+
+# False positive: shell helper call `existing_tmdb="$(get_env TMDB_API_KEY)"` in commit d6abf5b3 (not a secret).
+d6abf5b31b37f546f86db4d0d07df6dca07c59c4:scripts/install.sh:generic-api-key:215
