@@ -7,6 +7,7 @@ name = "streamweave"
 version = "0.1.0"
 description = "OpenList WebDAV virtual media library + Quark on-demand transfer playback"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115.0",
@@ -43,7 +44,7 @@ Issues = "https://github.com/jiqimaooo/StreamWeave/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["internal*", "adapters*", "apps", "apps.api*", "apps.worker*", "scripts*", "migrations*"]
+include = ["internal*", "adapters*", "apps", "apps.api*", "apps.worker*", "apps.emby_proxy*", "scripts*", "migrations*"]
 
 [tool.setuptools]
 include-package-data = false

@@ -11,7 +11,15 @@
 *.strm
 .codex-backups/
 .deployment-backups/
+.deploy-backups/
+.claude/
+docker-compose.override.yml
 LOCAL_ACCESS.md
+*.dump
+*.bak
+*.orig
+*.tar.gz
+*.swp
 .venv/
 venv/
 __pycache__/
