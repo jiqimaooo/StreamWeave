@@ -9,12 +9,13 @@ from pathlib import Path
 _ILLEGAL = re.compile(r'[/\\:*?"<>|]')
 _MULTI_SPACE = re.compile(r"\s+")
 _TITLE_PREFIX = re.compile(
-    r"^(?:(?:\d+|名称|片名|剧名|电影|电视剧|动漫|称)\s*[：:]\s*)+",
+    r"^(?:(?:\d+|名称|片名|剧名|电影|电视剧|动漫|综艺|称)\s*[：:]\s*)+",
     re.I,
 )
 _RELEASE_NOISE = re.compile(
-    r"\s*[\[【（(]?(?:✨|(?:4K|8K|2160P|1080P|720P|BluRay|WEB[- .]?DL|HDR10?|EDR|"
-    r"10Bit|HQ超高码|DVDISO)|高码率|杜比(?:音效|全景声)?|内[嵌封]中字|"
+    r"\s*[\[【（(]?(?:✨|"
+    r"(?<![a-z0-9])(?:4K|8K|2160P|1080P|720P|BluRay|WEB[- .]?DL|HDR10?|EDR|"
+    r"10Bit|DVDISO)(?![a-z0-9])|HQ超高码|高码率|杜比(?:音效|全景声)?|内[嵌封]中字|"
     r"(?:更|更新)\s*(?:EP)?\d+\s*[集话期]?|补链).*?$",
     re.I,
 )
@@ -39,7 +40,7 @@ def explicit_release_year(name: str) -> int | None:
 def clean_media_title(name: str, year: int | None = None) -> str:
     """Remove release-post noise while preserving the actual media title."""
     cleaned = _TITLE_PREFIX.sub("", name.strip())
-    cleaned = re.sub(r"^(?:【(?:原盘|国漫|电影|电视剧|动漫)】\s*)+", "", cleaned)
+    cleaned = re.sub(r"^(?:【(?:原盘|国漫|电影|电视剧|动漫|综艺)】\s*)+", "", cleaned)
     bracket_title = re.match(r"^\[([^\]]+)\]\s*\[(?:19|20)\d{2}\]", cleaned)
     if bracket_title:
         cleaned = bracket_title.group(1)
@@ -140,6 +141,7 @@ def media_type_root(media_type: str) -> str:
     mapping = {
         "movie": "电影",
         "tv": "电视剧",
+        "variety": "综艺",
         "short_drama": "短剧",
         "anime": "动漫",
         "documentary": "纪录片",

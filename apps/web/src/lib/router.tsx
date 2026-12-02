@@ -32,6 +32,23 @@ export function usePathname() {
   return pathname;
 }
 
+export function useLocationSearch() {
+  const [search, setSearch] = useState(window.location.search);
+
+  useEffect(() => {
+    const update = () => setSearch(window.location.search);
+    window.addEventListener("popstate", update);
+    window.addEventListener(NAVIGATION_EVENT, update);
+    update();
+    return () => {
+      window.removeEventListener("popstate", update);
+      window.removeEventListener(NAVIGATION_EVENT, update);
+    };
+  }, []);
+
+  return search;
+}
+
 export function Link({
   to,
   onClick,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -294,7 +295,8 @@ async def check_file_health(
     except LeaseUnavailable as exc:
         raise HTTPException(status_code=409, detail="媒体资源正在维护，请稍后重试深入探测") from exc
     finally:
-        await lease.release()
+        with suppress(LeaseUnavailable):
+            await lease.release()
 
 
 async def _deep_health(db, settings, media_file, passive, *, interval=None):
@@ -307,6 +309,7 @@ async def _deep_health(db, settings, media_file, passive, *, interval=None):
             status_code=409,
             detail="该文件尚未转存完成，请播放或预热后再进行深入探测",
         )
+    prefix_bytes = max(0, int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0))
     await db.commit()
     personal = await adapter.get_personal_file(None, copy.quark_file_id)
     if not personal.exists:
@@ -314,29 +317,41 @@ async def _deep_health(db, settings, media_file, passive, *, interval=None):
     try:
         if interval:
             from internal.playback.interval_probe import probe_personal_interval
-            deep_result = await probe_personal_interval(adapter, personal, media_file, *interval)
+            deep_result = await probe_personal_interval(
+                adapter, personal, media_file, *interval, prefix_bytes=prefix_bytes
+            )
         else:
-            deep_result = await deep_probe_personal_file(adapter, personal, media_file)
+            deep_result = await deep_probe_personal_file(
+                adapter, personal, media_file, prefix_bytes=prefix_bytes
+            )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     combined_reasons = list(
         dict.fromkeys([*(passive.get("reasons") or []), *(deep_result.get("reasons") or [])])
     )
+    material_reasons = [r for r in combined_reasons if r != "incomplete_probe"]
+    if material_reasons:
+        final_status = "warning"
+    elif deep_result.get("status") == "unknown":
+        final_status = "unknown"
+    else:
+        final_status = deep_result.get("status", "unknown")
     combined = {
         **deep_result,
-        "status": ("unknown" if deep_result.get("status") == "unknown" else
-                   "warning" if combined_reasons else deep_result.get("status", "unknown")),
+        "status": final_status,
         "reasons": combined_reasons,
         "passive": passive,
     }
-    if combined_reasons and not deep_result.get("reasons"):
+    if material_reasons and not deep_result.get("reasons"):
         combined["summary"] = passive.get("summary") or deep_result.get("summary")
-    media_file.health_status = str(combined["status"])
-    media_file.health_detail = json.dumps(
-        combined, ensure_ascii=False, separators=(",", ":")
-    )
-    media_file.health_checked_at = datetime.now(timezone.utc)
+    # Do not erase a previously observed warning when an interval check timed out or hit the byte cap.
+    if not (interval and final_status == "unknown" and media_file.health_status == "warning"):
+        media_file.health_status = str(combined["status"])
+        media_file.health_detail = json.dumps(
+            combined, ensure_ascii=False, separators=(",", ":")
+        )
+        media_file.health_checked_at = datetime.now(timezone.utc)
     await db.commit()
     return combined
 

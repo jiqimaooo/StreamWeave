@@ -140,11 +140,25 @@ async def _warm_emby(
         return False
 
     base_url = settings.emby_url.rstrip("/")
-    expected_path = f"/media/{episode.logical_path.lstrip('/')}"
+    expected_rel = (
+        "STRM/" + episode.logical_path.replace("\\", "/").split("/STRM/", 1)[1]
+        if "/STRM/" in episode.logical_path.replace("\\", "/")
+        else episode.logical_path.replace("\\", "/").lstrip("/")
+    )
+    expected_path = f"/media/{expected_rel.lstrip('/')}"
     headers = {
         "X-Emby-Token": settings.emby_api_key,
         "Accept": "application/json",
     }
+
+    def _matches_path(row_path: str | None) -> bool:
+        value = str(row_path or "").replace("\\", "/")
+        if value == expected_path:
+            return True
+        if "/STRM/" in value:
+            return "STRM/" + value.split("/STRM/", 1)[1] == expected_rel
+        return value.lstrip("/") == expected_rel
+
     async with httpx.AsyncClient(timeout=60, transport=transport) as client:
         users_response = await client.get(f"{base_url}/Users", headers=headers)
         users_response.raise_for_status()
@@ -168,10 +182,50 @@ async def _warm_emby(
             (
                 row
                 for row in (items_response.json().get("Items") or [])
-                if row.get("Path") == expected_path
+                if _matches_path(row.get("Path"))
             ),
             None,
         )
+        if item is None:
+            # Emby's Episode SearchTerm matches episode names rather than the show title.
+            series_response = await client.get(
+                f"{base_url}/Items",
+                headers=headers,
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Series",
+                    "SearchTerm": episode.title,
+                    "Fields": "Path",
+                    "Limit": 50,
+                },
+            )
+            series_response.raise_for_status()
+            for series in series_response.json().get("Items") or []:
+                series_id = series.get("Id")
+                if not series_id:
+                    continue
+                ep_response = await client.get(
+                    f"{base_url}/Items",
+                    headers=headers,
+                    params={
+                        "ParentId": str(series_id),
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Episode",
+                        "Fields": "Path,MediaStreams",
+                        "Limit": 2000,
+                    },
+                )
+                ep_response.raise_for_status()
+                item = next(
+                    (
+                        row
+                        for row in (ep_response.json().get("Items") or [])
+                        if _matches_path(row.get("Path"))
+                    ),
+                    None,
+                )
+                if item is not None:
+                    break
         if item is None:
             logger.warning(
                 "Next episode is not available in Emby media_file_id=%s path=%s",
@@ -299,7 +353,11 @@ def schedule_next_episode_prewarm(media_file_id: str) -> None:
         if _completed_until[key] <= now:
             _completed_until.pop(key, None)
             _scheduled.discard(key)
-    if media_file_id in _scheduled or _suppress_scheduling or len(_tasks) >= _MAX_PREWARM_TASKS:
+    if (
+        media_file_id in _scheduled
+        or media_file_id in _suppress_scheduling
+        or len(_tasks) >= _MAX_PREWARM_TASKS
+    ):
         return
     _scheduled.add(media_file_id)
     task = asyncio.create_task(_delayed_prewarm(media_file_id))

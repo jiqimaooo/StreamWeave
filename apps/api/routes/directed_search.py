@@ -210,6 +210,8 @@ async def create_job(payload: CreateJob, db: DbSession, admin: CurrentAdmin):
         if selected is None:
             raise HTTPException(status_code=404, detail="目标剧集不存在")
         episode, item = selected
+        if payload.media_item_id and payload.media_item_id != item.id:
+            raise HTTPException(status_code=422, detail="目标剧集与所选媒体条目不匹配")
         if item.media_type not in {MediaType.tv, MediaType.anime}:
             raise HTTPException(status_code=409, detail="只有电视剧和动漫支持单集替换")
         job.title = item.title
@@ -219,7 +221,7 @@ async def create_job(payload: CreateJob, db: DbSession, admin: CurrentAdmin):
         job.media_item_id = item.id
         job.mode = "upgrade"
         job.phase = f"排队等待 · S{episode.season_number:02d}E{episode.episode_number:02d}"
-    if payload.media_item_id:
+    elif payload.media_item_id:
         item = await db.get(MediaItem, payload.media_item_id)
         if item:
             job.title = item.title
@@ -260,6 +262,7 @@ async def clear_job_history(db: DbSession, admin: CurrentAdmin):
         DirectedSearchJobStatus.partial,
         DirectedSearchJobStatus.failed,
         DirectedSearchJobStatus.cancelled,
+        DirectedSearchJobStatus.interrupted,
         DirectedSearchJobStatus.expired,
     }
     ids = list(
@@ -332,6 +335,14 @@ async def select_media(job_id: str, payload: SelectMedia, db: DbSession, admin: 
             raise HTTPException(status_code=422, detail="候选缺少类型信息，请重新发起搜索")
         job.media_type = MediaType(candidate_type)
     job.tmdb_id = payload.tmdb_id
+    selected_title = str(selected.get("title") or selected.get("name") or "").strip()
+    if selected_title:
+        job.title = selected_title[:512]
+    if selected.get("year") and not job.year:
+        try:
+            job.year = int(selected["year"])
+        except (TypeError, ValueError):
+            pass
     if selected.get("anilist_id"):
         job.anilist_id = str(selected["anilist_id"])
     if not job.media_item_id:
@@ -370,15 +381,14 @@ async def select_media(job_id: str, payload: SelectMedia, db: DbSession, admin: 
 async def probe_result(job_id: str, result_id: str, db: DbSession, settings: AppSettings, admin: CurrentAdmin):
     from adapters.quark.base import Source
     from adapters.quark.direct import DirectQuarkAdapter
-    from adapters.quark.factory import get_quark_adapter
     result = await db.get(DirectedSearchResult, result_id)
     if not result or result.job_id != job_id:
         raise HTTPException(status_code=404, detail="搜索结果不存在")
-    adapter = get_quark_adapter(settings)
-    if not isinstance(adapter, DirectQuarkAdapter):
+    if settings.quark_adapter_mode != "direct":
         result.probe_status = "unconfirmed"
         result.probe_data = json.dumps({"message": "当前夸克适配器未返回精确媒体参数"}, ensure_ascii=False)
     else:
+        adapter = DirectQuarkAdapter(settings, authenticated=False)
         try:
             data = await adapter.probe_share_video(Source(share_url=result.share_url, share_file_id=result.share_file_id, share_parent_id=result.share_parent_id, filename=result.filename))
             confirmed = bool(data.get("width") or data.get("height") or data.get("codec") or data.get("duration"))
@@ -398,6 +408,8 @@ async def probe_result(job_id: str, result_id: str, db: DbSession, settings: App
         except Exception as exc:
             result.probe_status = "failed"
             result.probe_data = json.dumps({"message": f"探测失败：{redact_text(str(exc))[:300]}"}, ensure_ascii=False)
+        finally:
+            await adapter.aclose()
     return {"probe_status": result.probe_status, "probe_data": _json(result.probe_data, {})}
 
 

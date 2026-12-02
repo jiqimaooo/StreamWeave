@@ -23,9 +23,11 @@ REGION_FOLDERS = {
 LIBRARY_ORDER = (
     "豆瓣热门电影",
     "豆瓣热门剧集",
+    "豆瓣热门综艺",
     "豆瓣电影Top250",
     "电影",
     "电视剧",
+    "综艺",
     "动漫",
     "纪录片",
     "短剧",
@@ -91,6 +93,90 @@ class EmbyClient:
             r.raise_for_status()
             return r.json()
 
+    @staticmethod
+    def _relative_strm_path(path: str | None) -> str:
+        value = str(path or "").replace("\\", "/")
+        if "/STRM/" in value:
+            return "STRM/" + value.split("/STRM/", 1)[1]
+        return value.lstrip("/")
+
+    def _paths_match(self, emby_path: str | None, logical_path: str) -> bool:
+        expected_rel = self._relative_strm_path(logical_path)
+        actual_rel = self._relative_strm_path(emby_path)
+        if actual_rel == expected_rel:
+            return True
+        root = self.settings.media_library_path.resolve()
+        expected = (root / expected_rel).resolve()
+        actual = (root / actual_rel).resolve()
+        return expected.is_relative_to(root) and actual.is_relative_to(root) and expected == actual
+
+    async def _find_emby_items_by_path(
+        self,
+        client: httpx.AsyncClient,
+        logical_path: str,
+        title: str,
+        *,
+        fields: str,
+        include_types: str = "Movie,Episode",
+    ) -> list[dict[str, Any]]:
+        url = self.settings.emby_url.rstrip("/")
+        response = await client.get(
+            f"{url}/Items",
+            headers=self._headers(),
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": include_types,
+                "SearchTerm": title,
+                "Fields": fields,
+                "Limit": 200,
+            },
+        )
+        response.raise_for_status()
+        matches = [
+            row
+            for row in (response.json().get("Items") or [])
+            if self._paths_match(row.get("Path"), logical_path)
+        ]
+        if matches or "Episode" not in include_types:
+            return matches
+
+        # Emby's Episode SearchTerm matches episode names (e.g. "Episode 1"),
+        # not the parent series title. Resolve the Series first, then list its episodes.
+        series_resp = await client.get(
+            f"{url}/Items",
+            headers=self._headers(),
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": "Series",
+                "SearchTerm": title,
+                "Fields": "Path",
+                "Limit": 50,
+            },
+        )
+        series_resp.raise_for_status()
+        for series in series_resp.json().get("Items") or []:
+            series_id = series.get("Id")
+            if not series_id:
+                continue
+            ep_resp = await client.get(
+                f"{url}/Items",
+                headers=self._headers(),
+                params={
+                    "ParentId": str(series_id),
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Episode",
+                    "Fields": fields,
+                    "Limit": 2000,
+                },
+            )
+            ep_resp.raise_for_status()
+            for row in ep_resp.json().get("Items") or []:
+                if self._paths_match(row.get("Path"), logical_path):
+                    matches.append(row)
+            if matches:
+                break
+        return matches
+
     async def get_media_info(
         self,
         logical_path: str | None,
@@ -99,28 +185,14 @@ class EmbyClient:
         """Return Emby's already persisted media fields without forcing a probe."""
         if not self.enabled or not logical_path:
             return None
-        expected_path = f"/media/{logical_path.lstrip('/')}"
         async with httpx.AsyncClient(timeout=20.0, transport=self.transport) as client:
-            response = await client.get(
-                f"{self.settings.emby_url.rstrip('/')}/Items",
-                headers=self._headers(),
-                params={
-                    "Recursive": "true",
-                    "IncludeItemTypes": "Movie,Episode",
-                    "SearchTerm": title,
-                    "Fields": "Path,MediaStreams,MediaSources,RunTimeTicks",
-                    "Limit": 200,
-                },
+            matches = await self._find_emby_items_by_path(
+                client,
+                logical_path,
+                title,
+                fields="Path,MediaStreams,MediaSources,RunTimeTicks",
             )
-            response.raise_for_status()
-            return next(
-                (
-                    row
-                    for row in (response.json().get("Items") or [])
-                    if row.get("Path") == expected_path
-                ),
-                None,
-            )
+            return matches[0] if matches else None
 
     async def has_active_playback(self, logical_paths: set[str] | None = None) -> bool:
         """Match known catalog paths; unknown session paths conservatively block work."""
@@ -174,6 +246,7 @@ class EmbyClient:
         local_roots = {
             "电影": "电影",
             "电视剧": "电视剧",
+            "综艺": "综艺",
             "动漫": "动漫",
             "纪录片": "纪录片",
         }
@@ -255,11 +328,10 @@ class EmbyClient:
             return {"ok": False, "ready": False, "message": str(exc)}
 
     async def sync_anime_library_path(self) -> dict[str, Any]:
-        """Ensure one TV library named 动漫 points only at /media/STRM/动漫."""
+        """Ensure one TV library named 动漫 points only at <mount_root>/STRM/动漫."""
         if not self.enabled:
             return {"ok": False, "ready": False, "message": "Emby not configured"}
         url = self.settings.emby_url.rstrip("/")
-        desired = "/media/STRM/动漫"
         try:
             async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
                 tasks = await client.get(
@@ -277,6 +349,19 @@ class EmbyClient:
                         "message": "library scan is running",
                     }
                 libraries = await self.get_libraries()
+                mount_root = "/media"
+                for lib in libraries:
+                    for loc in lib.get("Locations") or []:
+                        norm = str(loc).replace("\\", "/").rstrip("/")
+                        if "/STRM/" in norm:
+                            mount_root = norm.split("/STRM/", 1)[0] or "/media"
+                            break
+                        if norm.endswith("/STRM"):
+                            mount_root = norm[: -len("/STRM")] or "/media"
+                            break
+                    if mount_root != "/media":
+                        break
+                desired = f"{mount_root.rstrip('/')}/STRM/动漫"
                 anime_libraries = [row for row in libraries if row.get("Name") == "动漫"]
                 if not anime_libraries:
                     response = await client.post(
@@ -333,6 +418,105 @@ class EmbyClient:
                 }
         except Exception as exc:  # noqa: BLE001
             logger.exception("Emby anime library path synchronization failed")
+            return {"ok": False, "ready": False, "message": str(exc)}
+
+    async def sync_variety_library_paths(self) -> dict[str, Any]:
+        """Ensure TV libraries named 综艺 and 豆瓣热门综艺 point at their STRM roots."""
+        if not self.enabled:
+            return {"ok": False, "ready": False, "message": "Emby not configured"}
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
+                tasks = await client.get(
+                    f"{url}/ScheduledTasks", headers=self._headers()
+                )
+                tasks.raise_for_status()
+                if any(
+                    str(task.get("State") or "").lower() == "running"
+                    and task.get("Key") == "RefreshLibrary"
+                    for task in tasks.json()
+                ):
+                    return {
+                        "ok": True,
+                        "ready": False,
+                        "message": "library scan is running",
+                    }
+                libraries = await self.get_libraries()
+                mount_root = "/media"
+                for lib in libraries:
+                    for loc in lib.get("Locations") or []:
+                        norm = str(loc).replace("\\", "/").rstrip("/")
+                        if "/STRM/" in norm:
+                            mount_root = norm.split("/STRM/", 1)[0] or "/media"
+                            break
+                        if norm.endswith("/STRM"):
+                            mount_root = norm[: -len("/STRM")] or "/media"
+                            break
+                    if mount_root != "/media":
+                        break
+                created: list[str] = []
+                added = 0
+                removed = 0
+                targets = (
+                    ("综艺", f"{mount_root.rstrip('/')}/STRM/综艺"),
+                    ("豆瓣热门综艺", f"{mount_root.rstrip('/')}/STRM/豆瓣热门综艺"),
+                )
+                for lib_name, desired in targets:
+                    matches = [row for row in libraries if row.get("Name") == lib_name]
+                    if not matches:
+                        response = await client.post(
+                            f"{url}/Library/VirtualFolders",
+                            headers=self._headers(),
+                            params={
+                                "name": lib_name,
+                                "collectionType": "tvshows",
+                                "paths": desired,
+                                "refreshLibrary": "false",
+                            },
+                        )
+                        response.raise_for_status()
+                        created.append(lib_name)
+                        continue
+                    if len(matches) > 1:
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "message": f"检测到多个同名{lib_name}媒体库，未自动删除",
+                            "duplicates": len(matches),
+                        }
+                    locations = {
+                        str(path) for path in (matches[0].get("Locations") or [])
+                    }
+                    if desired not in locations:
+                        response = await client.post(
+                            f"{url}/Library/VirtualFolders/Paths",
+                            headers=self._headers(),
+                            params={"refreshLibrary": "false"},
+                            json={"Name": lib_name, "Path": desired},
+                        )
+                        response.raise_for_status()
+                        added += 1
+                    for path in sorted(locations - {desired}):
+                        response = await client.delete(
+                            f"{url}/Library/VirtualFolders/Paths",
+                            headers=self._headers(),
+                            params={
+                                "name": lib_name,
+                                "path": path,
+                                "refreshLibrary": "false",
+                            },
+                        )
+                        response.raise_for_status()
+                        removed += 1
+                return {
+                    "ok": True,
+                    "ready": True,
+                    "created": created,
+                    "added": added,
+                    "removed": removed,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby variety library path synchronization failed")
             return {"ok": False, "ready": False, "message": str(exc)}
 
     async def order_featured_libraries(self) -> dict[str, Any]:
@@ -435,6 +619,7 @@ class EmbyClient:
                     if library.get("Name") not in {
                         "豆瓣热门电影",
                         "豆瓣热门剧集",
+                        "豆瓣热门综艺",
                         "豆瓣电影Top250",
                     }:
                         continue
@@ -622,18 +807,12 @@ class EmbyClient:
         try:
             async with httpx.AsyncClient(timeout=60, transport=self.transport) as client:
                 url = self.settings.emby_url.rstrip("/")
-                response = await client.get(url + "/Items", headers=self._headers(), params={
-                    "Recursive": "true", "IncludeItemTypes": "Movie,Episode", "SearchTerm": title,
-                    "Fields": "Path", "Limit": 200,
-                })
-                response.raise_for_status()
-                entries = []
-                for item in response.json().get("Items", []):
-                    path = str(item.get("Path") or "").replace("\\", "/")
-                    if "/STRM/" in path:
-                        relative = "STRM/" + path.split("/STRM/", 1)[1]
-                        if (root / relative).resolve() == expected:
-                            entries.append(item)
+                entries = await self._find_emby_items_by_path(
+                    client,
+                    logical_path,
+                    title,
+                    fields="Path",
+                )
                 if not entries:
                     return {"ok": False, "message": "Emby item not indexed yet"}
                 for item in entries:
@@ -678,7 +857,7 @@ class EmbyClient:
         series_paths = {
             path.rstrip("/")
             for path in mapped_paths
-            if re.search(r"/STRM/(?:电视剧|动漫|纪录片)/", path)
+            if re.search(r"/STRM/(?:电视剧|综艺|动漫|纪录片)/", path)
         }
         if not series_paths:
             return None
@@ -732,55 +911,78 @@ class EmbyClient:
                     max_keepalive_connections=max(1, concurrency),
                 ),
             ) as client:
-                response = await client.get(
-                    f"{url}/Items",
-                    headers=self._headers(),
-                    params={
-                        "Recursive": "true",
-                        "IncludeItemTypes": "Movie,Series",
-                        "Fields": "Overview,Path,ImageTags",
-                        "Limit": 50000,
-                    },
-                )
-                response.raise_for_status()
-                candidates: list[str] = []
-                for item in response.json().get("Items") or []:
-                    path = Path(str(item.get("Path") or ""))
-                    try:
-                        marker_index = path.parts.index("STRM")
-                    except ValueError:
-                        continue
-                    local_media = local_root.joinpath(*path.parts[marker_index:])
-                    folder = local_media.parent
-                    has_local_poster = any(
-                        (folder / f"poster{extension}").is_file()
-                        for extension in (".jpg", ".jpeg", ".png", ".webp")
+                items: list[dict[str, Any]] = []
+                start_index = 0
+                page_limit = 2000
+                while True:
+                    response = await client.get(
+                        f"{url}/Items",
+                        headers=self._headers(),
+                        params={
+                            "Recursive": "true",
+                            "IncludeItemTypes": "Movie,Series",
+                            "Fields": "Overview,Path,ImageTags",
+                            "StartIndex": start_index,
+                            "Limit": page_limit,
+                        },
                     )
-                    nfo_name = (
-                        "movie.nfo"
-                        if str(item.get("Type") or "") == "Movie"
-                        else "tvshow.nfo"
-                    )
-                    nfo_path = folder / nfo_name
-                    has_local_plot = False
-                    if nfo_path.is_file():
+                    response.raise_for_status()
+                    payload = response.json()
+                    batch = payload.get("Items") or []
+                    items.extend(batch)
+                    total_count = payload.get("TotalRecordCount")
+                    if not batch or len(batch) < page_limit:
+                        break
+                    start_index += len(batch)
+                    if isinstance(total_count, int) and start_index >= total_count:
+                        break
+
+                def collect_candidates() -> list[str]:
+                    found: list[str] = []
+                    for item in items:
+                        path = Path(str(item.get("Path") or ""))
                         try:
-                            has_local_plot = "<plot>" in nfo_path.read_text(
-                                encoding="utf-8"
-                            )
-                        except (OSError, UnicodeError):
-                            pass
-                    missing_primary = not (
-                        (item.get("ImageTags") or {}).get("Primary")
-                    )
-                    missing_overview = not str(item.get("Overview") or "").strip()
-                    if (
-                        (missing_primary and has_local_poster)
-                        or (missing_overview and has_local_plot)
-                    ):
-                        item_id = str(item.get("Id") or "")
-                        if item_id:
-                            candidates.append(item_id)
+                            marker_index = path.parts.index("STRM")
+                        except ValueError:
+                            continue
+                        local_media = local_root.joinpath(*path.parts[marker_index:])
+                        item_type = str(item.get("Type") or "")
+                        if item_type == "Series":
+                            folder = local_media if local_media.is_dir() or not local_media.suffix else local_media.parent
+                        else:
+                            folder = local_media.parent
+                        has_local_poster = any(
+                            (folder / f"poster{extension}").is_file()
+                            for extension in (".jpg", ".jpeg", ".png", ".webp")
+                        )
+                        nfo_name = (
+                            "movie.nfo"
+                            if item_type == "Movie"
+                            else "tvshow.nfo"
+                        )
+                        nfo_path = folder / nfo_name
+                        has_local_plot = False
+                        if nfo_path.is_file():
+                            try:
+                                has_local_plot = "<plot>" in nfo_path.read_text(
+                                    encoding="utf-8"
+                                )
+                            except (OSError, UnicodeError):
+                                pass
+                        missing_primary = not (
+                            (item.get("ImageTags") or {}).get("Primary")
+                        )
+                        missing_overview = not str(item.get("Overview") or "").strip()
+                        if (
+                            (missing_primary and has_local_poster)
+                            or (missing_overview and has_local_plot)
+                        ):
+                            item_id = str(item.get("Id") or "")
+                            if item_id:
+                                found.append(item_id)
+                    return found
+
+                candidates = await asyncio.to_thread(collect_candidates)
 
                 semaphore = asyncio.Semaphore(max(1, concurrency))
                 updated = 0

@@ -27,42 +27,46 @@ from internal.playback.resource_check import ResourceCheckConfig
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
+def _json_dict(raw: str | None) -> dict:
+    try:
+        parsed = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
     definition = TASK_DEFINITIONS[row.key]
     last_error = row.last_error
     if last_error == "worker restarted before the task completed":
         last_error = "Worker 重启前任务尚未完成"
     cache_cleanup = None
+    detail = _json_dict(row.result_detail)
+    task_config = _json_dict(row.task_config)
     if row.key == "quark_cache_cleanup":
-        try:
-            config = json.loads(row.task_config or "{}")
-        except (TypeError, ValueError):
-            config = {}
-        try:
-            result = json.loads(row.result_detail or "null")
-        except (TypeError, ValueError):
-            result = None
-        if isinstance(result, dict):
-            result = {
-                key: value
-                for key, value in result.items()
-                if not str(key).startswith("_")
-            }
-        cache_cleanup = {"config": config, "result": result}
+        result = {
+            key: value
+            for key, value in detail.items()
+            if not str(key).startswith("_")
+        } if detail else None
+        cache_cleanup = {"config": task_config, "result": result}
     resource_check = None
     if row.key == "resource_availability":
-        result = json.loads(row.result_detail or "null")
+        try:
+            rc_config = ResourceCheckConfig.model_validate(task_config).model_dump()
+        except Exception:  # noqa: BLE001
+            rc_config = ResourceCheckConfig().model_dump()
         resource_check = {
-            "config": ResourceCheckConfig.model_validate_json(row.task_config or "{}").model_dump(),
-            "result": {key: value for key, value in result.items() if not key.startswith("_")} if isinstance(result, dict) else None,
+            "config": rc_config,
+            "result": {key: value for key, value in detail.items() if not str(key).startswith("_")} if detail else None,
         }
-    detail = json.loads(row.result_detail or "{}")
-    workflow = detail.get("_workflow", {})
+    workflow = detail.get("_workflow") if isinstance(detail.get("_workflow"), dict) else {}
+    workflow_stages = workflow.get("stages") if isinstance(workflow.get("stages"), dict) else {}
     stages = [{"key": key, **{field: stage[field] for field in (
         "label", "status", "message", "completed", "failed") if field in stage},
-        "summary": {field: value for field, value in stage.get("result", {}).items()
+        "summary": {field: value for field, value in (stage.get("result") or {}).items()
                     if field in {"removed", "protected", "pending", "repair_queued", "not_found"}},
-    } for key, stage in workflow.get("stages", {}).items()]
+    } for key, stage in workflow_stages.items() if isinstance(stage, dict)]
     return {
         "key": row.key,
         "label": row.label,
@@ -93,7 +97,7 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "cache_cleanup": cache_cleanup,
         "resource_check": resource_check,
         "stages": stages,
-        "catalog_update": {"auto_catalog": bool(json.loads(row.task_config or "{}").get("auto_catalog"))} if row.key == "tmdb_sync" else None,
+        "catalog_update": {"auto_catalog": bool(task_config.get("auto_catalog"))} if row.key == "tmdb_sync" else None,
     }
 
 
@@ -255,7 +259,13 @@ async def update_task_schedule(
     return _serialize(state)
 
 
-async def _command(key: str, command: str, db: DbSession) -> dict:
+async def _command(
+    key: str,
+    command: str,
+    db: DbSession,
+    *,
+    preserve_payload: bool = False,
+) -> dict:
     if key not in TASK_LABELS:
         raise HTTPException(status_code=404, detail="此任务已合并，请使用主任务的阶段重试")
     await ensure_task_states(db)
@@ -265,15 +275,25 @@ async def _command(key: str, command: str, db: DbSession) -> dict:
         state.paused = True
         state.next_run_at = None
     elif command == "resume":
+        if key == "quark_cache_cleanup" and state.paused:
+            raise HTTPException(
+                status_code=422,
+                detail="启用夸克缓存定时清理前必须明确确认会实际删除缓存副本",
+            )
         state.paused = False
         state.next_run_at = task_next_run_at(state)
     elif command == "run":
+        if not preserve_payload:
+            state.run_payload = None
         state = await request_task_run(db, key)
     elif command == "retry":
+        if not preserve_payload:
+            state.run_payload = None
         state = await request_task_run(db, key, retry=True)
     elif command == "stop":
         state.run_requested = False
         state.retry_requested = False
+        state.run_payload = None
         if state.status == "running":
             state.cancel_requested = True
             state.phase = "正在停止"
@@ -301,7 +321,7 @@ async def retry_stage(key: str, stage: str, db: DbSession, admin: CurrentAdmin):
     if state.status in {"queued", "running"}:
         raise HTTPException(status_code=409, detail="任务正在执行，请完成或停止后再重试阶段")
     state.run_payload = json.dumps({"stage": stage})
-    return await _command(key, "retry", db)
+    return await _command(key, "retry", db, preserve_payload=True)
 
 
 @router.post("/{key}/run")
@@ -310,9 +330,12 @@ async def run_task(key: str, db: DbSession, admin: CurrentAdmin):
         await ensure_task_states(db)
         state = await db.get(TaskState, key)
         assert state is not None
+        if state.status in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="清理任务正在执行，请等待完成或先停止")
         state.run_payload = json.dumps(
             {"dry_run": True}, separators=(",", ":")
         )
+        return await _command(key, "run", db, preserve_payload=True)
     return await _command(key, "run", db)
 
 
@@ -344,8 +367,11 @@ async def update_cache_cleanup_config(
     await ensure_task_states(db)
     state = await db.get(TaskState, "quark_cache_cleanup")
     assert state is not None
-    state.task_config = json.dumps(payload.model_dump(), separators=(",", ":"))
-    state.result_detail = None
+    previous_config = _json_dict(state.task_config)
+    new_config = payload.model_dump()
+    state.task_config = json.dumps(new_config, separators=(",", ":"))
+    if previous_config != new_config:
+        state.result_detail = None
     await add_event(
         db,
         level="info",
@@ -425,9 +451,12 @@ async def retry_task(key: str, db: DbSession, admin: CurrentAdmin):
         await ensure_task_states(db)
         state = await db.get(TaskState, key)
         assert state is not None
+        if state.status in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="清理任务正在执行，请等待完成或先停止")
         state.run_payload = json.dumps(
             {"dry_run": True}, separators=(",", ":")
         )
+        return await _command(key, "retry", db, preserve_payload=True)
     return await _command(key, "retry", db)
 
 

@@ -85,5 +85,11 @@ def validate_video_header(filename: str | None, header: bytes) -> tuple[str, str
         if header[:1] == b"\x47" or (len(header) > 188 and header[188:189] == b"\x47"):
             return "valid", "MPEG-TS 文件头正常"
         return "invalid", "TS 文件头未找到 MPEG-TS 同步字节"
+    if suffix in {".m2ts", ".mts"}:
+        # BDAV MPEG-TS uses 192-byte packets (4-byte arrival timestamp + 0x47 sync byte);
+        # some remuxed streams also start directly on 0x47.
+        if (len(header) >= 5 and header[4:5] == b"\x47") or header[:1] == b"\x47":
+            return "valid", "BDAV MPEG-TS 文件头正常"
+        return "invalid", "M2TS/MTS 文件头未找到 MPEG-TS 同步字节"
 
     return "unknown", "暂不支持该扩展名的文件头校验"

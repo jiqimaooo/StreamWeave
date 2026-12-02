@@ -4,27 +4,36 @@ import { navigate } from "../lib/router";
 import { Alert, Button, Field, fieldClassLg, IconButton } from "../components/ui";
 import { BrandMark, CheckIcon, EyeIcon, KeyIcon, RadarIcon, ShieldIcon } from "../components/icons";
 
-const REMEMBERED_LOGIN_KEY = "streamweave_remembered_login";
+const REMEMBERED_USERNAME_KEY = "streamweave_remembered_username";
+const LEGACY_REMEMBERED_LOGIN_KEY = "streamweave_remembered_login";
 
-type RememberedLogin = { username: string; password: string };
-
-function readRememberedLogin(): RememberedLogin | null {
+function readRememberedUsername(): string {
   try {
-    const value = localStorage.getItem(REMEMBERED_LOGIN_KEY);
-    if (!value) return null;
-    const parsed = JSON.parse(value) as Partial<RememberedLogin>;
-    return typeof parsed.username === "string" && typeof parsed.password === "string"
-      ? { username: parsed.username, password: parsed.password }
-      : null;
+    // 清理旧版明文保存在 localStorage 中的密码记录，仅保留用户名。
+    const legacy = localStorage.getItem(LEGACY_REMEMBERED_LOGIN_KEY);
+    if (legacy) {
+      localStorage.removeItem(LEGACY_REMEMBERED_LOGIN_KEY);
+      try {
+        const parsed = JSON.parse(legacy) as { username?: unknown };
+        if (typeof parsed.username === "string" && parsed.username) {
+          localStorage.setItem(REMEMBERED_USERNAME_KEY, parsed.username);
+          return parsed.username;
+        }
+      } catch {
+        /* ignore malformed legacy entry */
+      }
+    }
+    return localStorage.getItem(REMEMBERED_USERNAME_KEY) || "";
   } catch {
-    return null;
+    return "";
   }
 }
 
-function saveRememberedLogin(value: RememberedLogin | null) {
+function saveRememberedUsername(username: string | null) {
   try {
-    if (value) localStorage.setItem(REMEMBERED_LOGIN_KEY, JSON.stringify(value));
-    else localStorage.removeItem(REMEMBERED_LOGIN_KEY);
+    localStorage.removeItem(LEGACY_REMEMBERED_LOGIN_KEY);
+    if (username) localStorage.setItem(REMEMBERED_USERNAME_KEY, username);
+    else localStorage.removeItem(REMEMBERED_USERNAME_KEY);
   } catch {
     /* 浏览器禁用本地存储时仍允许正常登录 */
   }
@@ -37,10 +46,10 @@ const highlights = [
 ];
 
 export default function LoginPage() {
-  const [rememberedLogin] = useState(readRememberedLogin);
-  const [username, setUsername] = useState(rememberedLogin?.username || "");
-  const [password, setPassword] = useState(rememberedLogin?.password || "");
-  const [rememberPassword, setRememberPassword] = useState(Boolean(rememberedLogin));
+  const [rememberedUsername] = useState(readRememberedUsername);
+  const [username, setUsername] = useState(rememberedUsername);
+  const [password, setPassword] = useState("");
+  const [rememberUsername, setRememberUsername] = useState(Boolean(rememberedUsername));
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [revealed, setRevealed] = useState(false);
@@ -55,7 +64,7 @@ export default function LoginPage() {
         body: JSON.stringify({ username, password }),
       });
       setToken(res.access_token);
-      saveRememberedLogin(rememberPassword ? { username, password } : null);
+      saveRememberedUsername(rememberUsername ? username : null);
       navigate("/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
@@ -173,25 +182,25 @@ export default function LoginPage() {
               <input
                 type="checkbox"
                 className="sr-only"
-                checked={rememberPassword}
+                checked={rememberUsername}
                 onChange={(event) => {
                   const checked = event.target.checked;
-                  setRememberPassword(checked);
-                  if (!checked) saveRememberedLogin(null);
+                  setRememberUsername(checked);
+                  if (!checked) saveRememberedUsername(null);
                 }}
               />
               <span
                 className={`grid size-4 place-items-center rounded-[0.3rem] border transition-colors ${
-                  rememberPassword
+                  rememberUsername
                     ? "border-solid bg-solid text-solid-ink"
                     : "border-line-strong bg-surface"
                 }`}
                 aria-hidden="true"
               >
-                {rememberPassword && <CheckIcon className="size-3" />}
+                {rememberUsername && <CheckIcon className="size-3" />}
               </span>
-              <span>记住密码</span>
-              <span className="text-2xs text-ink-faint">仅保存在当前浏览器</span>
+              <span>记住用户名</span>
+              <span className="text-2xs text-ink-faint">密码请交由浏览器密码管理器保存</span>
             </label>
 
             {error && <Alert tone="danger">{error}</Alert>}

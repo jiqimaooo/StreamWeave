@@ -5,9 +5,12 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from internal.common.logging import get_logger
 from internal.config.settings import Settings, get_settings
 from internal.db.models import SystemSetting
 from internal.security.auth import decrypt_secret
+
+logger = get_logger(__name__)
 
 SECRET_KEYS = {
     "quark_cookie",
@@ -58,7 +61,14 @@ async def get_effective_settings(session: AsyncSession) -> Settings:
     for row in rows:
         value = row.value or ""
         if row.is_secret and value:
-            value = decrypt_secret(value)
+            try:
+                value = decrypt_secret(value)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Failed to decrypt runtime setting key=%s; falling back to default",
+                    row.key,
+                )
+                continue
         updates[row.key] = value
     return Settings.model_validate({**base.model_dump(), **updates})
 

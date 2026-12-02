@@ -61,21 +61,22 @@ async def _inspect_share(adapter, sources):
                     if _confirmed_expiry(second):
                         return sources, None
                     raise
-            present = {x["fid"] for x in videos}
-            missing = []
-            for row in sources:
-                if not row["share_file_id"] or row["share_file_id"] in present:
-                    continue
+        present = {x["fid"] for x in videos}
+        missing = []
+        for row in sources:
+            if not row["share_file_id"] or row["share_file_id"] in present:
+                continue
+            async with asyncio.timeout(25):
                 checked = await adapter.check_share_file(None, Source(
                     share_url=source.share_url, share_id=source.share_id,
                     share_password=source.share_password, share_file_id=row["share_file_id"],
                     share_parent_id=row["share_parent_id"],
                 ))
-                if not checked.available:
-                    if not is_permanent_source_error(checked.message):
-                        return [], redact_text(checked.message or "暂时无法确认分享文件状态")
-                    missing.append(row)
-            return missing, None
+            if not checked.available:
+                if not is_permanent_source_error(checked.message):
+                    return [], redact_text(checked.message or "暂时无法确认分享文件状态")
+                missing.append(row)
+        return missing, None
     except Exception as exc:
         return [], redact_text(str(exc) or type(exc).__name__)[:500]
 
@@ -237,6 +238,13 @@ async def check_resources(session, settings, *, share_adapter=None, copy_adapter
                             copy = await session.get(PersonalCopy, observed["id"], populate_existing=True)
                             if copy and copy.status == CopyStatus.ready and copy.quark_file_id == observed["quark_file_id"]:
                                 copy.status = CopyStatus.missing
+                                if status == "invalid":
+                                    copy.cleanup_pending = True
+                                    if copy.source_id:
+                                        bad_src = await session.get(MediaSource, copy.source_id, populate_existing=True)
+                                        if bad_src is not None and bad_src.status != SourceStatus.invalid:
+                                            bad_src.status = SourceStatus.invalid
+                                            result["invalid_sources"] += 1
                                 result["invalid_copies"] += 1
                                 broken.append(observed["media_file_id"])
                 if config.auto_repair:

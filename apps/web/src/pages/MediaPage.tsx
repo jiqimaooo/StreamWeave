@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Badge, Button, Card, Drawer, EmptyState, Field, LoadingState, Modal, PageHeader } from "../components/ui";
 import { FilmIcon, RefreshIcon, SearchIcon } from "../components/icons";
 import PlaybackDiagnosis from "../components/PlaybackDiagnosis";
 import { api } from "../lib/api";
 import { useDebouncedValue } from "../lib/hooks";
-import { navigate } from "../lib/router";
+import { navigate, useLocationSearch } from "../lib/router";
 
 type Media = { id: string; title: string; original_title: string | null; year: number | null; media_type: string; tmdb_id: string | null; status: string; file_count: number; available_source_count: number; publication_pending: boolean };
 type Source = { id: string; provider: string; share_url: string; status: string; priority: number; source_channel: string | null };
@@ -24,7 +24,14 @@ export default function MediaPage() {
   const search = useDebouncedValue(query);
   const [status, setStatus] = useState("all");
   const [offset, setOffset] = useState(0);
+  const locationSearch = useLocationSearch();
   const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("item"));
+  useEffect(() => {
+    const nextId = new URLSearchParams(locationSearch).get("item");
+    setSelectedId(nextId);
+    setSelectedSources([]);
+    setReason("");
+  }, [locationSearch]);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
   const [reason, setReason] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -36,8 +43,8 @@ export default function MediaPage() {
   const detail = useQuery({ queryKey: ["media-detail", selectedId], enabled: Boolean(selectedId), queryFn: () => api<MediaDetail>(`/api/v1/media/items/${selectedId}`) });
   const invalidate = () => { client.invalidateQueries({ queryKey: ["media-items"] }); client.invalidateQueries({ queryKey: ["media-detail"] }); client.invalidateQueries({ queryKey: ["media-conflicts"] }); };
   const showError = (error: Error) => setNotice({ message: error.message, danger: true });
-  const correction = useMutation({ mutationFn: () => api<Preview>(`/api/v1/media/items/${selectedId}/correction/preview`, { method: "POST", body: JSON.stringify({ source_ids: selectedSources, reason: reason.trim() }) }), onSuccess: setPreview, onError: showError });
-  const directory = useMutation({ mutationFn: (id: string) => api<Preview>(`/api/v1/media/items/${id}/directory/preview`, { method: "POST" }), onSuccess: (data) => { setDirectoryIdentityConfirmed(false); setPreview(data); }, onError: showError });
+  const correction = useMutation({ mutationFn: () => api<Preview>(`/api/v1/media/items/${selectedId}/correction/preview`, { method: "POST", body: JSON.stringify({ source_ids: selectedSources, reason: reason.trim() }) }), onSuccess: (data) => { confirm.reset(); setPreview(data); }, onError: showError });
+  const directory = useMutation({ mutationFn: (id: string) => api<Preview>(`/api/v1/media/items/${id}/directory/preview`, { method: "POST" }), onSuccess: (data) => { confirm.reset(); setDirectoryIdentityConfirmed(false); setPreview(data); }, onError: showError });
   const resultNotice = (result: PublicationResult) => {
     setNotice({ message: result.status === "partial" ? `变更已保存，发布尚未完成。${result.publication?.errors?.join("；") || "请查看详情中的发布原因，再重试发布。"}` : "变更已完成，媒体目录和资源状态已更新。", danger: result.status === "partial" });
     invalidate();
@@ -45,8 +52,8 @@ export default function MediaPage() {
   const confirm = useMutation({ mutationFn: () => api<PublicationResult>(`/api/v1/media/items/${preview!.media_item_id}/${preview!.action === "reject_sources" ? "correction" : "directory"}/confirm`, { method: "POST", body: JSON.stringify({ token: preview!.token, confirm: true }) }), onSuccess: (result) => { setPreview(null); setSelectedSources([]); setReason(""); resultNotice(result); }, onError: showError });
   const republish = useMutation({ mutationFn: () => api<PublicationResult>(`/api/v1/media/items/${selectedId}/republish`, { method: "POST" }), onSuccess: resultNotice, onError: showError });
   const health = useMutation({ mutationFn: ({ id, deep }: { id: string; deep: boolean }) => api(`/api/v1/catalog/files/${id}/health-check?deep=${deep}`, { method: "POST" }), onSuccess: invalidate, onError: showError });
-  const open = (id: string) => { setSelectedId(id); setSelectedSources([]); setReason(""); setNotice(null); window.history.replaceState(null, "", `/media?item=${encodeURIComponent(id)}`); };
-  const close = () => { setSelectedId(null); setSelectedSources([]); window.history.replaceState(null, "", "/media"); };
+  const open = (id: string) => { setSelectedId(id); setSelectedSources([]); setReason(""); setNotice(null); navigate(`/media?item=${encodeURIComponent(id)}`, true); };
+  const close = () => { setSelectedId(null); setSelectedSources([]); navigate("/media", true); };
   const searchResource = (item: Media, episodeId?: string) => {
     const params = new URLSearchParams({ title: item.title, item: item.id });
     if (item.year) params.set("year", String(item.year));
@@ -86,7 +93,7 @@ export default function MediaPage() {
           <p className="break-all text-sm font-medium text-ink">{file.filename}</p><div className="mt-2 flex flex-wrap gap-1.5"><Badge tone={file.status === "invalid" ? "warning" : "default"}>{statusLabels[file.status] || file.status}</Badge>{[file.resolution, file.codec, file.hdr_type, sizeLabel(file.file_size)].filter(Boolean).map((value) => <Badge key={value}>{value}</Badge>)}<Badge tone={file.health_status === "warning" ? "warning" : file.health_status === "healthy" ? "success" : "default"}>{file.health_status === "healthy" ? "检测未见异常" : file.health_status === "warning" ? "健康异常" : "健康待确认"}</Badge></div>
           {file.logical_path && <p className="mt-2 break-all font-mono text-2xs leading-5 text-ink-faint">{file.logical_path}</p>}
           {file.health_detail?.summary && <p className="mt-2 text-xs leading-5 text-ink-soft">{file.health_detail.summary}</p>}
-          <div className="mt-3 flex flex-wrap gap-2"><Button size="sm" variant="secondary" disabled={health.isPending} onClick={() => health.mutate({ id: file.id, deep: false })}>{health.isPending && health.variables.id === file.id ? "检查中…" : "快速检查"}</Button><Button size="sm" variant="secondary" disabled={health.isPending || !file.copies.some((copy) => copy.status === "ready")} onClick={() => health.mutate({ id: file.id, deep: true })}>深入检查</Button><Button size="sm" variant="secondary" disabled={!file.copies.some((copy) => copy.status === "ready")} onClick={() => setDiagnosis(file)}>指定时间段</Button>{file.episode && <Button size="sm" variant="secondary" onClick={() => searchResource(detail.data!, file.episode!.id)}>替换这一集</Button>}</div>
+          <div className="mt-3 flex flex-wrap gap-2"><Button size="sm" variant="secondary" disabled={health.isPending} onClick={() => health.mutate({ id: file.id, deep: false })}>{health.isPending && health.variables.id === file.id && !health.variables.deep ? "检查中…" : "快速检查"}</Button><Button size="sm" variant="secondary" disabled={health.isPending || !file.copies.some((copy) => copy.status === "ready")} onClick={() => health.mutate({ id: file.id, deep: true })}>{health.isPending && health.variables.id === file.id && health.variables.deep ? "探测中…" : "深入检查"}</Button><Button size="sm" variant="secondary" disabled={!file.copies.some((copy) => copy.status === "ready")} onClick={() => setDiagnosis(file)}>指定时间段</Button>{file.episode && <Button size="sm" variant="secondary" onClick={() => searchResource(detail.data!, file.episode!.id)}>替换这一集</Button>}</div>
           {!file.copies.some((copy) => copy.status === "ready") && <p className="mt-2 text-2xs text-ink-faint">深入和区间诊断需先完成播放转存或预热。</p>}
           <div className="mt-3 space-y-2 border-t border-line pt-3">{file.sources.length ? file.sources.map((source) => <label key={source.id} className="flex items-start gap-2.5 rounded-field bg-fill/60 p-2.5"><input type="checkbox" className="mt-1 accent-accent" aria-label={`标记 ${file.filename} 的 ${source.source_channel || source.provider} 来源有误`} disabled={source.status !== "available"} checked={selectedSources.includes(source.id)} onChange={(event) => setSelectedSources((current) => event.target.checked ? [...current, source.id] : current.filter((id) => id !== source.id))} /><span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2 text-xs"><span className="font-medium text-ink">{source.source_channel || source.provider}</span><Badge tone={source.status === "available" ? "success" : "warning"}>{statusLabels[source.status] || source.status}</Badge></span><span className="mt-1 block break-all text-2xs leading-5 text-ink-faint">{source.share_url}</span></span></label>) : <p className="text-xs text-ink-faint">没有来源记录</p>}</div>
         </article>)}</div>{!detail.data.files.length && <EmptyState title="暂无文件" desc="可通过定向搜索补充资源。" />}</div>

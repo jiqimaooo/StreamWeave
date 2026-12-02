@@ -31,18 +31,33 @@ from internal.db.models import (
     TransferJob,
 )
 from internal.catalog.dedup import deduplicate_media_item_files
+from internal.discovery.source_health import is_permanent_source_error
 from internal.failures.registry import FailureRegistry
 from internal.discovery.resource_matching import movie_video_is_serialized, series_video_matches
 
-EPISODE_RE = re.compile(r"S(\d{1,2})E(\d{1,3})", re.I)
-CHINESE_EPISODE_RE = re.compile(r"第\s*(\d{1,3})\s*[集话期]")
-NUMBER_EPISODE_RE = re.compile(r"^(\d{1,3})(?:\D|$)")
+EPISODE_RE = re.compile(r"(?<![a-z0-9])S0*(\d{1,2})[._\-\s]*E0*(\d{1,4})(?!\d)", re.I)
+EP_ONLY_RE = re.compile(
+    r"(?<![a-z0-9])(?:ep[._\-\s]*|e)0*(\d{1,4})(?![a-z0-9]|\.\d)",
+    re.I,
+)
+CHINESE_EPISODE_RE = re.compile(
+    r"第\s*([0-9]{1,4}|[〇零一二两三四五六七八九十百千]+)\s*[集话話期回]"
+)
+BRACKET_EP_RE = re.compile(
+    r"(?:[\[【]|\s-\s)\s*0*(\d{1,4})(?:v\d)?\s*(?:[\]】]|(?=\s*[\[【(（.]|\s|$))",
+    re.I,
+)
+NUMBER_EPISODE_RE = re.compile(
+    r"^0*(\d{1,4})(?!\d)(?!\s*(?:k|p|fps|帧|bit|hz|mbps|kbps)(?![a-z0-9]))(?:\D|$)",
+    re.I,
+)
 SEASON_NUMBER_RE = re.compile(
-    r"(?:season|s)\s*0*(\d{1,2})(?:\b|[^a-z0-9])", re.I
+    r"(?<![a-z0-9])(?:season|s)[._\-\s]*0*(\d{1,2})(?![a-z0-9]|\.\d)", re.I
 )
 CHINESE_SEASON_RE = re.compile(
     r"(?:第\s*)?([0-9]{1,2}|[〇零一二两三四五六七八九十百]+)\s*季"
 )
+_NON_EPISODE_NUMBERS = {480, 720, 1080, 1440, 2160, 4320}
 _CHINESE_DIGITS = {
     "〇": 0,
     "零": 0,
@@ -67,7 +82,7 @@ def _chinese_number(value: str) -> int | None:
     total = 0
     section = 0
     number = 0
-    units = {"十": 10, "百": 100}
+    units = {"十": 10, "百": 100, "千": 1000}
     for char in value:
         if char in _CHINESE_DIGITS:
             number = _CHINESE_DIGITS[char]
@@ -81,7 +96,29 @@ def _chinese_number(value: str) -> int | None:
     return result if result > 0 else None
 
 
+def _is_plausible_episode_number(number: int) -> bool:
+    if number <= 0:
+        return False
+    if number in _NON_EPISODE_NUMBERS:
+        return False
+    if 1900 <= number <= 2099:
+        return False
+    return True
+
+
 def _season_from_path(path: str) -> int:
+    # Search from the leaf filename outward so a child folder like "S02" wins
+    # over a parent collection folder like "Show S01-S02".
+    parts = [part for part in PurePosixPath(path.replace("\\", "/")).parts if part]
+    for segment in reversed(parts or [path]):
+        matches = list(SEASON_NUMBER_RE.finditer(segment))
+        if len(matches) == 1:
+            return int(matches[0].group(1))
+        ch_matches = list(CHINESE_SEASON_RE.finditer(segment))
+        if len(ch_matches) == 1:
+            parsed = _chinese_number(ch_matches[0].group(1))
+            if parsed is not None:
+                return parsed
     match = SEASON_NUMBER_RE.search(path)
     if match:
         return int(match.group(1))
@@ -106,16 +143,29 @@ def _stable_id(prefix: str, source_id: str, fid: str) -> str:
 
 
 def episode_numbers(path: str, fallback: int) -> tuple[int, int]:
-    match = EPISODE_RE.search(path)
+    filename = PurePosixPath(path.replace("\\", "/")).name
+    match = EPISODE_RE.search(filename) or EPISODE_RE.search(path)
     if match:
         return int(match.group(1)), int(match.group(2))
-    match = CHINESE_EPISODE_RE.search(path)
+    match = CHINESE_EPISODE_RE.search(filename) or CHINESE_EPISODE_RE.search(path)
     if match:
-        return _season_from_path(path), int(match.group(1))
-    match = NUMBER_EPISODE_RE.search(PurePosixPath(path).name)
+        parsed = _chinese_number(match.group(1))
+        if parsed is not None:
+            return _season_from_path(path), parsed
+    match = EP_ONLY_RE.search(filename)
+    if match:
+        parsed = int(match.group(1))
+        if _is_plausible_episode_number(parsed):
+            return _season_from_path(path), parsed
+    match = NUMBER_EPISODE_RE.search(filename)
     if match:
         episode = int(match.group(1))
-        return _season_from_path(path), episode
+        if _is_plausible_episode_number(episode):
+            return _season_from_path(path), episode
+    for bracket in BRACKET_EP_RE.finditer(PurePosixPath(filename).stem):
+        parsed = int(bracket.group(1))
+        if _is_plausible_episode_number(parsed):
+            return _season_from_path(path), parsed
     return _season_from_path(path), fallback
 
 
@@ -255,11 +305,12 @@ async def materialize_verified_share(
 ) -> ExpandResult:
     """Turn an already verified video listing into file-level catalog rows."""
     result = result or ExpandResult()
+    movie_context = ""
     if item.media_type == MediaType.movie:
-        context = await session.scalar(select(SearchIndexEntry.raw_title).where(
+        movie_context = await session.scalar(select(SearchIndexEntry.raw_title).where(
             SearchIndexEntry.share_url == source.share_url,
         )) or ""
-        videos = [video for video in videos if not movie_video_is_serialized(context, video)]
+        videos = [video for video in videos if not movie_video_is_serialized(movie_context, video)]
         if not videos:
             raise ValueError("电影来源包含短剧或分集文件，不能作为电影版本入库")
     elif item.media_type in {MediaType.tv, MediaType.anime} and item.tmdb_id:
@@ -277,15 +328,31 @@ async def materialize_verified_share(
     # Keep all semantically verified versions long enough to attach their
     # sources.  The dedup pass below merges same-movie/same-episode files into
     # one Emby-visible MediaFile; quality only decides the canonical row.
+    # Assign deterministic natural-order fallback episode indexes before sorting
+    # by quality/size so unrecognized filenames never get shuffled by file size.
+    def _natural_key(row: dict) -> list[tuple[int, object]]:
+        text = str(row.get("relative_path") or row.get("file_name") or "").lower()
+        return [
+            (0, int(tok)) if tok.isdigit() else (1, tok)
+            for tok in re.split(r"(\d+)", text)
+        ]
+
+    natural_order = {
+        row["fid"]: pos
+        for pos, row in enumerate(sorted(videos, key=_natural_key), start=1)
+    }
     videos = sorted(
         videos,
-        key=lambda row: adapter.video_quality_score(row),
+        key=lambda row: adapter.video_quality_score(
+            {**row, "candidate_context": movie_context} if movie_context else row
+        ),
         reverse=True,
     )
 
     existing_sources = list((await session.scalars(
         select(MediaSource).join(MediaFile).where(
             MediaFile.media_item_id == item.id,
+            MediaFile.status != ItemStatus.invalid,
             MediaSource.provider == source.provider,
             MediaSource.share_url == source.share_url,
         ).order_by(MediaSource.priority, MediaSource.id)
@@ -309,7 +376,16 @@ async def materialize_verified_share(
                 placeholder_unused = False
                 break
 
+    episodic_item = item.media_type in {MediaType.tv, MediaType.anime} or (
+        item.media_type == MediaType.documentary
+        and (
+            len(videos) > 1
+            or any(episode_numbers(v.get("relative_path") or v.get("file_name") or "", 0)[1] > 0 for v in videos)
+        )
+    )
+
     for index, video in enumerate(videos, start=1):
+        fallback_ep = natural_order.get(video["fid"], index)
         existing_source = sources_by_fid.get(video["fid"])
         can_bind_placeholder = placeholder_unused and (
             not source.share_file_id or source.share_file_id == video["fid"]
@@ -322,9 +398,9 @@ async def materialize_verified_share(
             existing_file = await session.get(MediaFile, existing_source.media_file_id)
             if existing_file.status == ItemStatus.invalid:
                 continue
-            if item.media_type in {MediaType.tv, MediaType.anime}:
+            if episodic_item:
                 episode = await _find_or_create_episode(
-                    session, item, video["relative_path"], index
+                    session, item, video["relative_path"], fallback_ep
                 )
                 if existing_file.episode_id != episode.id:
                     raise ValueError("分享文件的集数与已有绑定不一致，请人工核对")
@@ -372,16 +448,21 @@ async def materialize_verified_share(
 
         media_file.filename = video["file_name"]
         media_file.file_size = video.get("size")
-        specs = parse_specs(video["file_name"], video.get("relative_path") or "", video.get("size"))
+        specs = parse_specs(
+            video["file_name"],
+            video.get("relative_path") or "",
+            video.get("size"),
+            context=movie_context,
+        )
         media_file.resolution, media_file.codec, media_file.hdr_type = specs["resolution"], specs["codec"], specs["hdr"]
         media_file.status = ItemStatus.active
         media_source.status = SourceStatus.available
         media_source.share_file_id = video["fid"]
         media_source.share_parent_id = video["parent_id"]
         sources_by_fid[video["fid"]] = media_source
-        if item.media_type in {MediaType.tv, MediaType.anime}:
+        if episodic_item:
             episode = await _find_or_create_episode(
-                session, item, video["relative_path"], index
+                session, item, video["relative_path"], fallback_ep
             )
             media_file.episode_id = episode.id
         result.files_created += 1
@@ -510,7 +591,7 @@ async def expand_quark_shares(
             )
             if failure_registry:
                 failure_registry.resolve("share_expand", f"media_item:{item.id}")
-        except (FileNotFoundError, TimeoutError, RuntimeError, Exception) as exc:
+        except FileNotFoundError as exc:
             source.status = SourceStatus.invalid
             result.errors.append(f"{item.title}: {exc}")
             if failure_registry:
@@ -522,6 +603,8 @@ async def expand_quark_shares(
                     detail={"media_item_id": item.id, "source_id": source.id},
                 )
         except Exception as exc:
+            if is_permanent_source_error(exc) or isinstance(exc, TimeoutError):
+                source.status = SourceStatus.invalid
             result.errors.append(f"{item.title}: {exc}")
             if failure_registry:
                 failure_registry.record(

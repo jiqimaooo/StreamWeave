@@ -22,7 +22,7 @@ from sqlalchemy.orm import selectinload
 from adapters.quark.direct import DirectQuarkAdapter
 from adapters.quark.factory import get_quark_adapter
 from internal.catalog.quark_expand import ExpandResult, expand_quark_shares
-from internal.common.logging import get_logger, setup_logging
+from internal.common.logging import get_logger, redact_text, setup_logging
 from internal.config.runtime import get_effective_settings
 from internal.config.settings import get_settings
 from internal.db.base import get_session_factory, init_db
@@ -41,7 +41,12 @@ from internal.db.models import (
     PlaybackRepairJob,
     WatchlistEntry,
 )
-from internal.discovery.hot_targets import HotTargetSyncResult, sync_hot_targets, sync_top250_targets
+from internal.discovery.hot_targets import (
+    HotTargetSyncResult,
+    sync_hot_targets,
+    sync_top250_targets,
+    sync_variety_targets,
+)
 from internal.discovery.directed_search import expire_directed_jobs, run_directed_search_job
 from internal.discovery.anilist import AnimeSyncResult, sync_anime_targets
 from internal.discovery.metadata_enrichment import enrich_metadata_batch
@@ -51,7 +56,11 @@ from internal.discovery.resource_audit import (
     scan_resource_match_audit,
 )
 from internal.discovery.supplement import IndependentSearchClient, prefetch_search_index, supplement_catalog
-from internal.discovery.search_sources import enabled_search_channels, sync_pansou_if_due
+from internal.discovery.search_sources import (
+    enabled_search_channels,
+    get_search_source_config,
+    sync_pansou_if_due,
+)
 from internal.discovery.tmdb import FULL_METADATA_VERSION, TMDBClient
 from internal.emby.client import EmbyClient
 from internal.failures.registry import FailureRegistry
@@ -127,86 +136,104 @@ async def op_tmdb_sync(*, trigger_supplement: bool = True, publish: bool = True)
     if not client.configured:
         return {"status": "skipped", "skipped": True, "phase": "未配置 TMDB，无法同步媒体信息"}
     factory = get_session_factory()
-    async with expand_lock:
-        async with factory() as progress_session:
-            await update_task_progress(
-                progress_session,
-                "tmdb_sync",
-                status="running",
-                phase="正在抓取并解析热门榜单",
-            )
-            await progress_session.commit()
-        source_failures = []
+    async with factory() as progress_session:
+        await update_task_progress(
+            progress_session,
+            "tmdb_sync",
+            status="running",
+            phase="正在抓取并解析热门榜单",
+        )
+        await progress_session.commit()
+    source_failures = []
 
-        async def sync_source(operation, default):
-            async with factory() as session:
-                try:
-                    result = await operation(session, settings, client)
-                    await session.commit()
-                    return result
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    await session.rollback()
-                    source_failures.append(f"{operation.__name__}: {type(exc).__name__}: {exc}")
-                    logger.exception("target source synchronization failed source=%s", operation.__name__)
-                    return default
-
-        result = await sync_source(sync_hot_targets, HotTargetSyncResult())
-        top250 = await sync_source(sync_top250_targets, HotTargetSyncResult())
-        anime = await sync_source(sync_anime_targets, AnimeSyncResult())
-        if len(source_failures) == 3:
-            return {"status": "failed", "failed": 3, "phase": "所有榜单来源均同步失败", "errors": source_failures}
-        source = "douban_hot" if settings.trending_source == "douban" else "tmdb_trending"
-
-        async with factory() as progress_session:
-            await update_task_progress(
-                progress_session,
-                "tmdb_sync",
-                status="running",
-                phase=(
-                    "榜单解析完成，正在重建精选目录"
-                    f"（热门 {result.resolved} 条，Top250 {top250.resolved} 条，"
-                    f"动漫 {anime.resolved} 条）"
-                ),
-                completed=result.resolved + top250.resolved + anime.resolved,
-                total=result.fetched + top250.fetched + anime.fetched,
-            )
-            await progress_session.commit()
-
+    async def sync_source(operation, default):
         async with factory() as session:
-            hot_item_ids = set(
-                (
-                    await session.execute(
-                        select(CatalogTarget.matched_media_item_id).where(
-                            CatalogTarget.source == source,
-                            CatalogTarget.status == CatalogTargetStatus.matched,
-                            CatalogTarget.matched_media_item_id.is_not(None),
-                        )
+            try:
+                result = await operation(session, settings, client)
+                await session.commit()
+                return result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await session.rollback()
+                source_failures.append(f"{operation.__name__}: {type(exc).__name__}: {exc}")
+                logger.exception("target source synchronization failed source=%s", operation.__name__)
+                return default
+
+    result = await sync_source(sync_hot_targets, HotTargetSyncResult())
+    top250 = await sync_source(sync_top250_targets, HotTargetSyncResult())
+    variety = await sync_source(sync_variety_targets, HotTargetSyncResult())
+    anime = await sync_source(sync_anime_targets, AnimeSyncResult())
+    if len(source_failures) == 4:
+        return {"status": "failed", "failed": 4, "phase": "所有榜单来源均同步失败", "errors": source_failures}
+    source = "douban_hot" if settings.trending_source == "douban" else "tmdb_trending"
+
+    async with factory() as progress_session:
+        await update_task_progress(
+            progress_session,
+            "tmdb_sync",
+            status="running",
+            phase=(
+                "榜单解析完成，正在重建精选目录"
+                f"（热门 {result.resolved} 条，Top250 {top250.resolved} 条，"
+                f"综艺 {variety.resolved} 条，动漫 {anime.resolved} 条）"
+            ),
+            completed=result.resolved + top250.resolved + variety.resolved + anime.resolved,
+            total=result.fetched + top250.fetched + variety.fetched + anime.fetched,
+        )
+        await progress_session.commit()
+
+    async with factory() as session:
+        hot_item_ids = set(
+            (
+                await session.execute(
+                    select(CatalogTarget.matched_media_item_id).where(
+                        CatalogTarget.source == source,
+                        CatalogTarget.status == CatalogTargetStatus.matched,
+                        CatalogTarget.matched_media_item_id.is_not(None),
                     )
-                ).scalars()
-            )
-            top250_item_ids = set(
-                (
-                    await session.execute(
-                        select(CatalogTarget.matched_media_item_id).where(
-                            CatalogTarget.collection_ranks.contains(
-                                '"douban_top250":'
-                            ),
-                            CatalogTarget.status == CatalogTargetStatus.matched,
-                            CatalogTarget.matched_media_item_id.is_not(None),
-                        )
+                )
+            ).scalars()
+        )
+        top250_item_ids = set(
+            (
+                await session.execute(
+                    select(CatalogTarget.matched_media_item_id).where(
+                        CatalogTarget.collection_ranks.contains(
+                            '"douban_top250":'
+                        ),
+                        CatalogTarget.status == CatalogTargetStatus.matched,
+                        CatalogTarget.matched_media_item_id.is_not(None),
                     )
-                ).scalars()
-            )
-            generated = await CatalogGenerator(session, settings).generate_all(
-                item_ids=hot_item_ids | top250_item_ids,
-                cleanup_hot=True,
-                fetch_episode_metadata=False,
-            ) if publish else GenerateResult()
-            await session.commit()
+                )
+            ).scalars()
+        )
+        variety_item_ids = set(
+            (
+                await session.execute(
+                    select(CatalogTarget.matched_media_item_id).where(
+                        CatalogTarget.collection_ranks.contains(
+                            '"douban_variety":'
+                        ),
+                        CatalogTarget.status == CatalogTargetStatus.matched,
+                        CatalogTarget.matched_media_item_id.is_not(None),
+                    )
+                )
+            ).scalars()
+        )
+        if publish:
+            async with expand_lock:
+                generated = await CatalogGenerator(session, settings).generate_all(
+                    item_ids=hot_item_ids | top250_item_ids | variety_item_ids,
+                    cleanup_hot=True,
+                    fetch_episode_metadata=False,
+                )
+                await session.commit()
+        else:
+            generated = GenerateResult()
     refresh = {"ok": True}
     anime_library = {"ok": True}
+    variety_library = {"ok": True}
     if publish:
         async with factory() as progress_session:
             await update_task_progress(
@@ -214,25 +241,31 @@ async def op_tmdb_sync(*, trigger_supplement: bool = True, publish: bool = True)
                 "tmdb_sync",
                 status="running",
                 phase="精选目录已重建，正在刷新媒体库",
-                completed=result.fetched + top250.fetched + anime.fetched,
-                total=result.fetched + top250.fetched + anime.fetched,
+                completed=result.fetched + top250.fetched + variety.fetched + anime.fetched,
+                total=result.fetched + top250.fetched + variety.fetched + anime.fetched,
             )
             await progress_session.commit()
         emby = EmbyClient(settings)
-        anime_library = await emby.sync_anime_library_path()
-        refresh = await emby.notify_media_updated(
-            generated.paths
-            + [
-                "STRM/豆瓣热门电影",
-                "STRM/豆瓣热门剧集",
-                "STRM/豆瓣电影Top250",
-            ]
-        )
+        if emby.enabled:
+            anime_library = await emby.sync_anime_library_path()
+            if hasattr(emby, "sync_variety_library_paths"):
+                variety_library = await emby.sync_variety_library_paths()
+            refresh = await emby.notify_media_updated(
+                generated.paths
+                + [
+                    "STRM/豆瓣热门电影",
+                    "STRM/豆瓣热门剧集",
+                    "STRM/豆瓣热门综艺",
+                    "STRM/豆瓣电影Top250",
+                ]
+            )
     if trigger_supplement and (
         result.created
         or result.reprioritized
         or top250.created
         or top250.reprioritized
+        or variety.created
+        or variety.reprioritized
         or anime.created
         or anime.reprioritized
     ):
@@ -244,30 +277,33 @@ async def op_tmdb_sync(*, trigger_supplement: bool = True, publish: bool = True)
                 module="worker",
                 event_type="task.triggered",
                 task_key="catalog_supplement",
-                message="热门影视与动漫候选同步已触发资源补库",
+                message="热门影视、综艺与动漫候选同步已触发资源补库",
             )
             await wake_session.commit()
     return {
-        "completed": result.fetched + top250.fetched + anime.fetched,
-        "total": result.fetched + top250.fetched + anime.fetched,
+        "completed": result.fetched + top250.fetched + variety.fetched + anime.fetched,
+        "total": result.fetched + top250.fetched + variety.fetched + anime.fetched,
         "success": (
             result.created
             + result.reprioritized
             + top250.created
             + top250.reprioritized
+            + variety.created
+            + variety.reprioritized
             + anime.created
             + anime.reprioritized
         ),
-        "resolved": result.resolved + top250.resolved + anime.resolved,
-        "created": result.created + top250.created + anime.created,
-        "reprioritized": result.reprioritized + top250.reprioritized + anime.reprioritized,
+        "resolved": result.resolved + top250.resolved + variety.resolved + anime.resolved,
+        "created": result.created + top250.created + variety.created + anime.created,
+        "reprioritized": result.reprioritized + top250.reprioritized + variety.reprioritized + anime.reprioritized,
         "already_matched": (
-            result.already_matched + top250.already_matched + anime.already_matched
+            result.already_matched + top250.already_matched + variety.already_matched + anime.already_matched
         ),
         "source": settings.trending_source,
-        "item_ids": sorted(hot_item_ids | top250_item_ids),
+        "item_ids": sorted(hot_item_ids | top250_item_ids | variety_item_ids),
         "hot_items": len(hot_item_ids),
         "top250_items": len(top250_item_ids),
+        "variety_items": len(variety_item_ids),
         "anime": {
             "seasonal": anime.seasonal,
             "classic_global": anime.classic_global,
@@ -275,14 +311,29 @@ async def op_tmdb_sync(*, trigger_supplement: bool = True, publish: bool = True)
             "migration_dry_run": anime.legacy_migration,
             "migration_report": anime.migration_report,
         },
-        "failed": len(source_failures) + len(generated.errors) + int(not refresh.get("ok")) + int(not anime_library.get("ok")),
-        "status": "partial" if source_failures or generated.errors or not refresh.get("ok") or not anime_library.get("ok") else "success",
+        "failed": (
+            len(source_failures)
+            + len(generated.errors)
+            + int(not refresh.get("ok"))
+            + int(not anime_library.get("ok"))
+            + int(not variety_library.get("ok"))
+        ),
+        "status": (
+            "partial"
+            if source_failures
+            or generated.errors
+            or not refresh.get("ok")
+            or not anime_library.get("ok")
+            or not variety_library.get("ok")
+            else "success"
+        ),
         "source_failures": source_failures,
         "generation_error_details": generated.errors[:20],
         "generated": generated.strm_files,
         "removed": generated.removed,
         "refresh": refresh,
         "anime_library": anime_library,
+        "variety_library": variety_library,
     }
 
 
@@ -294,10 +345,16 @@ async def op_search_index() -> dict:
         try:
             await sync_pansou_if_due(channel_session)
             await channel_session.commit()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             await channel_session.rollback()
             sync_failed = True
             logger.exception("PanSou channel synchronization failed; using stored channels")
+            try:
+                config = await get_search_source_config(channel_session)
+                config.last_sync_error = redact_text(str(exc) or type(exc).__name__)
+                await channel_session.commit()
+            except Exception:  # noqa: BLE001
+                await channel_session.rollback()
         channels = await enabled_search_channels(channel_session)
     client = IndependentSearchClient(settings, channels=channels)
     if not client.configured:
@@ -325,13 +382,23 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
     async with factory() as config_session:
         update_state = await config_session.get(TaskState, "tmdb_sync")
         include_catalog = bool(json.loads(update_state.task_config or "{}").get("auto_catalog")) if update_state else False
-    scope = []
+    paused_watchlist = select(WatchlistEntry.id).where(
+        WatchlistEntry.target_id == CatalogTarget.id,
+        WatchlistEntry.paused.is_(True),
+    ).exists()
+    active_repair = select(PlaybackRepairJob.id).join(
+        MediaFile, MediaFile.id == PlaybackRepairJob.media_file_id,
+    ).where(
+        MediaFile.media_item_id == CatalogTarget.matched_media_item_id,
+        PlaybackRepairJob.status.notin_(["success", "failed"]),
+    ).exists()
+    scope = [~paused_watchlist, ~active_repair]
     if target_ids is not None:
-        scope = [CatalogTarget.id.in_(target_ids)]
+        scope.append(CatalogTarget.id.in_(target_ids))
     elif not include_catalog:
-        scope = [or_(CatalogTarget.source == "repair", CatalogTarget.matched_media_item_id.is_not(None), select(WatchlistEntry.id).where(
+        scope.append(or_(CatalogTarget.source == "repair", CatalogTarget.matched_media_item_id.is_not(None), select(WatchlistEntry.id).where(
             WatchlistEntry.target_id == CatalogTarget.id, WatchlistEntry.paused.is_(False),
-        ).exists())]
+        ).exists()))
     from internal.library_maintenance import prefetch_if_due
     await prefetch_if_due(op_search_index)
     now = datetime.now(timezone.utc)
@@ -391,104 +458,107 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
             )
             await progress_session.commit()
 
-    async with expand_lock:
-        async with factory() as session:
-            expanded = await expand_quark_shares(
-                session,
-                adapter,
-                limit=max(
-                    1,
-                    settings.quark_expand_batch_size,
-                    settings.catalog_supplement_batch_size,
-                ),
-                concurrency=max(1, settings.catalog_supplement_target_concurrency),
-                failure_registry=FailureRegistry(settings),
-                progress_callback=expansion_progress,
-            ) if include_catalog and target_ids is None else ExpandResult()
-            expansion_attempted = expanded.items_scanned
-            # Persist expanded shares before beginning the next remote-search phase.
-            await session.commit()
-            result = None
-            if search_enabled:
-                quark = DirectQuarkAdapter(settings, authenticated=False)
-                try:
-                    result = await supplement_catalog(
-                        session, settings, search_client,
-                        quark, tmdb,
-                        limit=max(1, settings.catalog_supplement_batch_size),
-                        progress_callback=progress,
-                        include_catalog=include_catalog,
-                        target_ids=target_ids,
-                    )
-                finally:
-                    await quark.aclose()
-            matched = result.matched if result else 0
-            # Publish catalog matches before the full filesystem generation pass.
-            # Generation can take minutes on large libraries and must not keep the
-            # whole supplement batch invisible in an open transaction.
-            await session.commit()
-            affected_item_ids = expanded.item_ids | (
-                result.media_item_ids if result else set()
-            )
-            if affected_item_ids and publish:
-                async with factory() as progress_session:
-                    await update_task_progress(
-                        progress_session, report_key, status="running" if current_task_owner.get() else None,
-                        phase="正在生成媒体目录",
-                        completed=current_batch_total,
-                        total=current_batch_total,
-                    )
-                    await progress_session.commit()
+    async with factory() as session:
+        expanded = await expand_quark_shares(
+            session,
+            adapter,
+            limit=max(
+                1,
+                settings.quark_expand_batch_size,
+                settings.catalog_supplement_batch_size,
+            ),
+            concurrency=max(1, settings.catalog_supplement_target_concurrency),
+            failure_registry=FailureRegistry(settings),
+            progress_callback=expansion_progress,
+        ) if include_catalog and target_ids is None else ExpandResult()
+        expansion_attempted = expanded.items_scanned
+        # Persist expanded shares before beginning the next remote-search phase.
+        await session.commit()
+        result = None
+        if search_enabled:
+            quark = DirectQuarkAdapter(settings, authenticated=False)
+            try:
+                result = await supplement_catalog(
+                    session, settings, search_client,
+                    quark, tmdb,
+                    limit=max(1, settings.catalog_supplement_batch_size),
+                    progress_callback=progress,
+                    include_catalog=include_catalog,
+                    target_ids=target_ids,
+                )
+            finally:
+                await quark.aclose()
+        matched = result.matched if result else 0
+        # Publish catalog matches before the full filesystem generation pass.
+        # Generation can take minutes on large libraries and must not keep the
+        # whole supplement batch invisible in an open transaction.
+        await session.commit()
+        affected_item_ids = expanded.item_ids | (
+            result.media_item_ids if result else set()
+        )
+        generated = GenerateResult()
+        if affected_item_ids and publish:
+            async with factory() as progress_session:
+                await update_task_progress(
+                    progress_session, report_key, status="running" if current_task_owner.get() else None,
+                    phase="正在生成媒体目录",
+                    completed=current_batch_total,
+                    total=current_batch_total,
+                )
+                await progress_session.commit()
+            async with expand_lock:
                 generated = await CatalogGenerator(session, settings).generate_all(
                     item_ids=affected_item_ids
                 )
-                async with factory() as progress_session:
-                    await update_task_progress(
-                        progress_session, report_key, status="running" if current_task_owner.get() else None,
-                        phase="正在提交本批结果",
-                        completed=current_batch_total,
-                        total=current_batch_total,
-                    )
-                    await progress_session.commit()
                 await session.commit()
-            refresh = None
-            if affected_item_ids and publish:
-                refresh = await EmbyClient(settings).notify_media_updated(generated.paths)
-            generation_errors = len(generated.errors) if affected_item_ids and publish else 0
-            refresh_failed = int(refresh is not None and not refresh.get("ok"))
-            target_processed = (
-                result.matched + result.not_found + result.skipped if result else 0
+            async with factory() as progress_session:
+                await update_task_progress(
+                    progress_session, report_key, status="running" if current_task_owner.get() else None,
+                    phase="正在提交本批结果",
+                    completed=current_batch_total,
+                    total=current_batch_total,
+                )
+                await progress_session.commit()
+    refresh = None
+    if affected_item_ids and publish:
+        emby = EmbyClient(settings)
+        if emby.enabled and generated.paths:
+            refresh = await emby.notify_media_updated(generated.paths)
+    generation_errors = len(generated.errors) if affected_item_ids and publish else 0
+    refresh_failed = int(refresh is not None and not refresh.get("ok"))
+    target_processed = (
+        result.matched + result.not_found + result.skipped if result else 0
+    )
+    processed = expansion_attempted + target_processed
+    work_progressed = expanded.items_expanded + target_processed
+    search_errors = result.errors if result else []
+    ready_remaining = max(0, ready_total - target_processed)
+    waiting_retry = max(0, queue_total - ready_total - matched)
+    return {
+        "completed": processed,
+        "total": processed + ready_remaining,
+        "queue_remaining": ready_remaining,
+        "waiting_retry": waiting_retry,
+        "ready_at_start": ready_total,
+        "success": expanded.items_expanded + matched,
+        "work_progressed": work_progressed,
+        "failed": len(expanded.errors) + len(search_errors) + generation_errors + refresh_failed,
+        "status": "partial" if ready_total and not search_enabled else (
+            "partial" if generation_errors or refresh_failed else (
+                "partial" if (expanded.errors or search_errors) and work_progressed else
+                "failed" if expanded.errors or search_errors else "success"
             )
-            processed = expansion_attempted + target_processed
-            work_progressed = expanded.items_expanded + target_processed
-            search_errors = result.errors if result else []
-            ready_remaining = max(0, ready_total - target_processed)
-            waiting_retry = max(0, queue_total - ready_total - matched)
-            return {
-                "completed": processed,
-                "total": processed + ready_remaining,
-                "queue_remaining": ready_remaining,
-                "waiting_retry": waiting_retry,
-                "ready_at_start": ready_total,
-                "success": expanded.items_expanded + matched,
-                "work_progressed": work_progressed,
-                "failed": len(expanded.errors) + len(search_errors) + generation_errors + refresh_failed,
-                "status": "partial" if ready_total and not search_enabled else (
-                    "partial" if generation_errors or refresh_failed else (
-                        "partial" if (expanded.errors or search_errors) and work_progressed else
-                        "failed" if expanded.errors or search_errors else "success"
-                    )
-                ),
-                "phase": "搜索依赖未配置，仅完成分享展开" if ready_total and not search_enabled else None,
-                "generation_errors": generation_errors,
-                "errors": [*expanded.errors, *search_errors, *(generated.errors if affected_item_ids and publish else [])][:20],
-                "refresh": refresh,
-                "item_ids": sorted(affected_item_ids),
-                "not_found": result.not_found if result else 0,
-                "shares_scanned": expanded.items_scanned,
-                "shares_expanded": expanded.items_expanded,
-                "share_files_created": expanded.files_created,
-            }
+        ),
+        "phase": "搜索依赖未配置，仅完成分享展开" if ready_total and not search_enabled else None,
+        "generation_errors": generation_errors,
+        "errors": [*expanded.errors, *search_errors, *(generated.errors if affected_item_ids and publish else [])][:20],
+        "refresh": refresh,
+        "item_ids": sorted(affected_item_ids),
+        "not_found": result.not_found if result else 0,
+        "shares_scanned": expanded.items_scanned,
+        "shares_expanded": expanded.items_expanded,
+        "share_files_created": expanded.files_created,
+    }
 
 
 async def op_catalog_metadata(*, report_key: str = "catalog_metadata", publish: bool = True) -> dict:
@@ -503,7 +573,12 @@ async def op_catalog_metadata(*, report_key: str = "catalog_metadata", publish: 
                 await count_session.execute(
                     select(MediaItem.id)
                     .where(
+                        MediaItem.status == ItemStatus.active,
                         MediaItem.tmdb_id.is_not(None),
+                        or_(
+                            MediaItem.extra_meta.is_(None),
+                            ~MediaItem.extra_meta.contains('"metadata_unavailable":true'),
+                        ),
                         or_(
                             MediaItem.extra_meta.is_(None),
                             ~MediaItem.extra_meta.contains(
@@ -537,7 +612,8 @@ async def op_catalog_metadata(*, report_key: str = "catalog_metadata", publish: 
                         select(MediaItem)
                         .where(MediaItem.id.in_(batch_ids))
                         .options(
-                            selectinload(MediaItem.files).selectinload(MediaFile.sources)
+                            selectinload(MediaItem.files).selectinload(MediaFile.sources),
+                            selectinload(MediaItem.files).selectinload(MediaFile.episode),
                         )
                     )
                 ).scalars()
@@ -589,8 +665,9 @@ async def op_catalog_metadata(*, report_key: str = "catalog_metadata", publish: 
 
     refresh_updates = 0
     refresh_failures = 0
-    if generated.paths:
-        refresh = await EmbyClient(settings).notify_media_updated(generated.paths)
+    emby = EmbyClient(settings)
+    if generated.paths and emby.enabled:
+        refresh = await emby.notify_media_updated(generated.paths)
         refresh_updates += int(refresh.get("updated") or 0)
         refresh_failures += 0 if refresh.get("ok") else 1
 
@@ -642,8 +719,8 @@ async def op_catalog_metadata(*, report_key: str = "catalog_metadata", publish: 
         artwork_cached += artwork.artwork_items
         artwork_failed += artwork.artwork_failures
         artwork_images += artwork.images
-        if artwork.paths:
-            refresh = await EmbyClient(settings).notify_media_updated(artwork.paths)
+        if artwork.paths and emby.enabled:
+            refresh = await emby.notify_media_updated(artwork.paths)
             refresh_updates += int(refresh.get("updated") or 0)
             refresh_failures += 0 if refresh.get("ok") else 1
         async with factory() as progress_session:
@@ -663,7 +740,7 @@ async def op_catalog_metadata(*, report_key: str = "catalog_metadata", publish: 
             )
             await progress_session.commit()
 
-    local_refresh = await EmbyClient(settings).refresh_missing_local_metadata()
+    local_refresh = await emby.refresh_missing_local_metadata() if emby.enabled else {"ok": True, "skipped": True, "updated": 0}
     refresh_updates += int(local_refresh.get("updated") or 0)
     refresh_failures += 0 if local_refresh.get("ok") else 1
 
@@ -943,7 +1020,11 @@ async def op_library_maintenance() -> dict:
         repair=op_maintenance_repair)
 
 
-async def op_maintenance_repair(*, item_ids: set[str] | None = None) -> dict:
+async def op_maintenance_repair(
+    *,
+    item_ids: set[str] | None = None,
+    report_key: str | None = "resource_availability",
+) -> dict:
     async def ready_targets():
         async with get_session_factory()() as session:
             state = await session.get(TaskState, "resource_availability")
@@ -952,7 +1033,7 @@ async def op_maintenance_repair(*, item_ids: set[str] | None = None) -> dict:
             active_repair = select(PlaybackRepairJob.id).join(
                 MediaFile, MediaFile.id == PlaybackRepairJob.media_file_id,
             ).where(MediaFile.media_item_id == CatalogTarget.matched_media_item_id,
-                    PlaybackRepairJob.status != "success").exists()
+                    PlaybackRepairJob.status.notin_(["success", "failed"])).exists()
             return set((await session.scalars(select(CatalogTarget.id).where(
                 CatalogTarget.matched_media_item_id.is_not(None),
                 CatalogTarget.status.in_([CatalogTargetStatus.pending, CatalogTargetStatus.not_found]),
@@ -961,9 +1042,15 @@ async def op_maintenance_repair(*, item_ids: set[str] | None = None) -> dict:
                 *([CatalogTarget.matched_media_item_id.in_(item_ids)] if item_ids is not None else []),
             ))).all())
     target_ids = await ready_targets()
-    result = {"success": 0, "failed": 0}
+    result = {"completed": 0, "total": 0, "success": 0, "failed": 0}
     while target_ids:
-        batch = await op_supplement(target_ids=target_ids, publish=False, report_key="resource_availability")
+        batch = await op_supplement(
+            target_ids=target_ids,
+            publish=False,
+            report_key=report_key or "catalog_supplement",
+        )
+        result["completed"] += int(batch.get("completed") or 0)
+        result["total"] = max(result["completed"], result["total"], int(batch.get("total") or 0))
         result["success"] += int(batch.get("success") or 0)
         result["failed"] += int(batch.get("failed") or 0)
         result["errors"] = (result.get("errors", []) + batch.get("errors", []))[:20]
@@ -980,7 +1067,13 @@ async def op_catalog_update() -> dict:
     from internal.library_maintenance import run_catalog_update
     return await run_catalog_update(await _settings(),
         synchronize=lambda: op_tmdb_sync(trigger_supplement=False, publish=False),
-        prefetch=op_search_index, supplement=lambda: run_catalog_supplement(allow_disabled=True, publish=False))
+        prefetch=op_search_index,
+        supplement=lambda: run_catalog_supplement(
+            allow_disabled=True,
+            publish=False,
+            wait_for_lock=True,
+            report_key="tmdb_sync",
+        ))
 
 
 OPERATIONS: dict[str, Operation] = {
@@ -1000,9 +1093,21 @@ async def _catalog_work_remaining_in_session(
     current = now or datetime.now(timezone.utc)
     update_state = await session.get(TaskState, "tmdb_sync")
     include_catalog = bool(json.loads(update_state.task_config or "{}").get("auto_catalog")) if update_state else False
-    scope = [] if include_catalog else [or_(CatalogTarget.source == "repair", CatalogTarget.matched_media_item_id.is_not(None), select(WatchlistEntry.id).where(
-        WatchlistEntry.target_id == CatalogTarget.id, WatchlistEntry.paused.is_(False),
-    ).exists())]
+    paused_watchlist = select(WatchlistEntry.id).where(
+        WatchlistEntry.target_id == CatalogTarget.id,
+        WatchlistEntry.paused.is_(True),
+    ).exists()
+    active_repair = select(PlaybackRepairJob.id).join(
+        MediaFile, MediaFile.id == PlaybackRepairJob.media_file_id,
+    ).where(
+        MediaFile.media_item_id == CatalogTarget.matched_media_item_id,
+        PlaybackRepairJob.status.notin_(["success", "failed"]),
+    ).exists()
+    scope = [~paused_watchlist, ~active_repair]
+    if not include_catalog:
+        scope.append(or_(CatalogTarget.source == "repair", CatalogTarget.matched_media_item_id.is_not(None), select(WatchlistEntry.id).where(
+            WatchlistEntry.target_id == CatalogTarget.id, WatchlistEntry.paused.is_(False),
+        ).exists()))
     target_count = int(
         (
             await session.execute(
@@ -1091,14 +1196,16 @@ async def run_catalog_supplement(
     request_only: bool = False,
     after_batch: Callable[[dict], Awaitable[None]] | None = None,
     publish: bool = True,
+    wait_for_lock: bool = False,
+    report_key: str = "catalog_supplement",
 ) -> dict:
     """Drain productive supplement batches, then return to the idle schedule."""
-    if supplement_drain_lock.locked():
+    if not wait_for_lock and supplement_drain_lock.locked():
         return {"skipped": True}
     async with supplement_drain_lock:
         return await _drain_catalog_supplement(
             allow_disabled=allow_disabled, request_only=request_only,
-            after_batch=after_batch, publish=publish,
+            after_batch=after_batch, publish=publish, report_key=report_key,
         )
 
 
@@ -1108,36 +1215,82 @@ async def _drain_catalog_supplement(
     request_only: bool = False,
     after_batch: Callable[[dict], Awaitable[None]] | None = None,
     publish: bool = True,
+    report_key: str = "catalog_supplement",
 ) -> dict:
     affected_ids: set[str] = set()
     first_batch = True
-    result: dict = {"completed": 0, "total": 0}
+    batches_run = 0
+    totals = {
+        "completed": 0,
+        "success": 0,
+        "failed": 0,
+        "work_progressed": 0,
+        "not_found": 0,
+        "shares_scanned": 0,
+        "shares_expanded": 0,
+        "share_files_created": 0,
+    }
+    errors: list[str] = []
+    last_result: dict = {"completed": 0, "total": 0}
+
+    def _aggregate() -> dict:
+        if batches_run == 0:
+            return {**last_result, "item_ids": sorted(affected_ids)}
+        queue_remaining = int(last_result.get("queue_remaining") or 0)
+        aggregated = {
+            **last_result,
+            **totals,
+            "total": max(totals["completed"] + queue_remaining, int(last_result.get("total") or 0)),
+            "item_ids": sorted(affected_ids),
+        }
+        if errors:
+            aggregated["errors"] = errors[:20]
+        if totals["failed"] > 0:
+            aggregated["status"] = "partial" if totals["work_progressed"] > 0 or totals["success"] > 0 else "failed"
+        elif last_result.get("status") == "partial":
+            aggregated["status"] = "partial"
+        elif last_result.get("skipped") and batches_run > 1:
+            aggregated.pop("skipped", None)
+            aggregated["status"] = "success"
+        return aggregated
+
     while True:
         if (
             not first_batch
             and not allow_disabled
             and await _task_paused("catalog_supplement")
         ):
-            return result
-        result = await run_monitored(
+            return _aggregate()
+        operation = (
+            op_supplement
+            if publish and report_key == "catalog_supplement"
+            else lambda: op_supplement(publish=publish, report_key=report_key)
+        )
+        batch = await run_monitored(
             "catalog_supplement",
-            op_supplement if publish else lambda: op_supplement(publish=False),
+            operation,
             allow_disabled=allow_disabled, request_only=request_only and first_batch,
         )
-        affected_ids.update(result.get("item_ids", []))
-        result["item_ids"] = sorted(affected_ids)
-        if result.get("skipped"):
-            return result
+        last_result = dict(batch)
+        affected_ids.update(batch.get("item_ids", []))
+        if batch.get("skipped"):
+            return _aggregate()
+        batches_run += 1
+        for field in totals:
+            totals[field] += int(batch.get(field) or 0)
+        for err in batch.get("errors") or []:
+            if len(errors) < 20:
+                errors.append(str(err))
         if after_batch is not None:
-            await after_batch(result)
-        if int(result.get("work_progressed", 0)) <= 0:
+            await after_batch({**batch, "item_ids": sorted(affected_ids)})
+        if int(batch.get("work_progressed", 0)) <= 0:
             await reset_catalog_supplement_idle_schedule()
-            return result
+            return _aggregate()
         if not await _catalog_work_remaining():
             await reset_catalog_supplement_idle_schedule(
                 recheck_work=True,
             )
-            return result
+            return _aggregate()
         first_batch = False
         await asyncio.sleep(0)
 
@@ -1166,7 +1319,9 @@ def spawn_background(coroutine) -> asyncio.Task:
 
 
 async def control_loop() -> None:
+    cancelled_handles: set[asyncio.Task] = set()
     while True:
+        cancelled_handles = {task for task in cancelled_handles if not task.done()}
         factory = get_session_factory()
         async with factory() as session:
             await ensure_task_states(session)
@@ -1181,7 +1336,9 @@ async def control_loop() -> None:
             for row in stop_rows:
                 handle = running_task_handles.get(row.key)
                 if handle is not None and not handle.done():
-                    handle.cancel()
+                    if handle not in cancelled_handles:
+                        handle.cancel()
+                        cancelled_handles.add(handle)
                 elif row.run_owner is None and row.status != "running":
                     row.status = "interrupted"
                     row.phase = "已停止"
@@ -1347,7 +1504,10 @@ async def workflow_maintenance_loop() -> None:
             await deliver_notifications(session)
             await session.commit()
         from internal.library_maintenance import continue_library_cleanup
-        spawn_background(continue_library_cleanup(await _settings(), repair=op_maintenance_repair))
+        spawn_background(continue_library_cleanup(
+            await _settings(),
+            repair=lambda **kwargs: op_maintenance_repair(report_key=None, **kwargs),
+        ))
         await asyncio.sleep(60)
 
 
@@ -1466,7 +1626,11 @@ async def main() -> None:
     async with factory() as session:
         await ensure_task_states(session)
         interrupted = await recover_interrupted_tasks(session)
+        from internal.playback.repair import stop_exhausted_repairs
+        stopped = await stop_exhausted_repairs(session)
         await session.commit()
+    if stopped:
+        logger.warning("Stopped exhausted playback repairs count=%s", stopped)
     if interrupted:
         logger.warning("Recovered interrupted task states count=%s", interrupted)
     scheduler = AsyncIOScheduler(timezone=TASK_TIMEZONE)

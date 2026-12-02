@@ -90,7 +90,7 @@ def _episode_inventory(
         name = str(video.get("file_name") or video.get("name") or "")
         path = str(video.get("relative_path") or name)
         season, episode = episode_numbers(path, 0)
-        if episode > 0:
+        if season > 0 and episode > 0:
             key = f"{season}x{episode}"
             value = {
                 "filename": name,
@@ -269,16 +269,77 @@ def recommend_result_combination(
     key_indexes = {key: index for index, key in enumerate(sorted(expected))}
     full_mask = (1 << len(key_indexes)) - 1
     masks: dict[str, int] = {}
+    all_union = 0
     for result in eligible:
         mask = 0
         for key in set(_json_object(result.episode_map)) & expected:
             mask |= 1 << key_indexes[key]
-        masks[result.id] = mask
-    for size in range(2, len(eligible) + 1):
+        if mask:
+            masks[result.id] = mask
+            all_union |= mask
+    # Fast O(N) rejection when all candidates combined still miss at least one episode.
+    if all_union != full_mask:
+        return None
+
+    def _result_rank(result: DirectedSearchResult) -> tuple[int, int, int, int]:
+        cov = _coverage_json(result)
+        return (
+            int(cov.get("found_total") or 0),
+            -int(cov.get("unrecognized_count") or 0),
+            int(_json_object(result.parsed_specs).get("sort_score") or 0),
+            int(result.file_size or 0),
+        )
+
+    def _build_payload(selected_rows: list[DirectedSearchResult]) -> dict[str, Any]:
+        detail, assignments = combine_result_coverage(selected_rows)
+        used_result_ids = {result.id for result, _video in assignments.values()}
+        used = [row for row in selected_rows if row.id in used_result_ids]
+        return {
+            "result_ids": [result.id for result in used],
+            "source_count": len(used),
+            "coverage_status": "complete",
+            "coverage_detail": detail,
+            "sources": [
+                {
+                    "id": result.id,
+                    "candidate_title": result.candidate_title,
+                    "source_channel": result.source_channel,
+                    "share_label": urlsplit(result.share_url).path.rsplit("/", 1)[-1][
+                        :8
+                    ],
+                    "contributed_episodes": sum(
+                        1
+                        for assigned_result, _video in assignments.values()
+                        if assigned_result.id == result.id
+                    ),
+                }
+                for result in used
+            ],
+        }
+
+    # Deduplicate identical coverage masks and drop strictly dominated subsets.
+    best_by_mask: dict[int, DirectedSearchResult] = {}
+    for result in eligible:
+        mask = masks.get(result.id, 0)
+        if not mask:
+            continue
+        prev = best_by_mask.get(mask)
+        if prev is None or _result_rank(result) > _result_rank(prev):
+            best_by_mask[mask] = result
+    unique_masks = list(best_by_mask.keys())
+    pruned = [
+        best_by_mask[m]
+        for m in unique_masks
+        if not any(other != m and (m & other) == m for other in unique_masks)
+    ]
+    pruned.sort(key=lambda r: (bin(masks[r.id]).count("1"), _result_rank(r)), reverse=True)
+    search_pool = pruned[:18]
+    max_combo_size = min(len(search_pool), 5)
+    for size in range(2, max_combo_size + 1):
         complete_sets: list[
             tuple[tuple[int, int, int, int], tuple[DirectedSearchResult, ...]]
         ] = []
-        for selected in combinations(eligible, size):
+        for selected in combinations(search_pool, size):
             union = 0
             for result in selected:
                 union |= masks[result.id]
@@ -302,33 +363,25 @@ def recommend_result_combination(
             )
         if complete_sets:
             selected = max(complete_sets, key=lambda row: row[0])[1]
-            detail, assignments = combine_result_coverage(list(selected))
-            used_result_ids = {
-                result.id for result, _video in assignments.values()
-            }
-            selected = tuple(row for row in selected if row.id in used_result_ids)
-            return {
-                "result_ids": [result.id for result in selected],
-                "source_count": len(selected),
-                "coverage_status": "complete",
-                "coverage_detail": detail,
-                "sources": [
-                    {
-                        "id": result.id,
-                        "candidate_title": result.candidate_title,
-                        "source_channel": result.source_channel,
-                        "share_label": urlsplit(result.share_url).path.rsplit("/", 1)[-1][
-                            :8
-                        ],
-                        "contributed_episodes": sum(
-                            1
-                            for assigned_result, _video in assignments.values()
-                            if assigned_result.id == result.id
-                        ),
-                    }
-                    for result in selected
-                ],
-            }
+            return _build_payload(list(selected))
+
+    # Greedy set-cover fallback when covering all episodes needs more than 5 shares.
+    remaining = full_mask
+    greedy: list[DirectedSearchResult] = []
+    pool = list(pruned)
+    while remaining and pool:
+        best = max(
+            pool,
+            key=lambda r: (bin(masks[r.id] & remaining).count("1"), _result_rank(r)),
+        )
+        gain = masks[best.id] & remaining
+        if not gain:
+            break
+        greedy.append(best)
+        remaining &= ~gain
+        pool.remove(best)
+    if remaining == 0 and len(greedy) >= 2:
+        return _build_payload(greedy)
     return None
 
 
@@ -468,8 +521,13 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
             remote = await IndependentSearchClient(settings, channels=channels).search_remote(job.title, job.year) if channels else []
             seen = {row.share_url for row in candidates}
             candidates.extend(row for row in remote if row.share_url not in seen)
+        rejection_types = (
+            [MediaType.tv, MediaType.anime]
+            if job.media_type in {MediaType.tv, MediaType.anime}
+            else [job.media_type]
+        )
         rejected_urls = set((await session.scalars(select(ResourceRejection.share_url).where(
-            ResourceRejection.media_type == job.media_type,
+            ResourceRejection.media_type.in_(rejection_types),
             ResourceRejection.tmdb_id == job.tmdb_id,
         ))).all())
         aliases = set(tmdb_title_aliases(details, fallback_title=job.title))
@@ -501,7 +559,12 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                                 match = match_movie_video(details, fallback_title=job.title, fallback_year=job.year, candidate_context=context, video=video)
                                 if not match:
                                     continue
-                                specs = parse_specs(video.get("file_name") or "", video.get("relative_path") or "", video.get("size"))
+                                specs = parse_specs(
+                                    video.get("file_name") or "",
+                                    video.get("relative_path") or "",
+                                    video.get("size"),
+                                    context=context,
+                                )
                                 rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(video.get("file_name"), 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": match.score, "coverage_status": "complete", "status": DirectedSearchResultStatus.verified})
                         else:
                             safe_videos = [video for video in videos if series_video_matches(
@@ -566,10 +629,35 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                         logger.warning("directed search candidate failed url=%s error=%s", candidate.share_url, exc)
                         return [], "候选验证失败"
 
+            def _has_complete_uhd_original(results_batch) -> bool:
+                return any(
+                    row["coverage_status"] == "complete"
+                    and all(
+                        is_uhd_original(
+                            {
+                                **video,
+                                "candidate_context": row.get("candidate_title") or "",
+                            }
+                            if job.media_type == MediaType.movie
+                            else video
+                        )
+                        for video in (
+                            _json_object(row.get("episode_map")).values()
+                            or [
+                                {
+                                    "filename": row["filename"],
+                                    "relative_path": row.get("relative_path"),
+                                    "size": row.get("file_size"),
+                                }
+                            ]
+                        )
+                    )
+                    for rows, _ in results_batch
+                    for row in rows
+                )
+
             outcomes = await asyncio.gather(*(inspect_candidate(candidate) for candidate in candidates))
-            if not any(row["coverage_status"] == "complete" and all(is_uhd_original(video) for video in
-                       (_json_object(row.get("episode_map")).values() or [{"filename": row["filename"], "relative_path": row.get("relative_path"), "size": row.get("file_size")}]))
-                       for rows, _ in outcomes for row in rows):
+            if not _has_complete_uhd_original(outcomes):
                 # A local 1080p/encode hit must not suppress a search for UHD REMUX.
                 channels = await enabled_search_channels(session)
                 await commit_search(session, job)
@@ -583,7 +671,14 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                 remote = []
                 for title in dict.fromkeys(queries):
                     if channels:
-                        remote.extend(await search.search_remote(title, None))
+                        try:
+                            remote.extend(await search.search_remote(title, None))
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "directed search remote upgrade query failed title=%s error=%s",
+                                title,
+                                exc,
+                            )
                 seen = {candidate.share_url for candidate in candidates}
                 remote = sorted({candidate.share_url: candidate for candidate in remote
                                if candidate.share_url not in seen
@@ -594,6 +689,46 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                 job.total = len(candidates)
                 await commit_search(session, job)
                 outcomes.extend(await asyncio.gather(*(inspect_candidate(candidate) for candidate in remote)))
+
+                # If a movie still has no 4K disc/REMUX after plain-title queries,
+                # follow up with explicit quality keywords so 4K/BluRay posts
+                # buried behind generic 1080p search results can surface.
+                if (
+                    job.media_type == MediaType.movie
+                    and channels
+                    and not _has_complete_uhd_original(outcomes)
+                ):
+                    quality_remote = []
+                    for quality_query in (f"{job.title} 4K", f"{job.title} 蓝光"):
+                        try:
+                            quality_remote.extend(await search.search_remote(quality_query, None))
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "directed search quality query failed query=%s error=%s",
+                                quality_query,
+                                exc,
+                            )
+                    seen = {candidate.share_url for candidate in candidates}
+                    quality_remote = sorted(
+                        {
+                            candidate.share_url: candidate
+                            for candidate in quality_remote
+                            if candidate.share_url not in seen
+                            and candidate.share_url not in rejected_urls
+                            and _candidate_matches_aliases(candidate, set(aliases))
+                        }.values(),
+                        key=lambda row: video_quality_rank({"file_name": row.title}),
+                        reverse=True,
+                    )[:16]
+                    if quality_remote:
+                        candidates.extend(quality_remote)
+                        job.total = len(candidates)
+                        await commit_search(session, job)
+                        outcomes.extend(
+                            await asyncio.gather(
+                                *(inspect_candidate(candidate) for candidate in quality_remote)
+                            )
+                        )
             for index, (rows, error) in enumerate(outcomes, 1):
                 await session.refresh(job)
                 if job.status == DirectedSearchJobStatus.cancelled:

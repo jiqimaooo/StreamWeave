@@ -575,6 +575,9 @@ async def test_tmdb_source_failure_keeps_other_source_results_and_reports_partia
     async def successful_top250(*args):
         return HotTargetSyncResult(fetched=2, resolved=2)
 
+    async def successful_variety(*args):
+        return HotTargetSyncResult(fetched=0, resolved=0)
+
     async def successful_anime(*args):
         return AnimeSyncResult(fetched=1, resolved=1)
 
@@ -586,10 +589,15 @@ async def test_tmdb_source_failure_keeps_other_source_results_and_reports_partia
             return SimpleNamespace(strm_files=0, removed=0, paths=[], errors=[])
 
     class Emby:
+        enabled = True
+
         def __init__(self, *args):
             pass
 
         async def sync_anime_library_path(self):
+            return {"ok": True}
+
+        async def sync_variety_library_paths(self):
             return {"ok": True}
 
         async def notify_media_updated(self, paths):
@@ -598,6 +606,7 @@ async def test_tmdb_source_failure_keeps_other_source_results_and_reports_partia
     monkeypatch.setattr(worker, "TMDBClient", TMDB)
     monkeypatch.setattr(worker, "sync_hot_targets", failed_source)
     monkeypatch.setattr(worker, "sync_top250_targets", successful_top250)
+    monkeypatch.setattr(worker, "sync_variety_targets", successful_variety)
     monkeypatch.setattr(worker, "sync_anime_targets", successful_anime)
     monkeypatch.setattr(worker, "CatalogGenerator", Generator)
     monkeypatch.setattr(worker, "EmbyClient", Emby)

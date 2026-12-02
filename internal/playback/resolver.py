@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import json
 from datetime import datetime, timezone
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +57,25 @@ def _copy_version(copy: PersonalCopy) -> tuple[str, ...]:
     return (copy.id, copy.quark_file_id, copy.source_id or "", copy.fingerprint or "")
 
 
+_RESOLVE_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    WeakKeyDictionary()
+)
+
+
+def _resolve_lock(media_file_id: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    bucket = _RESOLVE_LOCKS.setdefault(loop, {})
+    lock = bucket.get(media_file_id)
+    if lock is None:
+        if len(bucket) > 4096:
+            idle_keys = [k for k, v in bucket.items() if not v.locked()]
+            for k in idle_keys[:2048]:
+                bucket.pop(k, None)
+        lock = asyncio.Lock()
+        bucket[media_file_id] = lock
+    return lock
+
+
 class PlaybackResolver:
     def __init__(
         self,
@@ -73,6 +94,9 @@ class PlaybackResolver:
     def invalidate_playback_cache(self, media_file_id: str) -> None:
         if self.playback_cache is not None:
             self.playback_cache.pop(media_file_id, None)
+        invalidate_session = getattr(self.adapter, "invalidate_download_session", None)
+        if callable(invalidate_session):
+            invalidate_session()
 
     async def _touch_ready_copy(
         self,
@@ -109,6 +133,38 @@ class PlaybackResolver:
             return max(0, int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0))
         return max(0, int(cached_prefix_bytes or 0))
 
+    async def _lookup_cached_proxy(self, media_file_id: str) -> ResolveResult | None:
+        if self.playback_cache is None:
+            return None
+        now = monotonic()
+        expired_keys = [
+            key
+            for key, entry in self.playback_cache.items()
+            if entry.expires_at <= now
+        ]
+        for key in expired_keys:
+            self.playback_cache.pop(key, None)
+        cached = self.playback_cache.get(media_file_id)
+        if cached is None:
+            return None
+        if self.settings.playback_mode != "proxy" and cached.prefix_bytes <= 0:
+            return None
+        cached_prefix_bytes = await self._touch_ready_copy(
+            media_file_id,
+            verify_remote=False,
+            cached_prefix_bytes=cached.prefix_bytes,
+            expected_version=cached.copy_version,
+        )
+        if cached_prefix_bytes is None:
+            return None
+        return ResolveResult(
+            status_code=302,
+            location=cached.location,
+            mode="proxy",
+            upstream_headers=dict(cached.headers),
+            prefix_bytes=cached_prefix_bytes,
+        )
+
     async def resolve(
         self,
         media_file_id: str,
@@ -118,35 +174,22 @@ class PlaybackResolver:
         if not verify_play_token(token):
             return ResolveResult(status_code=401, detail="Invalid play token")
 
-        if self.settings.playback_mode == "proxy" and self.playback_cache is not None:
-            now = monotonic()
-            expired_keys = [
-                key
-                for key, entry in self.playback_cache.items()
-                if entry.expires_at <= now
-            ]
-            for key in expired_keys:
-                self.playback_cache.pop(key, None)
-            cached = self.playback_cache.get(media_file_id)
-            cached_prefix_bytes = (
-                await self._touch_ready_copy(
-                    media_file_id,
-                    verify_remote=False,
-                    cached_prefix_bytes=cached.prefix_bytes,
-                    expected_version=cached.copy_version,
-                )
-                if cached
-                else None
-            )
-            if cached and cached_prefix_bytes is not None:
-                return ResolveResult(
-                    status_code=302,
-                    location=cached.location,
-                    mode="proxy",
-                    upstream_headers=dict(cached.headers),
-                    prefix_bytes=cached_prefix_bytes,
-                )
+        fast_hit = await self._lookup_cached_proxy(media_file_id)
+        if fast_hit is not None:
+            return fast_hit
 
+        async with _resolve_lock(media_file_id):
+            locked_hit = await self._lookup_cached_proxy(media_file_id)
+            if locked_hit is not None:
+                return locked_hit
+            return await self._resolve_uncached(media_file_id, client_ip=client_ip)
+
+    async def _resolve_uncached(
+        self,
+        media_file_id: str,
+        *,
+        client_ip: str | None = None,
+    ) -> ResolveResult:
         result = await self.session.execute(
             select(MediaFile)
             .options(selectinload(MediaFile.sources), selectinload(MediaFile.media_item))
@@ -168,9 +211,12 @@ class PlaybackResolver:
                 raw = await self.redis.get(cache_key)
                 cached = json.loads(raw) if raw else None
                 touched = await self._touch_ready_copy(
-                    media_file_id, expected_version=tuple(cached["copy_version"]),
-                ) if isinstance(cached, dict) else None
-                if touched is not None:
+                    media_file_id,
+                    verify_remote=False,
+                    cached_prefix_bytes=int(cached.get("prefix_bytes") or 0),
+                    expected_version=tuple(cached["copy_version"]),
+                ) if isinstance(cached, dict) and "copy_version" in cached else None
+                if touched is not None and touched == 0:
                     url = cached["url"]
                     await self._log(
                         media_file_id, None, PlaybackStatus.redirect, client_ip, "cache hit"
@@ -191,7 +237,7 @@ class PlaybackResolver:
             return ResolveResult(
                 status_code=503,
                 detail="Transfer still in progress",
-                retry_after=int(self.settings.transfer_poll_interval * 5),
+                retry_after=max(1, int(self.settings.transfer_poll_interval * 5)),
             )
 
         if not copy:
@@ -210,7 +256,7 @@ class PlaybackResolver:
             await self.session.commit()
             play = await self.adapter.get_playback_url(None, copy.quark_file_id)
         except Exception as exc:  # noqa: BLE001
-            if is_permanent_source_error(exc):
+            if isinstance(exc, FileNotFoundError) or is_permanent_source_error(exc):
                 copy.status = CopyStatus.missing
                 await self.session.flush()
                 replacement, retry_job, retry_error = await self.transfer.ensure_transferred(
@@ -240,24 +286,34 @@ class PlaybackResolver:
             if "play" in locals():
                 pass
             else:
-                logger.exception("get_playback_url failed")
+                logger.exception(
+                    "get_playback_url failed media_file_id=%s quark_file_id=%s reason=%s",
+                    media_file_id,
+                    copy.quark_file_id,
+                    redact_text(str(exc)),
+                )
                 await self._log(media_file_id, job_id, PlaybackStatus.failed, client_ip, str(exc))
                 return ResolveResult(status_code=502, detail="Failed to get playback URL")
 
         copy.last_played_at = datetime.now(timezone.utc)
         await self.session.flush()
 
+        ttl_seconds = max(1, int(self.settings.play_url_cache_ttl or 1))
         if self.redis is not None and effective_mode == "redirect":
             try:
                 await self.redis.setex(
-                    cache_key, self.settings.play_url_cache_ttl,
-                    json.dumps({"url": play.url, "copy_version": _copy_version(copy)}),
+                    cache_key, ttl_seconds,
+                    json.dumps({
+                        "url": play.url,
+                        "copy_version": _copy_version(copy),
+                        "prefix_bytes": prefix_bytes,
+                    }),
                 )
             except Exception:  # noqa: BLE001
                 pass
         elif self.playback_cache is not None and effective_mode == "proxy":
             cache_ttl = min(
-                self.settings.play_url_cache_ttl,
+                ttl_seconds,
                 max(play.expires_in - 30, 1),
             )
             self.playback_cache[media_file_id] = _CachedPlaybackSession(

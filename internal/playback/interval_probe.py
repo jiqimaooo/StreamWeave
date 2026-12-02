@@ -64,10 +64,37 @@ def _safe_read_error(error):
     return "网盘区间读取失败，未完成探测"
 
 
+def _safe_float(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _safe_int(value, default: int = 0) -> int:
+    if value is None:
+        return default
+    text = str(value).strip()
+    if not text or text.upper() == "N/A":
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return int(float(text))
+        except ValueError:
+            return default
+
+
 class ProbeBridge:
     """Only the random local URL reaches ffmpeg; provider headers stay in memory."""
-    def __init__(self, client, url, headers, size, *, limit=MAX_INTERVAL_BYTES):
-        self.client, self.url, self.headers, self.size = client, url, headers, size
+    def __init__(self, client, url, headers, size, *, limit=MAX_INTERVAL_BYTES, prefix_bytes: int = 0):
+        self.client, self.url, self.headers = client, url, headers
+        self.prefix_bytes = max(0, int(prefix_bytes or 0))
+        self.size = max(0, int(size) - self.prefix_bytes)
         self.limit, self.downloaded = limit, 0
         self.error = None
         self.path = "/" + secrets.token_urlsafe(32)
@@ -87,7 +114,24 @@ class ProbeBridge:
                 # Reserve before I/O: failed and concurrent requests cannot evade the cap.
                 offset = self.downloaded
                 self.downloaded += count
-                data = await _read_range(self.client, self.url, self.headers, start, start + count - 1)
+                physical_start = start + self.prefix_bytes
+                physical_end = physical_start + count - 1
+                data = None
+                for attempt in range(2):
+                    try:
+                        data = await _read_range(
+                            self.client,
+                            self.url,
+                            self.headers,
+                            physical_start,
+                            physical_end,
+                        )
+                        break
+                    except (httpx.TimeoutException, httpx.NetworkError, httpx.ProtocolError):
+                        if attempt >= 1:
+                            raise
+                        await asyncio.sleep(0.3)
+                assert data is not None
                 self.cache.seek(offset)
                 self.cache.write(data)
                 self.blocks[number] = offset
@@ -145,7 +189,9 @@ class ProbeBridge:
         except Exception as exc:
             # A failed upstream read-ahead request from an abandoned seek must
             # not poison the next, successfully completed range connection.
-            if not writer.is_closing() and reader.exception() is None:
+            transport = getattr(writer, "transport", None)
+            peer_closed = writer.is_closing() or (transport is not None and transport.is_closing())
+            if not peer_closed and reader.exception() is None:
                 self.error = self.error or _safe_read_error(exc)
         finally:
             writer.close()
@@ -162,11 +208,14 @@ class ProbeBridge:
             async def close_bridge():
                 server.close()
                 try:
-                    await server.wait_closed()
+                    # Cancel active handler tasks BEFORE wait_closed() to prevent
+                    # Python 3.12+ wait_closed() from deadlocking on active connections.
                     connections = list(self.connections)
                     for task in connections:
                         task.cancel()
-                    await asyncio.gather(*connections, return_exceptions=True)
+                    if connections:
+                        await asyncio.gather(*connections, return_exceptions=True)
+                    await server.wait_closed()
                 finally:
                     self.cache.close()
             await _finish_cleanup(close_bridge())
@@ -201,16 +250,19 @@ async def _process(*command):
 
 
 def assess_interval(packets, start, end, *, decoded_frames, decoded_seconds, decode_error):
-    selected = [row for row in packets if (pts := row.get("pts_time")) is not None
-                and start <= float(pts) <= end]
+    selected = [
+        row
+        for row in packets
+        if (pts := _safe_float(row.get("pts_time"))) is not None
+        and start <= pts <= end
+    ]
     points = _video_points(selected)
     gaps, max_gap = _packet_gap_count(selected)
     dts = []
     for row in selected:
-        with suppress(TypeError, ValueError):
-            value = float(row.get("dts_time"))
-            if math.isfinite(value):
-                dts.append(value)
+        value = _safe_float(row.get("dts_time"))
+        if value is not None:
+            dts.append(value)
     backwards = sum(right <= left for left, right in zip(dts, dts[1:]))
     complete = bool(points) and points[0] <= start + .25 and points[-1] >= end - .25
     complete = complete and decoded_frames > 0 and decoded_seconds >= end - start - .5
@@ -234,14 +286,14 @@ def assess_interval(packets, start, end, *, decoded_frames, decoded_seconds, dec
     }
 
 
-async def probe_personal_interval(adapter, personal, media_file, start, end):
+async def probe_personal_interval(adapter, personal, media_file, start, end, *, prefix_bytes: int = 0):
     start, end = validate_interval(start, end)
     size = int(personal.size or media_file.file_size or 0)
-    if size <= 0:
+    if size <= max(0, int(prefix_bytes or 0)):
         raise RuntimeError("文件大小未知，无法执行有流量上限的区间检查")
     play = await adapter.get_playback_url(None, personal.file_id)
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-        bridge = ProbeBridge(client, play.url, play.headers, size)
+        bridge = ProbeBridge(client, play.url, play.headers, size, prefix_bytes=prefix_bytes)
         base = {"source": "interval_ffmpeg", "requested_range": {"start_seconds": start, "end_seconds": end},
                 "sample_limit_bytes": MAX_INTERVAL_BYTES}
         try:
@@ -259,8 +311,8 @@ async def probe_personal_interval(adapter, personal, media_file, start, end):
                     raise RuntimeError(bridge.error)
                 values = dict(line.split("=", 1) for line in progress.decode().splitlines() if "=" in line)
                 result = assess_interval(packet_data.get("packets", []), start, end,
-                    decoded_frames=int(values.get("frame") or 0),
-                    decoded_seconds=int(values.get("out_time_us") or 0) / 1_000_000,
+                    decoded_frames=_safe_int(values.get("frame"), 0),
+                    decoded_seconds=_safe_int(values.get("out_time_us"), 0) / 1_000_000,
                     decode_error=bool(code or stderr.strip()))
                 return {**base, **result, "sampled_bytes": bridge.downloaded}
         except (TimeoutError, RuntimeError, OSError, ValueError) as exc:

@@ -129,6 +129,7 @@ async def update_provider(payload: ProviderUpdate, db: DbSession, admin: Current
             try:
                 await sync_pansou_channels(db)
             except Exception as exc:
+                await db.commit()
                 raise HTTPException(
                     status_code=502,
                     detail=f"盘搜频道同步失败：{str(exc) or type(exc).__name__}",
@@ -150,6 +151,7 @@ async def sync_pansou(db: DbSession, admin: CurrentAdmin):
     try:
         result = await sync_pansou_channels(db)
     except Exception as exc:
+        await db.commit()
         raise HTTPException(
             status_code=502,
             detail=f"盘搜频道同步失败：{str(exc) or type(exc).__name__}",

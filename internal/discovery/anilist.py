@@ -115,7 +115,7 @@ def current_anilist_season(today: date | None = None) -> tuple[str, int]:
 
 
 def _title_key(value: str) -> str:
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.casefold())
+    return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+", "", value.casefold())
 
 
 def _title_keys(value: str) -> set[str]:
@@ -734,13 +734,16 @@ async def sync_anime_targets(
             return None, exc
 
     resolved_rows = await asyncio.gather(*(resolve(entry) for _, _, entry, _ in prepared))
-    first_error = next((error for _, error in resolved_rows if error is not None), None)
-    if first_error is not None:
-        raise RuntimeError(f"TMDB 动漫匹配暂时失败：{first_error}") from first_error
+    errors = [error for _, error in resolved_rows if error is not None]
+    if prepared and len(errors) == len(prepared):
+        raise RuntimeError(f"TMDB 动漫匹配暂时失败：{errors[0]}") from errors[0]
     for (collection, rank, entry, candidate), (matched, error) in zip(
         prepared, resolved_rows, strict=True
     ):
-        assert error is None
+        if error is not None:
+            candidate.match_status = AnimeMatchStatus.pending
+            candidate.match_error = f"TMDB 匹配暂时失败：{type(error).__name__}"
+            continue
         if not matched:
             candidate.match_status = AnimeMatchStatus.unmatched
             candidate.tmdb_id = None
@@ -759,8 +762,13 @@ async def sync_anime_targets(
         failures.resolve("anime_search", f"anilist:{entry.anilist_id}")
 
         key = (MediaType.anime, tmdb_id)
-        item_id = existing_items.get(key)
+        item_id = existing_items.get(key) or existing_items.get((MediaType.tv, tmdb_id))
         target = existing_targets.get(key)
+        if target is None and (MediaType.tv, tmdb_id) in existing_targets:
+            # Reuse existing TV target identity rather than creating a second
+            # duplicate library entry for the same TMDB show.
+            target = existing_targets[(MediaType.tv, tmdb_id)]
+            key = (target.media_type, tmdb_id)
         if target is None:
             target = CatalogTarget(
                 id=_target_id(MediaType.anime, tmdb_id),
@@ -790,7 +798,7 @@ async def sync_anime_targets(
                 target.matched_media_item_id = item_id
                 target.next_search_at = None
                 result.already_matched += 1
-            elif target.status != CatalogTargetStatus.matched:
+            elif target.status not in {CatalogTargetStatus.matched, CatalogTargetStatus.skipped}:
                 target.status = CatalogTargetStatus.pending
                 target.next_search_at = None
             result.reprioritized += 1

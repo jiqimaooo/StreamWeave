@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 
@@ -21,6 +22,7 @@ logger = get_logger(__name__)
 CATEGORY_ORDER = (
     ("movie", "电影", "电影", "movie.nfo"),
     ("series", "剧集", "电视剧", "tvshow.nfo"),
+    ("variety", "综艺", "综艺", "tvshow.nfo"),
     ("short_drama", "短剧", "短剧", "tvshow.nfo"),
     ("anime", "动漫", "动漫", "tvshow.nfo"),
     ("documentary", "纪录片", "纪录片", "tvshow.nfo"),
@@ -106,12 +108,19 @@ def _refresh_catalog_cache(root: Path) -> tuple[list[dict], int]:
         "strm_count": strm_count,
     }
     cache_path = _cache_path(root)
-    temporary_path = cache_path.with_suffix(f"{cache_path.suffix}.tmp")
-    temporary_path.write_text(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = cache_path.with_name(
+        f"{cache_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     )
-    temporary_path.replace(cache_path)
+    try:
+        temporary_path.write_text(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        temporary_path.replace(cache_path)
+    except OSError:
+        temporary_path.unlink(missing_ok=True)
+        logger.warning("Failed to write dashboard catalog cache file", exc_info=True)
     return categories, strm_count
 
 
@@ -140,20 +149,34 @@ async def _catalog_stats(root: Path) -> tuple[list[dict], int]:
     return await asyncio.to_thread(_refresh_catalog_cache, root)
 
 
+def _inspect_paths(lib: Path, mount: Path) -> tuple[bool, bool, bool]:
+    try:
+        lib_exists = lib.exists()
+    except OSError:
+        lib_exists = False
+    try:
+        mount_exists = mount.exists()
+        mount_ok = any(mount.iterdir()) if mount_exists else False
+    except OSError:
+        mount_exists = False
+        mount_ok = False
+    return lib_exists, mount_exists, mount_ok
+
+
 @router.get("", response_model=DashboardResponse)
 async def dashboard(db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
     lib = Path(settings.media_library_path)
     strm_root = lib / "STRM"
+    mount = Path(settings.webdav_mount_path)
     from internal.worker_health import worker_status
-    (categories, strm_count), openlist, emby, worker = await asyncio.gather(
+    (categories, strm_count), openlist, emby, worker, (lib_exists, mount_exists, mount_ok) = await asyncio.gather(
         _catalog_stats(strm_root),
         OpenListClient(settings).ping(),
         EmbyClient(settings).test_connection(),
         worker_status(),
+        asyncio.to_thread(_inspect_paths, lib, mount),
     )
-    mount = Path(settings.webdav_mount_path)
-    mount_ok = mount.exists() and any(mount.iterdir()) if mount.exists() else False
     return DashboardResponse(
         category_count=sum(1 for category in categories if category["count"] > 0),
         categories=categories,
@@ -166,6 +189,6 @@ async def dashboard(db: DbSession, admin: CurrentAdmin):
             "server_name": emby.server_name,
             "version": emby.version,
         },
-        webdav_mount={"path": str(mount), "exists": mount.exists(), "has_content": mount_ok},
-        media_library={"path": str(lib), "exists": lib.exists(), "strm_count": strm_count},
+        webdav_mount={"path": str(mount), "exists": mount_exists, "has_content": mount_ok},
+        media_library={"path": str(lib), "exists": lib_exists, "strm_count": strm_count},
     )

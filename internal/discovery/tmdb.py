@@ -124,7 +124,25 @@ def aired_episode_limits(details: dict) -> dict[int, int]:
     last = details.get("last_episode_to_air") or {}
     current_season = int(last.get("season_number") or 0)
     current_episode = int(last.get("episode_number") or 0)
-    if current_season <= 0 or current_episode <= 0:
+    if current_season <= 0:
+        # When the latest aired item is an S00 special, fall back to regular
+        # seasons whose air_date is already in the past (or non-future).
+        today_str = date.today().isoformat()
+        aired_regular = {
+            int(season.get("season_number") or 0): int(season.get("episode_count") or 0)
+            for season in (details.get("seasons") or [])
+            if int(season.get("season_number") or 0) > 0
+            and int(season.get("episode_count") or 0) > 0
+            and (
+                not season.get("air_date")
+                or str(season.get("air_date")) <= today_str
+            )
+        }
+        if aired_regular:
+            return aired_regular
+        total = int(details.get("number_of_episodes") or 0)
+        return {1: total} if total > 0 and seasons else {}
+    if current_episode <= 0:
         return {}
     return {
         season_number: (
@@ -139,19 +157,12 @@ def aired_episode_limits(details: dict) -> dict[int, int]:
 
 def aired_episode_count(details: dict) -> int:
     """Count episodes that should exist now, excluding specials and future episodes."""
+    limits = aired_episode_limits(details)
+    if limits:
+        return sum(limits.values())
     if str(details.get("status") or "").lower() in {"ended", "canceled"}:
         return int(details.get("number_of_episodes") or 0)
-    last = details.get("last_episode_to_air") or {}
-    current_season = int(last.get("season_number") or 0)
-    current_episode = int(last.get("episode_number") or 0)
-    if current_season <= 0:
-        return 0
-    completed = sum(
-        int(season.get("episode_count") or 0)
-        for season in (details.get("seasons") or [])
-        if 0 < int(season.get("season_number") or 0) < current_season
-    )
-    return completed + current_episode
+    return 0
 
 
 def _parse_date(value: object) -> date | None:
@@ -209,11 +220,53 @@ def metadata_from_details(media_type: str, details: dict) -> dict:
         (REGION_BY_COUNTRY[code] for code in countries if code in REGION_BY_COUNTRY),
         "其他",
     )
+    alt_titles_raw = details.get("alternative_titles") or {}
+    alt_names = list(
+        dict.fromkeys(
+            str(row.get("title") or row.get("name") or "").strip()
+            for row in (
+                alt_titles_raw.get("titles") or alt_titles_raw.get("results") or []
+            )
+            if isinstance(row, dict)
+            and str(row.get("title") or row.get("name") or "").strip()
+        )
+    )[:30]
+    season_summaries = [
+        {
+            "season_number": int(season.get("season_number") or 0),
+            "episode_count": int(season.get("episode_count") or 0),
+            "air_date": season.get("air_date"),
+        }
+        for season in (details.get("seasons") or [])
+        if isinstance(season, dict) and season.get("season_number") is not None
+    ]
     metadata = {
         "country_codes": countries,
         "region": region,
         "metadata_hydrated": True,
         "metadata_schema_version": FULL_METADATA_VERSION,
+        **(
+            {"original_title": details.get("original_title")}
+            if details.get("original_title")
+            else {}
+        ),
+        **(
+            {"original_name": details.get("original_name")}
+            if details.get("original_name")
+            else {}
+        ),
+        **({"aliases": alt_names} if alt_names else {}),
+        **(
+            {"first_air_date": details.get("first_air_date")}
+            if details.get("first_air_date")
+            else {}
+        ),
+        **(
+            {"release_date": details.get("release_date")}
+            if details.get("release_date")
+            else {}
+        ),
+        **({"seasons": season_summaries} if season_summaries else {}),
         "keywords": [
             str(row.get("name") or "").strip()
             for row in (
@@ -681,6 +734,7 @@ class TMDBClient:
                             "year": int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None,
                             "overview": raw.get("overview"),
                             "popularity": raw.get("popularity") or 0,
+                            "rank": len(rows) + 1,
                         }
                     )
         return rows

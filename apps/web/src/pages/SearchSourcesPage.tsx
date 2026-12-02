@@ -124,10 +124,12 @@ export default function SearchSourcesPage() {
     onSuccess: (data) => {
       setViewProvider("custom");
       setNotice({ tone: "info", text: `已导入 ${data.result.total} 个自定义频道，并切换为自定义来源。` });
-      if (fileRef.current) fileRef.current.value = "";
       client.invalidateQueries({ queryKey: ["search-sources"] });
     },
     onError: (error) => setNotice({ tone: "danger", text: (error as Error).message }),
+    onSettled: () => {
+      if (fileRef.current) fileRef.current.value = "";
+    },
   });
 
   const toggle = useMutation({

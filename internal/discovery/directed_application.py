@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -11,6 +11,7 @@ import json
 import secrets
 from typing import Any
 
+import httpx
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -151,8 +152,13 @@ def _validate_coverage(job, results):
 
 
 async def _validate_rejections(session, job, results):
+    media_types = (
+        [MediaType.tv, MediaType.anime]
+        if job.media_type in {MediaType.tv, MediaType.anime}
+        else [job.media_type]
+    )
     rejected = await session.scalar(select(ResourceRejection.id).where(
-        ResourceRejection.media_type == job.media_type,
+        ResourceRejection.media_type.in_(media_types),
         ResourceRejection.tmdb_id == job.tmdb_id,
         ResourceRejection.share_url.in_([row.share_url for row in results]),
     ).limit(1))
@@ -202,6 +208,17 @@ async def enqueue_application(job_id, result_ids, token, settings: Settings):
         if item and not job.media_item_id:
             job.media_item_id, job.mode = item.id, "upgrade"
         identity = _identity(job)
+        conflict_keys = {identity}
+        if job.tmdb_id:
+            namespace = "movie" if job.media_type == MediaType.movie else "series"
+            conflict_keys.add(f"tmdb:{namespace}:{job.tmdb_id}")
+        if item is not None:
+            conflict_keys.add(f"item:{item.id}")
+        active_conflict = await session.scalar(select(DirectedSearchApplication.id).where(
+            DirectedSearchApplication.active_key.in_(conflict_keys),
+        ).limit(1))
+        if active_conflict is not None:
+            raise ValueError("该作品已有未完成的资源应用，请先完成或重试原任务")
         # Consuming the preview and recording the durable request are one transaction.
         claimed = await session.execute(update(DirectedSearchJob).where(
             DirectedSearchJob.id == job_id, DirectedSearchJob.confirmation_token == token,
@@ -618,7 +635,10 @@ async def run_application(application_id: str, settings: Settings):
                     row = await session.get(DirectedSearchApplication, application_id)
                     if row.status == "success":
                         return application_payload(row)
-                    retryable = isinstance(exc, (ApplicationDeferred, LeaseUnavailable)) or row.phase in {
+                    retryable = isinstance(
+                        exc,
+                        (ApplicationDeferred, LeaseUnavailable, httpx.HTTPError, TimeoutError, OSError),
+                    ) or row.phase in {
                         "generate", "refresh", "cleanup",
                     }
                     if row.run_owner != lease.token:
@@ -632,7 +652,8 @@ async def run_application(application_id: str, settings: Settings):
                     return application_payload(row)
     finally:
         _execution_lease.reset(execution_context)
-        await lease.release()
+        with suppress(LeaseUnavailable):
+            await lease.release()
 
 
 async def recover_pending_directed_applications(settings: Settings, limit: int = 5) -> int:
@@ -660,10 +681,12 @@ async def _refresh_publishable_state(
         available = await session.scalar(
             select(func.count(func.distinct(MediaFile.episode_id)))
             .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
+            .join(MediaEpisode, MediaEpisode.id == MediaFile.episode_id)
             .where(
                 MediaFile.media_item_id == item.id,
                 MediaFile.status.in_((ItemStatus.active, ItemStatus.unmatched)),
                 MediaFile.episode_id.is_not(None),
+                MediaEpisode.season_number > 0,
                 MediaSource.status == SourceStatus.available,
                 MediaSource.share_file_id.is_not(None),
             )
@@ -725,7 +748,15 @@ async def _apply_item_catalog(session, row, job, results, settings, adapter, red
             job.media_item_id, job.mode = item.id, "upgrade"
         # Transition the reservation in the same transaction that publishes a new
         # identity, so later searches bind to the same existing-item key.
-        row.active_key = f"item:{item.id}"
+        target_active_key = f"item:{item.id}"
+        if row.active_key != target_active_key:
+            other_active = await session.scalar(select(DirectedSearchApplication.id).where(
+                DirectedSearchApplication.active_key == target_active_key,
+                DirectedSearchApplication.id != row.id,
+            ).limit(1))
+            if other_active is not None:
+                raise ApplicationDeferred("该作品已有另一条进行中的应用，稍后自动重试")
+            row.active_key = target_active_key
         apply_tmdb_details(item, details)
         replacing = job.mode == "upgrade" and job.media_item_id == item.id
         replaced_files = list((await session.scalars(select(MediaFile).where(

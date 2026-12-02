@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from internal.db.models import (
+    CopyStatus,
     ItemStatus,
     MediaFile,
     MediaItem,
@@ -17,6 +18,7 @@ from internal.db.models import (
     SourceStatus,
     TransferJob,
 )
+from internal.discovery.media_quality import video_quality_rank
 
 
 @dataclass
@@ -57,19 +59,40 @@ def media_content_key(media_file: MediaFile, item: MediaItem) -> str:
     return f"unassigned:{(media_file.filename or '').casefold()}"
 
 
-def _source_rank(media_file: MediaFile) -> tuple[int, int, int, str]:
+def _file_quality_rank(media_file: MediaFile) -> tuple[int, int, int, int, int]:
+    hints = " ".join(
+        part
+        for part in (
+            media_file.resolution or "",
+            media_file.hdr_type or "",
+            media_file.codec or "",
+        )
+        if part
+    )
+    return video_quality_rank(
+        {
+            "filename": media_file.filename or "",
+            "size": media_file.file_size,
+            "candidate_context": hints,
+        }
+    )
+
+
+def _source_rank(media_file: MediaFile) -> tuple[int, tuple[int, int, int, int, int], int, str]:
     available = [
         source
         for source in media_file.sources
         if source.status == SourceStatus.available and source.share_file_id
     ]
     priority = min((source.priority for source in available), default=10_000)
-    # Existing published files win, then the best source priority, then larger
-    # verified files, with the ID as a deterministic final tie breaker.
+    quality = _file_quality_rank(media_file)
+    # Existing published files keep their canonical ID/STRM link; among files
+    # with the same publication status, higher technical quality always wins
+    # before source priority and ID tie breakers.
     return (
         0 if media_file.logical_path else 1,
+        tuple(-value for value in quality),
         priority,
-        -int(media_file.file_size or 0),
         media_file.id,
     )
 
@@ -188,6 +211,11 @@ def _build_item_reports(
             )
             for source in primary.sources
         }
+        primary_quality = _file_quality_rank(primary)
+        min_primary_priority = min(
+            (source.priority for source in primary.sources),
+            default=10,
+        )
         for duplicate in duplicates:
             report.duplicate_file_ids.append(duplicate.id)
             report.duplicate_details.append(_file_detail(duplicate))
@@ -197,6 +225,20 @@ def _build_item_reports(
                 # it needs an explicit cleanup review after those references
                 # are migrated or expired.
                 continue
+            duplicate_quality = _file_quality_rank(duplicate)
+            duplicate_available = [
+                source
+                for source in duplicate.sources
+                if source.status == SourceStatus.available and source.share_file_id
+            ]
+            promote_duplicate = (
+                not dry_run
+                and bool(duplicate_available)
+                and duplicate_quality > primary_quality
+            )
+            promoted_source_ids: set[str] = set()
+            if promote_duplicate:
+                min_primary_priority -= 1
             for source in duplicate.sources:
                 identity = (
                     source.provider,
@@ -211,7 +253,25 @@ def _build_item_reports(
                     source.status = SourceStatus.invalid
                     continue
                 source.media_file_id = primary.id
+                if promote_duplicate and source.status == SourceStatus.available and source.share_file_id:
+                    source.priority = min_primary_priority
+                    promoted_source_ids.add(source.id)
                 primary_sources.add(identity)
+            if promote_duplicate and promoted_source_ids:
+                primary.filename = duplicate.filename or primary.filename
+                if duplicate.file_size:
+                    primary.file_size = duplicate.file_size
+                if duplicate.resolution:
+                    primary.resolution = duplicate.resolution
+                if duplicate.codec:
+                    primary.codec = duplicate.codec
+                if duplicate.hdr_type:
+                    primary.hdr_type = duplicate.hdr_type
+                primary_quality = duplicate_quality
+                for copy in primary.copies:
+                    if copy.status == CopyStatus.ready and copy.source_id not in promoted_source_ids:
+                        copy.status = CopyStatus.missing
+                        copy.cleanup_pending = True
             if not dry_run:
                 duplicate.status = ItemStatus.invalid
         reports.append(report)

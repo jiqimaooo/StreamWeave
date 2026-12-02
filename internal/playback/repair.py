@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import json
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import httpx
 
@@ -15,7 +17,7 @@ from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
 from internal.catalog.coordination import catalog_transaction
 from internal.catalog.quark_expand import episode_numbers
-from internal.common.leases import RedisLease, LeaseLost
+from internal.common.leases import RedisLease, LeaseLost, LeaseUnavailable
 from internal.common.logging import get_logger, redact_text
 from internal.db.base import get_session_factory
 from internal.db.models import (
@@ -35,8 +37,10 @@ from internal.incidents import record_incident, resolve_incident
 from internal.monitoring import add_event
 from internal.transfer.service import TransferService
 from internal.discovery.media_quality import video_quality_rank, parse_specs
+from internal.discovery.retry_policy import MAX_RESOURCE_FAILURES, resource_retry_delay
 
 logger = get_logger("playback_repair")
+MAX_REPAIR_ATTEMPTS = MAX_RESOURCE_FAILURES
 
 
 def _now():
@@ -74,19 +78,25 @@ async def enqueue_playback_repair(media_file_id: str, reason: str, *, audit_titl
                 ).with_for_update())
                 if row is None:
                     return None
-        if not created and row.status != "success":
+        if not created and row.status not in {"success", "stopped", "failed"}:
+            if not resource_only:
+                row.updated_at = now
             if not resource_only and _json_object(row.result).get("resource_only"):
                 row.phase, row.search_job_id = "current", None
+                row.attempts = 0
                 row.result = json.dumps({"audit_title": True})
                 if row.status != "running":
                     row.status, row.next_retry_at = "queued", now
-                await session.commit()
+            await session.commit()
             return row.id
         elif not created:
+            if row.status in {"stopped", "failed"} and resource_only:
+                return row.id  # A scheduled check must not restart an exhausted job.
             row.status, row.phase = "queued", "audit" if resource_only else "current"
             row.search_job_id, row.staged_file_id, row.run_owner = None, None, None
             row.attempts, row.result, row.next_retry_at = 0, json.dumps({"audit_title": audit_title, "resource_only": resource_only}), now
         row.error = redact_text(reason)[:1000]
+        row.updated_at = now
         await add_event(session, level="warning", module="playback", event_type="playback.repair_queued",
                         message="巡检发现失效资源，已安排自动补源" if resource_only else "播放失败，已安排优先修复当前集，再排查整部作品",
                         detail={"media_file_id": media_file_id, "repair_job_id": row.id})
@@ -108,25 +118,90 @@ async def queue_failed_playback(media_file_id: str, reason: str) -> None:
 
 async def next_repair_id(session, *, exclude_ids=()) -> str | None:
     return await session.scalar(select(PlaybackRepairJob.id).where(
-        PlaybackRepairJob.status != "success", PlaybackRepairJob.next_retry_at <= _now(),
+        PlaybackRepairJob.status.in_(["queued", "retry", "running"]),
+        PlaybackRepairJob.next_retry_at <= _now(),
         PlaybackRepairJob.id.notin_(exclude_ids),
     ).order_by(case((PlaybackRepairJob.phase == "current", 0), else_=1),
+               case((PlaybackRepairJob.phase == "current", PlaybackRepairJob.updated_at)).desc().nulls_last(),
                PlaybackRepairJob.created_at).limit(1))
+
+
+async def _stop_repair(session, row):
+    row.status = "stopped"
+    row.error = "自动修复已停止：连续失败达到上限，重新播放可发起新一轮。最近原因：" + (row.error or "资源仍不可用")[:800]
+    await record_incident(
+        session,
+        kind="playback_repair",
+        dedup_key=f"playback_repair:{row.media_file_id}",
+        title="播放自动修复已停止",
+        message=row.error,
+        fingerprint=f"{row.id}:{row.phase}:stopped:{row.attempts}",
+        context={
+            "media_file_id": row.media_file_id,
+            "phase": row.phase,
+            "attempts": row.attempts,
+            "status": "stopped",
+            "max_failures": MAX_RESOURCE_FAILURES,
+        },
+        action_path="/incidents",
+    )
+
+
+async def stop_exhausted_repairs(session) -> int:
+    """Retire legacy retry storms at startup, without touching owned active work."""
+    rows = (
+        await session.scalars(
+            select(PlaybackRepairJob)
+            .where(
+                PlaybackRepairJob.status == "retry",
+                PlaybackRepairJob.attempts >= MAX_RESOURCE_FAILURES,
+            )
+            .with_for_update(skip_locked=True)
+        )
+    ).all()
+    for row in rows:
+        row.run_owner = None
+        await _stop_repair(session, row)
+    return len(rows)
 
 
 async def _verify_playback_response(settings, media_file_id):
     """Confirm the repaired entry returns video through the actual API route."""
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-        async with client.stream("GET", settings.public_api_base.rstrip("/") + "/api/v1/play/" + media_file_id,
-                                 params={"token": settings.play_token}, headers={"Range": "bytes=0-4095"}) as response:
-            if response.status_code not in {200, 206}:
-                raise RuntimeError(f"视频副本已验证，但播放接口仍返回 HTTP {response.status_code}，继续排查")
-            received = 0
-            async for chunk in response.aiter_bytes():
-                received += len(chunk)
-                if received >= 1024:
-                    return
-            raise RuntimeError("播放接口没有返回足够的视频数据，继续排查")
+    bases = [settings.public_api_base.rstrip("/")]
+    parsed = urlparse(bases[0])
+    if parsed.hostname in {"localhost", "127.0.0.1"}:
+        bases.append("http://streamweave-api:8080")
+    follow_redirects = settings.playback_mode != "redirect"
+    last_connect_error: Exception | None = None
+    for index, base in enumerate(bases):
+        try:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=follow_redirects) as client:
+                async with client.stream(
+                    "GET",
+                    base + "/api/v1/play/" + media_file_id,
+                    params={"token": settings.play_token},
+                    headers={"Range": "bytes=0-4095"},
+                ) as response:
+                    if not follow_redirects and response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location") or ""
+                        if urlparse(location).scheme in {"http", "https"}:
+                            return
+                        raise RuntimeError("播放接口返回了无效的重定向地址，继续排查")
+                    if response.status_code not in {200, 206}:
+                        raise RuntimeError(f"视频副本已验证，但播放接口仍返回 HTTP {response.status_code}，继续排查")
+                    received = 0
+                    async for chunk in response.aiter_bytes():
+                        received += len(chunk)
+                        if received >= 1024:
+                            return
+                    raise RuntimeError("播放接口没有返回足够的视频数据，继续排查")
+        except httpx.ConnectError as exc:
+            last_connect_error = exc
+            if index + 1 < len(bases):
+                continue
+            raise
+    if last_connect_error is not None:
+        raise last_connect_error
 
 
 async def _checkpoint(session, row, lease):
@@ -183,8 +258,14 @@ def _video_for(result, episode):
     return {**value, "file_name": value.get("filename")} if value else None
 
 
+def _tmdb_kind_for(item, episode):
+    if episode is not None or item.media_type in {MediaType.tv, MediaType.anime}:
+        return "tv"
+    return tmdb_media_type(item.media_type)
+
+
 def _matches(item, details, context, video, episode):
-    if item.media_type in {MediaType.tv, MediaType.anime}:
+    if item.media_type in {MediaType.tv, MediaType.anime} or episode is not None:
         return episode is not None and series_video_matches(
             details, fallback_title=item.title, fallback_year=item.year,
             candidate_context=context, video=video, season=episode.season_number,
@@ -199,13 +280,16 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
     service = TransferService(session, redis=redis, settings=settings)
     identity = (item.tmdb_id, item.media_type, item.year)
     episode = await session.get(MediaEpisode, file.episode_id) if file.episode_id else None
-    details = await TMDBClient(settings).details(tmdb_media_type(item.media_type), item.tmdb_id)
+    details = await TMDBClient(settings).details(_tmdb_kind_for(item, episode), item.tmdb_id)
     existing = await service.get_ready_copy(file.id, verify=True)
     existing_context = await session.scalar(select(SearchIndexEntry.raw_title).join(
         MediaSource, MediaSource.share_url == SearchIndexEntry.share_url,
     ).where(MediaSource.id == existing.source_id)) if existing else None
+    existing_video = {"file_name": file.filename}
+    if episode is not None:
+        existing_video["relative_path"] = f"Season {episode.season_number}/{file.filename}"
     if existing and _matches(item, details, existing_context or item.title,
-                             {"file_name": file.filename}, episode):
+                             existing_video, episode):
         validation = await service.adapter.validate_personal_file(None, existing.quark_file_id, filename=file.filename)
         if validation.status == "valid":
             await service.adapter.get_playback_url(None, existing.quark_file_id)
@@ -231,6 +315,7 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
         rejected = set((await session.scalars(select(ResourceRejection.share_url).where(
             ResourceRejection.media_type == item.media_type, ResourceRejection.tmdb_id == item.tmdb_id,
         ))).all())
+        rejected.update(state.get("failed_repair_urls") or [])
         selected = next(((result, video) for result in results
                          if result.share_url not in rejected
                          and (video := _video_for(result, episode))
@@ -253,6 +338,7 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
             await store_candidates(session, [SearchCandidate(title=result.candidate_title, share_url=result.share_url)])
             row.staged_file_id = staged.id
             state["staged_tmdb_id"] = item.tmdb_id
+            state["staged_share_url"] = result.share_url
             row.result = json.dumps(state, ensure_ascii=False)
             await lease.assert_owned()
         await _checkpoint(session, row, lease)
@@ -262,11 +348,24 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
             MediaSource.media_file_id == staged.id, MediaSource.status == SourceStatus.available,
         ).limit(1))
         if not available:
+            if state.get("staged_share_url"):
+                failed_urls = list(dict.fromkeys([*(state.get("failed_repair_urls") or []), state["staged_share_url"]]))
+                state["failed_repair_urls"] = failed_urls[-20:]
+                row.result = json.dumps(state, ensure_ascii=False)
             row.staged_file_id, row.search_job_id = None, None
             await _checkpoint(session, row, lease)
         raise RuntimeError("当前集转存未完成：" + redact_text(error or "未知原因"))
     validation = await service.adapter.validate_personal_file(None, copy.quark_file_id, filename=staged.filename)
     if validation.status != "valid":
+        if validation.status == "invalid" or row.attempts >= 2:
+            copy.status = CopyStatus.missing
+            copy.cleanup_pending = True
+            if state.get("staged_share_url"):
+                failed_urls = list(dict.fromkeys([*(state.get("failed_repair_urls") or []), state["staged_share_url"]]))
+                state["failed_repair_urls"] = failed_urls[-20:]
+                row.result = json.dumps(state, ensure_ascii=False)
+            row.staged_file_id, row.search_job_id = None, None
+            await _checkpoint(session, row, lease)
         raise RuntimeError("新资源尚未通过视频容器验证，保留原入口：" + redact_text(validation.message or "未知原因"))
     new_source = await session.get(MediaSource, copy.source_id)
     await session.commit()
@@ -288,6 +387,7 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
                 source.status = SourceStatus.invalid
             for old_copy in old_copies:
                 old_copy.status = CopyStatus.missing
+                old_copy.cleanup_pending = True
             await lease.assert_owned()
             await session.flush()  # Release the one-ready-copy constraint before moving the replacement.
             file.filename, file.file_size = staged.filename, staged.file_size
@@ -297,6 +397,7 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
             new_source.media_file_id = file.id
             copy.media_file_id, copy.fingerprint = file.id, file.id
             await session.execute(update(TransferJob).where(TransferJob.media_file_id == staged.id).values(media_file_id=file.id))
+            await session.delete(staged)
             row.staged_file_id = None
             await lease.assert_owned()
         if redis is not None:
@@ -318,10 +419,11 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
 
 async def _audit_title(session, row, file, item, settings, lease):
     """Check each share once, then attach verified alternatives to affected episodes."""
-    details = await TMDBClient(settings).details(tmdb_media_type(item.media_type), item.tmdb_id)
     files = list((await session.scalars(select(MediaFile).where(
         MediaFile.media_item_id == item.id, MediaFile.status == ItemStatus.active,
     ).options(selectinload(MediaFile.sources), selectinload(MediaFile.episode)))).all())
+    sample_episode = next((entry.episode for entry in files if entry.episode is not None), None)
+    details = await TMDBClient(settings).details(_tmdb_kind_for(item, sample_episode), item.tmdb_id)
     urls = {source.share_url for entry in files for source in entry.sources
             if source.status == SourceStatus.available and source.provider == "quark" and source.share_url}
     adapter_sources = {source.share_url: Source(share_url=source.share_url, share_id=source.share_id,
@@ -428,13 +530,14 @@ async def process_playback_repair(job_id, settings, redis):
     try:
         async with lease.keepalive(), get_session_factory()() as session:
             row = await session.get(PlaybackRepairJob, job_id)
-            if row is None or row.status == "success" or _utc(row.next_retry_at) > _now():
+            if row is None or row.status not in {"queued", "retry", "running"} or _utc(row.next_retry_at) > _now():
                 return
+            exhausted = row.attempts >= MAX_RESOURCE_FAILURES
             await lease.assert_owned()
             claimed = await session.execute(update(PlaybackRepairJob).where(
                 PlaybackRepairJob.id == row.id, PlaybackRepairJob.run_owner == row.run_owner,
                 PlaybackRepairJob.status == row.status, PlaybackRepairJob.next_retry_at <= _now(),
-            ).values(run_owner=lease.token, status="running", attempts=PlaybackRepairJob.attempts + 1,
+            ).values(run_owner=lease.token, status="running", attempts=PlaybackRepairJob.attempts + (0 if exhausted else 1),
                      next_retry_at=_now() + timedelta(minutes=5)).execution_options(synchronize_session=False))
             if claimed.rowcount != 1:
                 await session.rollback()
@@ -443,14 +546,32 @@ async def process_playback_repair(job_id, settings, redis):
             await session.refresh(row)
             result = _json_object(row.result)
             try:
+                if exhausted:
+                    await _stop_repair(session, row)
+                    await _checkpoint(session, row, lease)
+                    return
                 file = await session.get(MediaFile, row.media_file_id)
                 item = await session.get(MediaItem, file.media_item_id) if file else None
                 if file is None or item is None or not item.tmdb_id or file.status != ItemStatus.active:
-                    raise RuntimeError("媒体身份缺失或入口已停用，等待人工核对")
+                    row.status = "stopped"
+                    row.error = "媒体身份缺失或入口已停用，等待人工核对"
+                    await record_incident(
+                        session,
+                        kind="playback_repair",
+                        dedup_key=f"playback_repair:{row.media_file_id}",
+                        title="播放自动修复已停止（需人工核对）",
+                        message=row.error,
+                        fingerprint=f"{row.id}:terminal:{row.error}",
+                        context={"media_file_id": row.media_file_id, "phase": row.phase, "attempts": row.attempts, "status": "stopped"},
+                        action_path="/incidents",
+                    )
+                    await _checkpoint(session, row, lease)
+                    return
                 if row.phase == "current":
                     result.update(await _repair_current(session, row, file, item, settings, redis, lease))
                     await _verify_playback_response(settings, file.id)
                     row.phase, row.search_job_id = "audit" if result.get("audit_title", True) else "done", None
+                    row.attempts = 0  # A productive phase gives the following audit its own budget.
                     row.status, row.error, row.next_retry_at = "queued" if row.phase == "audit" else "success", None, _now()
                     await add_event(session, level="info", module="playback", event_type="playback.current_repaired",
                                     message="当前播放入口已修复" + ("，开始排查整部作品" if row.phase == "audit" else ""),
@@ -484,15 +605,29 @@ async def process_playback_repair(job_id, settings, redis):
                     row.status, row.next_retry_at = "queued", _now()
                     await _checkpoint(session, row, lease)
                     return
-                row.status, row.error = "retry", redact_text(str(exc))[:1000] or type(exc).__name__
-                row.next_retry_at = _now() + timedelta(seconds=min(900, 30 * 2 ** min(row.attempts, 5)))
-                await record_incident(session, kind="playback_repair", dedup_key=f"playback_repair:{row.media_file_id}",
-                                      title="播放自动修复等待重试", message=row.error,
-                                      fingerprint=f"{row.id}:{row.phase}:{row.error}",
-                                      context={"media_file_id": row.media_file_id, "phase": row.phase,
-                                               "attempts": row.attempts, "next_retry_at": row.next_retry_at.isoformat()},
-                                      action_path="/incidents")
+                row.error = redact_text(str(exc))[:1000] or type(exc).__name__
+                if row.attempts >= MAX_RESOURCE_FAILURES:
+                    await _stop_repair(session, row)
+                else:
+                    row.status = "retry"
+                    row.next_retry_at = _now() + resource_retry_delay(row.attempts)
+                    await record_incident(
+                        session,
+                        kind="playback_repair",
+                        dedup_key=f"playback_repair:{row.media_file_id}",
+                        title="播放自动修复等待重试",
+                        message=row.error,
+                        fingerprint=f"{row.id}:{row.phase}:{row.attempts}:{row.error}",
+                        context={
+                            "media_file_id": row.media_file_id,
+                            "phase": row.phase,
+                            "attempts": row.attempts,
+                            "next_retry_at": row.next_retry_at.isoformat(),
+                        },
+                        action_path="/incidents",
+                    )
                 await _checkpoint(session, row, lease)
                 logger.warning("Playback repair deferred id=%s phase=%s reason=%s", row.id, row.phase, row.error)
     finally:
-        await lease.release()
+        with suppress(LeaseUnavailable):
+            await lease.release()

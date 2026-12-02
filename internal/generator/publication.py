@@ -3,9 +3,9 @@
 import asyncio
 import fcntl
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
-from internal.common.leases import RedisLease
+from internal.common.leases import LeaseUnavailable, RedisLease
 from internal.common.redis import get_redis_client
 
 
@@ -35,7 +35,8 @@ async def publication_lease(settings):
             finally:
                 os.close(fd)
     finally:
-        await lease.release()
+        with suppress(LeaseUnavailable):
+            await lease.release()
 
 
 async def publication_io(function, *args, **kwargs):

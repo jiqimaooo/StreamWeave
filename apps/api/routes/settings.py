@@ -46,11 +46,13 @@ GROUPS = {
 
 class SettingsPatch(BaseModel):
     values: dict[str, Any]
+    clear_keys: list[str] = []
 
 
 class ValidateRequest(BaseModel):
     target: Literal["quark", "tmdb", "emby", "openlist"]
     values: dict[str, Any] = {}
+    clear_keys: list[str] = []
 
 
 
@@ -79,6 +81,7 @@ async def get_group_secrets(
     if keys is None:
         raise HTTPException(status_code=404, detail="配置分组不存在")
     secret_keys = [key for key in keys if key in SECRET_KEYS]
+    effective = await get_effective_settings(db)
     rows = (
         await db.execute(
             select(SystemSetting).where(
@@ -87,20 +90,39 @@ async def get_group_secrets(
             )
         )
     ).scalars().all()
-    stored = {row.key: decrypt_secret(row.value or "") for row in rows}
+    stored: dict[str, str] = {}
+    for row in rows:
+        if not row.value:
+            stored[row.key] = ""
+            continue
+        try:
+            stored[row.key] = decrypt_secret(row.value)
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to decrypt secret setting key=%s during reveal", row.key)
+            stored[row.key] = ""
     response.headers["Cache-Control"] = "no-store, private"
     response.headers["Pragma"] = "no-cache"
-    return {"values": {key: stored.get(key, "") for key in secret_keys}}
+    return {
+        "values": {
+            key: stored[key] if key in stored else str(getattr(effective, key, "") or "")
+            for key in secret_keys
+        }
+    }
 
 
 @router.patch("")
 async def update_settings(payload: SettingsPatch, db: DbSession, admin: CurrentAdmin):
-    unknown = set(payload.values) - EDITABLE_KEYS
+    clear_set = set(payload.clear_keys)
+    unknown = (set(payload.values) | clear_set) - EDITABLE_KEYS
     if unknown:
         raise HTTPException(status_code=422, detail=f"不可修改的配置项: {', '.join(sorted(unknown))}")
     base = await get_effective_settings(db)
     candidate = base.model_dump()
+    for key in clear_set:
+        candidate[key] = ""
     for key, value in payload.values.items():
+        if key in clear_set:
+            continue
         if key in SECRET_KEYS and (value is None or value == ""):
             continue
         candidate[key] = value
@@ -108,7 +130,16 @@ async def update_settings(payload: SettingsPatch, db: DbSession, admin: CurrentA
         validated = type(base).model_validate(candidate)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    for key in clear_set:
+        row = await db.get(SystemSetting, key)
+        if row is None:
+            row = SystemSetting(key=key)
+            db.add(row)
+        row.is_secret = key in SECRET_KEYS
+        row.value = ""
     for key, raw in payload.values.items():
+        if key in clear_set:
+            continue
         if key in SECRET_KEYS and (raw is None or raw == ""):
             continue
         value = str(getattr(validated, key))
@@ -118,7 +149,7 @@ async def update_settings(payload: SettingsPatch, db: DbSession, admin: CurrentA
             db.add(row)
         row.is_secret = key in SECRET_KEYS
         row.value = encrypt_secret(value) if row.is_secret else value
-    changed = sorted(payload.values)
+    changed = sorted(set(payload.values) | clear_set)
     await add_event(
         db, level="info", module="settings", event_type="settings.updated",
         message=f"更新了 {len(changed)} 项系统配置", detail={"keys": changed},
@@ -131,7 +162,12 @@ async def update_settings(payload: SettingsPatch, db: DbSession, admin: CurrentA
 async def validate_settings(payload: ValidateRequest, db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
     candidate = settings.model_dump()
+    clear_set = set(payload.clear_keys) & EDITABLE_KEYS
+    for key in clear_set:
+        candidate[key] = ""
     for key, value in payload.values.items():
+        if key in clear_set:
+            continue
         if key in EDITABLE_KEYS and value not in (None, ""):
             candidate[key] = value
     try:
@@ -140,8 +176,19 @@ async def validate_settings(payload: ValidateRequest, db: DbSession, admin: Curr
             result = await EmbyClient(candidate_settings).test_connection()
             return {"ok": result.ok, "message": result.message}
         if payload.target == "openlist":
-            result = await OpenListClient(candidate_settings).ping()
-            return {"ok": result.ok, "message": result.message}
+            openlist = OpenListClient(candidate_settings)
+            result = await openlist.ping()
+            if not result.ok:
+                return {"ok": False, "message": result.message}
+            if candidate_settings.openlist_username and candidate_settings.openlist_password:
+                token = await openlist.login()
+                if not token:
+                    return {
+                        "ok": False,
+                        "message": "OpenList 服务可达，但管理员用户名或密码验证失败",
+                    }
+                return {"ok": True, "message": "OpenList 服务与管理员凭据验证正常"}
+            return {"ok": True, "message": f"OpenList 服务可达（{result.message}，未填写管理员密码，未校验登录）"}
         if payload.target == "quark":
             adapter = DirectQuarkAdapter(candidate_settings)
             try:
@@ -162,7 +209,16 @@ async def validate_settings(payload: ValidateRequest, db: DbSession, admin: Curr
                             "暂无已转存文件，未验证播放授权"
                         ),
                     }
-                play = await adapter.get_playback_url(None, copy.quark_file_id)
+                try:
+                    play = await adapter.get_playback_url(None, copy.quark_file_id)
+                except FileNotFoundError:
+                    return {
+                        "ok": True,
+                        "message": (
+                            f"账号连接正常：{info.nickname or '夸克账号'}；"
+                            "历史缓存副本不在当前账号网盘中，播放时会自动重新转存"
+                        ),
+                    }
                 headers = {**play.headers, "Range": "bytes=0-0"}
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(20, connect=10),
@@ -190,14 +246,17 @@ async def validate_settings(payload: ValidateRequest, db: DbSession, admin: Curr
         client = TMDBClient(candidate_settings)
         if not client.configured:
             return {"ok": False, "message": "TMDB 令牌未配置"}
+        try:
+            await client.trending("movie", pages=1)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "message": f"TMDB 凭据验证失败：{exc}"}
         if candidate_settings.trending_source == "douban":
             douban = DoubanClient(candidate_settings)
             movies = await douban.hot("movie", limit=1)
             shows = await douban.hot("tv", limit=1)
             if not movies or not shows:
-                return {"ok": False, "message": "豆瓣热门榜单未返回数据"}
-            return {"ok": True, "message": "豆瓣榜单与 TMDB 映射服务正常"}
-        await client.trending("movie", pages=1)
+                return {"ok": False, "message": "TMDB 连接正常，但豆瓣热门榜单未返回数据"}
+            return {"ok": True, "message": "豆瓣榜单与 TMDB 凭据验证正常"}
         return {"ok": True, "message": "TMDB 连接正常"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": str(exc)}

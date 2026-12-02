@@ -158,37 +158,48 @@ export default function DashboardPage() {
     },
   });
 
-  if (dashboard.isLoading) return <LoadingState label="正在读取资源库…" />;
-  if (dashboard.error || !dashboard.data) return <Alert tone="danger">{(dashboard.error as Error)?.message || "加载失败"}</Alert>;
   const data = dashboard.data;
-  const visible = data.categories.filter((category) => category.count > 0);
+  const visible = data ? data.categories.filter((category) => category.count > 0) : [];
 
   return (
     <div>
       <PageHeader
         title="仪表盘"
-        action={<HealthIndicator data={data} />}
+        action={data ? <HealthIndicator data={data} /> : undefined}
         desc="资源库概览与后台任务进度"
       />
 
-      <section aria-label="资源库概览" className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
-        <Stat
-          label="资源分类"
-          value={`${data.category_count} 类`}
-          icon={<LayersIcon className="size-4" />}
-          hint="已建立目录的分类数量"
-        />
-        <Stat
-          label="STRM 文件"
-          value={data.strm_count.toLocaleString()}
-          icon={<FilmIcon className="size-4" />}
-          hint={data.media_library.path}
-          tone="info"
-        />
-        {visible.map((category) => (
-          <Stat key={category.key} label={category.label} value={`${category.count.toLocaleString()} 部`} />
-        ))}
-      </section>
+      {dashboard.isLoading ? (
+        <div className="mb-8"><LoadingState label="正在读取资源库…" /></div>
+      ) : dashboard.error || !data ? (
+        <div className="mb-8">
+          <Alert tone="danger">
+            资源库概览读取失败：{(dashboard.error as Error)?.message || "加载失败"}
+          </Alert>
+          <Button variant="secondary" size="sm" className="mt-3" onClick={() => dashboard.refetch()}>
+            重新加载概览
+          </Button>
+        </div>
+      ) : (
+        <section aria-label="资源库概览" className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
+          <Stat
+            label="资源分类"
+            value={`${data.category_count} 类`}
+            icon={<LayersIcon className="size-4" />}
+            hint="已建立目录的分类数量"
+          />
+          <Stat
+            label="STRM 文件"
+            value={data.strm_count.toLocaleString()}
+            icon={<FilmIcon className="size-4" />}
+            hint={data.media_library.path}
+            tone="info"
+          />
+          {visible.map((category) => (
+            <Stat key={category.key} label={category.label} value={`${category.count.toLocaleString()} 部`} />
+          ))}
+        </section>
+      )}
 
       <section aria-labelledby="scheduled-tasks-title">
         <SectionHeader
@@ -605,7 +616,7 @@ function TaskCard({ task }: { task: Task }) {
         </Button>
         <div className="flex items-center gap-2">
           {previewReady && !active && (
-            <Button variant="danger" size="sm" disabled={confirmCleanup.isPending} onClick={() => setConfirmingCleanup(true)}>
+            <Button variant="danger" size="sm" disabled={confirmCleanup.isPending} onClick={() => { confirmCleanup.reset(); setConfirmingCleanup(true); }}>
               <TrashIcon className="size-3.5" />
               确认删除
             </Button>
@@ -633,7 +644,7 @@ function TaskCard({ task }: { task: Task }) {
           bytes={cleanupResult.estimated_release_bytes}
           pending={confirmCleanup.isPending}
           error={confirmCleanup.error as Error | null}
-          onClose={() => setConfirmingCleanup(false)}
+          onClose={() => { if (!confirmCleanup.isPending) setConfirmingCleanup(false); }}
           onConfirm={() => confirmCleanup.mutate(cleanupResult.preview_token!, {
             onSuccess: () => setConfirmingCleanup(false),
           })}
@@ -675,14 +686,21 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
   const save = useMutation({
     mutationFn: async () => {
       if (task.key === "quark_cache_cleanup") {
-        await api("/api/v1/tasks/quark_cache_cleanup/cache-cleanup/config", {
-          method: "PATCH",
-          body: JSON.stringify({
-            mode: cleanupMode,
-            retention_hours: retentionHours,
-            playback_grace_hours: graceHours,
-          }),
-        });
+        const previous = task.cache_cleanup?.config;
+        const cleanupChanged = !previous
+          || previous.mode !== cleanupMode
+          || previous.retention_hours !== retentionHours
+          || previous.playback_grace_hours !== graceHours;
+        if (cleanupChanged) {
+          await api("/api/v1/tasks/quark_cache_cleanup/cache-cleanup/config", {
+            method: "PATCH",
+            body: JSON.stringify({
+              mode: cleanupMode,
+              retention_hours: retentionHours,
+              playback_grace_hours: graceHours,
+            }),
+          });
+        }
       }
       return api(`/api/v1/tasks/${task.key}/schedule`, {
         method: "PATCH",

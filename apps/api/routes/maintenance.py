@@ -80,6 +80,7 @@ async def scan_resource_match_audit(db: DbSession, admin: CurrentAdmin):
         raise HTTPException(status_code=409, detail="审计正在运行")
     state.result_detail = None
     state.last_error = None
+    state.run_payload = None
     state.completed = 0
     state.total = 0
     state.success_count = 0
@@ -150,6 +151,7 @@ async def stop_resource_match_audit(db: DbSession, admin: CurrentAdmin):
     state = await _state(db)
     state.run_requested = False
     state.retry_requested = False
+    state.run_payload = None
     if state.status == "running":
         state.cancel_requested = True
         state.phase = "正在停止"

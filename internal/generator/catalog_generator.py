@@ -65,6 +65,7 @@ from internal.metadata.nfo import (
 logger = get_logger(__name__)
 DOUBAN_HOT_MOVIE_ROOT = "豆瓣热门电影"
 DOUBAN_HOT_TV_ROOT = "豆瓣热门剧集"
+DOUBAN_HOT_VARIETY_ROOT = "豆瓣热门综艺"
 DOUBAN_TOP250_ROOT = "豆瓣电影Top250"
 NON_MEDIA_TITLE_RE = re.compile(
     r"(?:图书|电子书|书籍|教程|课程|考研|办公|插件|软件|安卓游戏|"
@@ -104,6 +105,16 @@ class PublishPathConflict(RuntimeError):
 
 def is_short_drama(item: MediaItem) -> bool:
     return False  # 短剧已禁用
+
+
+def is_variety(item: MediaItem) -> bool:
+    if item.media_type != MediaType.tv:
+        return False
+    try:
+        metadata = json.loads(item.extra_meta or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(metadata, dict) and metadata.get("content_kind") == "variety"
 
 
 def is_publishable_media(item: MediaItem) -> bool:
@@ -181,15 +192,17 @@ class CatalogGenerator:
         token = self.settings.play_token
         return f"{base}/api/v1/play/{media_file_id}?token={token}"
 
-    def _write_strm(self, path: Path, media_file_id: str) -> None:
+    def _write_strm(self, path: Path, media_file_id: str) -> bool:
         content = self._play_url(media_file_id) + "\n"
         if not re.fullmatch(r"[A-Za-z0-9_-]+", media_file_id):
             raise ValueError(f"Unsafe media file id: {media_file_id}")
         canonical = self.link_root / f"{media_file_id}.strm"
         # Older runs could leave a canonical entry as a broken/self-referencing
         # symlink. Canonical entries must always be regular files.
+        changed = False
         if canonical.is_symlink():
             canonical.unlink()
+            changed = True
         try:
             canonical_is_current = (
                 canonical.is_file()
@@ -199,16 +212,18 @@ class CatalogGenerator:
             canonical_is_current = False
         if not canonical_is_current:
             atomic_write_text(canonical, content)
+            changed = True
 
         path.parent.mkdir(parents=True, exist_ok=True)
         relative_target = os.path.relpath(canonical, start=path.parent)
         if path.is_symlink() and os.readlink(path) == relative_target:
-            return
+            return changed
         if path.is_symlink() or path.exists():
             path.unlink()
         # Relative links remain valid when the library is bind-mounted into
         # OpenList or Emby under a different container path.
         path.symlink_to(relative_target)
+        return True
 
     @staticmethod
     def _credit_views(credits: list[MediaCredit]) -> list[CreditView]:
@@ -319,7 +334,9 @@ class CatalogGenerator:
             "电影"
             if item.media_type == MediaType.movie
             else media_type_root(
-                "short_drama" if is_short_drama(item) else item.media_type.value
+                "variety"
+                if is_variety(item)
+                else ("short_drama" if is_short_drama(item) else item.media_type.value)
             )
         )
         parent = Path("STRM") / root_name
@@ -417,9 +434,11 @@ class CatalogGenerator:
         for sub in (
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_HOT_VARIETY_ROOT,
             DOUBAN_TOP250_ROOT,
             "电影",
             "电视剧",
+            "综艺",
             "短剧",
             "动漫",
             "纪录片",
@@ -497,19 +516,48 @@ class CatalogGenerator:
                 continue
             if rank > 0 and target.matched_media_item_id:
                 douban_top250_items[target.matched_media_item_id] = rank
+        douban_variety_items: dict[str, int] = {}
+        variety_targets = (
+            await self.session.execute(
+                select(CatalogTarget).where(
+                    CatalogTarget.collection_ranks.contains('"douban_variety":'),
+                    CatalogTarget.status == CatalogTargetStatus.matched,
+                    CatalogTarget.matched_media_item_id.is_not(None),
+                )
+            )
+        ).scalars()
+        for target in variety_targets:
+            try:
+                ranks = json.loads(target.collection_ranks or "{}")
+                rank = int(ranks.get("douban_variety") or 0)
+            except (TypeError, ValueError):
+                continue
+            if rank > 0 and target.matched_media_item_id:
+                douban_variety_items[target.matched_media_item_id] = rank
         expected_dirs: set[Path] = set()
         expected_files: set[Path] = set()
         processed_items: dict[str, MediaItem] = {}
         expected_files_by_item: dict[str, set[Path]] = {}
         if preserve_item_ids:
             owners = {row.id for item in rows if item.id in preserve_item_ids for row in item.files}
-            for path in self.strm_root.rglob("*.strm"):
-                if self._strm_media_file_id(path) not in owners:
-                    continue
-                entry = self._published_entry_root(path)
-                if entry is not None:
-                    expected_files.update(p for p in entry.rglob("*") if p.is_file() or p.is_symlink())
-                    expected_dirs.update((entry, *entry.parents))
+
+            def _scan_preserved() -> tuple[set[Path], set[Path]]:
+                kept_files: set[Path] = set()
+                kept_dirs: set[Path] = set()
+                if not self.strm_root.exists():
+                    return kept_files, kept_dirs
+                for path in self.strm_root.rglob("*.strm"):
+                    if self._strm_media_file_id(path) not in owners:
+                        continue
+                    entry = self._published_entry_root(path)
+                    if entry is not None:
+                        kept_files.update(p for p in entry.rglob("*") if p.is_file() or p.is_symlink())
+                        kept_dirs.update((entry, *entry.parents))
+                return kept_files, kept_dirs
+
+            preserved_files, preserved_dirs = await publication_io(_scan_preserved)
+            expected_files.update(preserved_files)
+            expected_dirs.update(preserved_dirs)
 
         image_client = httpx.AsyncClient(
             timeout=20,
@@ -597,11 +645,14 @@ class CatalogGenerator:
                             expected_files.update(hot_files)
                             item_files.update(hot_files)
                         if item.id in douban_top250_items:
+                            top_rank = douban_top250_items[item.id]
                             top_dirs, top_files = await publication_io(self._mirror_hot_paths,
                                 files,
                                 self.strm_root / "电影",
                                 self.strm_root / DOUBAN_TOP250_ROOT,
-                                douban_top250_items[item.id],
+                                top_rank,
+                                prefix_strm=f"Top {top_rank:03d}. ",
+                                title_prefix=f"Top {top_rank}. ",
                             )
                             expected_dirs.update(top_dirs)
                             expected_files.update(top_files)
@@ -617,6 +668,7 @@ class CatalogGenerator:
                             if (
                                 item.id in douban_hot_items
                                 or item.id in douban_top250_items
+                                or item.id in douban_variety_items
                             )
                             else "w780"
                         )
@@ -635,6 +687,7 @@ class CatalogGenerator:
                             item.id in douban_hot_items
                             and item.media_type == MediaType.tv
                             and not is_short_drama(item)
+                            and not is_variety(item)
                         ):
                             hot_dirs, hot_files = await publication_io(self._mirror_hot_paths,
                                 files,
@@ -645,11 +698,24 @@ class CatalogGenerator:
                             expected_dirs.update(hot_dirs)
                             expected_files.update(hot_files)
                             item_files.update(hot_files)
+                        if (
+                            item.id in douban_variety_items
+                            and is_variety(item)
+                        ):
+                            variety_dirs, variety_files = await publication_io(self._mirror_hot_paths,
+                                files,
+                                self.strm_root / "综艺",
+                                self.strm_root / DOUBAN_HOT_VARIETY_ROOT,
+                                douban_variety_items[item.id],
+                            )
+                            expected_dirs.update(variety_dirs)
+                            expected_files.update(variety_files)
+                            item_files.update(variety_files)
                         result.shows += 1
                     processed_items[item.id] = item
                     expected_files_by_item[item.id] = item_files
                     self.failures.resolve("generate", f"media_item:{item.id}")
-                    await resolve_incident(self.session, f"directory:{item.id}")
+                    await resolve_incident(self.session, f"directory:{item.id}", reset_fingerprint=True)
                 except Exception as exc:  # noqa: BLE001
                     if isinstance(exc, PublishPathConflict):
                         processed_items[item.id] = item
@@ -750,6 +816,7 @@ class CatalogGenerator:
         for hot_name in (
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_HOT_VARIETY_ROOT,
             DOUBAN_TOP250_ROOT,
         ):
             hot_root = self.strm_root / hot_name
@@ -809,7 +876,11 @@ class CatalogGenerator:
                 key=lambda candidate: len(candidate.parts),
                 reverse=True,
             ):
-                if path.suffix.lower() == ".nfo" or (not preserve_artwork and LOCAL_ARTWORK_RE.fullmatch(path.name)):
+                if (
+                    path.suffix.lower() == ".nfo"
+                    or path.is_symlink()
+                    or (not preserve_artwork and LOCAL_ARTWORK_RE.fullmatch(path.name))
+                ):
                     path.unlink(missing_ok=True)
                     removed += 1
             for directory in sorted(
@@ -940,10 +1011,11 @@ class CatalogGenerator:
         if category in {
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_HOT_VARIETY_ROOT,
             DOUBAN_TOP250_ROOT,
         }:
             return self.strm_root / category / parts[1]
-        if category not in {"电影", "电视剧", "短剧", "动漫", "纪录片"}:
+        if category not in {"电影", "电视剧", "综艺", "短剧", "动漫", "纪录片"}:
             return None
         if parts[1] in KNOWN_REGIONS or (
             category == "动漫" and parts[1] in {"新番", "经典"}
@@ -978,6 +1050,7 @@ class CatalogGenerator:
         for name in (
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_HOT_VARIETY_ROOT,
             DOUBAN_TOP250_ROOT,
         ):
             root = self.strm_root / name
@@ -998,12 +1071,49 @@ class CatalogGenerator:
                     pass
         return removed
 
+    @staticmethod
+    def _render_ranked_nfo(
+        source: Path,
+        rank: int,
+        *,
+        title_prefix: str | None = None,
+    ) -> str | None:
+        try:
+            raw = source.read_text(encoding="utf-8")
+            root = ET.fromstring(raw)
+        except (OSError, ET.ParseError):
+            return None
+        if title_prefix:
+            title_node = root.find("title")
+            if title_node is not None:
+                orig_title = (title_node.text or "").strip()
+                if orig_title and not orig_title.startswith(title_prefix):
+                    title_node.text = f"{title_prefix}{orig_title}"
+        sort_value = f"Top {rank:03d}" if title_prefix else f"{rank:03d}"
+        sort_node = root.find("sorttitle")
+        if sort_node is None:
+            sort_node = ET.Element("sorttitle")
+            title_node = root.find("title")
+            if title_node is not None:
+                idx = list(root).index(title_node) + 1
+                root.insert(idx, sort_node)
+            else:
+                root.insert(0, sort_node)
+        sort_node.text = sort_value
+        ET.indent(root, space="  ")
+        return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(
+            root, encoding="unicode"
+        )
+
     def _mirror_hot_paths(
         self,
         paths: list[Path],
         source_root: Path,
         hot_root: Path,
         rank: int | None,
+        *,
+        prefix_strm: str | None = None,
+        title_prefix: str | None = None,
     ) -> tuple[set[Path], set[Path]]:
         """Publish the current Douban chart as links without copying media."""
         directories: set[Path] = {hot_root}
@@ -1017,6 +1127,8 @@ class CatalogGenerator:
                     f"{rank:03d}. {relative.parts[0]}",
                     *relative.parts[1:],
                 )
+            if prefix_strm and source.suffix.lower() == ".strm":
+                relative = relative.with_name(f"{prefix_strm}{relative.name}")
             # Validate the parent without resolving the final alias itself.
             # Resolving an existing symlink here would turn ``alias`` into its
             # regular-library target and the parent walk below would never
@@ -1028,6 +1140,31 @@ class CatalogGenerator:
                 raise ValueError(f"Hot alias escapes hot root: {alias_path}")
             alias = alias_parent / alias_path.name
             alias.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                rank
+                and source.name in {"movie.nfo", "tvshow.nfo"}
+                and source.is_file()
+            ):
+                rendered = self._render_ranked_nfo(
+                    source, rank, title_prefix=title_prefix
+                )
+                if rendered is not None:
+                    if alias.is_symlink():
+                        alias.unlink()
+                    try:
+                        current_text = alias.read_text(encoding="utf-8") if alias.is_file() else None
+                    except OSError:
+                        current_text = None
+                    if current_text != rendered:
+                        atomic_write_text(alias, rendered)
+                    files.add(alias)
+                    parent = alias.parent
+                    while True:
+                        directories.add(parent)
+                        if parent == hot_root_resolved:
+                            break
+                        parent = parent.parent
+                    continue
             relative_target = os.path.relpath(source.resolve(), start=alias.parent)
             if not (alias.is_symlink() and os.readlink(alias) == relative_target):
                 if alias.is_symlink() or alias.exists():
@@ -1069,27 +1206,42 @@ class CatalogGenerator:
         if not active_files:
             return [region_dir, folder], []
 
-        # One primary strm for the movie folder (first active file)
+        # Deterministic primary selection so multi-file movies never flap across heap order.
+        from internal.discovery.media_quality import video_quality_rank
+        active_files.sort(
+            key=lambda f: (
+                video_quality_rank({"file_name": f.filename, "size": f.file_size}),
+                bool(f.logical_path),
+                f.id,
+            ),
+            reverse=True,
+        )
         primary = active_files[0]
         strm_path = folder / movie_strm_name(item.title, item.year)
-        self._write_strm(strm_path, primary.id)
+        changed = self._write_strm(strm_path, primary.id)
         result.strm_files += 1
         logical_path = str(strm_path.relative_to(self.root))
         if primary.logical_path != logical_path:
             primary.logical_path = logical_path
+            changed = True
 
         generated = [strm_path]
         if cache_artwork:
+            images_before = result.images
             artwork_paths, artwork_complete = await self._download_artwork(
                 item, folder, image_client, result
             )
+            if result.images > images_before:
+                changed = True
             generated.extend(artwork_paths)
             self._set_artwork_cache_state(item, artwork_complete)
         nfo_path = folder / "movie.nfo"
-        self._write_movie_nfo(nfo_path, item)
+        if self._write_movie_nfo(nfo_path, item):
+            changed = True
         generated.append(nfo_path)
         result.nfo_files += 1
-        result.paths.append(str(folder.relative_to(self.root)))
+        if changed:
+            result.paths.append(str(folder.relative_to(self.root)))
         return [region_dir, folder], generated
 
     async def _generate_series(
@@ -1102,7 +1254,9 @@ class CatalogGenerator:
         episode_image_size: str,
     ) -> tuple[list[Path], list[Path]]:
         root_name = media_type_root(
-            "short_drama" if is_short_drama(item) else item.media_type.value
+            "variety"
+            if is_variety(item)
+            else ("short_drama" if is_short_drama(item) else item.media_type.value)
         )
         folder_name = self._folder_name(item)
         region_dir = ensure_within(
@@ -1118,8 +1272,14 @@ class CatalogGenerator:
         episode_rows: list[
             tuple[MediaFile, MediaEpisode | None, int, int, Path, str]
         ] = []
+        changed = False
 
-        for mf in item.files:
+        from internal.catalog.quark_expand import episode_numbers
+
+        used_slots: set[tuple[int, int]] = set()
+        fallback_ep = 1
+        ordered_files = sorted(item.files, key=lambda row: (row.filename or "", row.id))
+        for mf in ordered_files:
             await asyncio.sleep(0)
             if mf.status != ItemStatus.active:
                 continue
@@ -1134,15 +1294,23 @@ class CatalogGenerator:
             if ep_obj:
                 season = ep_obj.season_number
                 ep_num = ep_obj.episode_number
-            elif mf.filename:
-                # best-effort already linked via import
-                pass
+            else:
+                parsed_s, parsed_e = episode_numbers(mf.filename or "", 0)
+                if parsed_e > 0 and (parsed_s, parsed_e) not in used_slots:
+                    season, ep_num = parsed_s, parsed_e
+                else:
+                    while (season, fallback_ep) in used_slots:
+                        fallback_ep += 1
+                    ep_num = fallback_ep
+                    fallback_ep += 1
+            used_slots.add((season, ep_num))
 
             season_dir = show_dir / season_folder(season)
             season_dir.mkdir(parents=True, exist_ok=True)
             base = episode_basename(item.title, season, ep_num, item.year)
             strm = season_dir / f"{base}.strm"
-            self._write_strm(strm, mf.id)
+            if self._write_strm(strm, mf.id):
+                changed = True
             strm_paths.append(strm)
             episode_rows.append((mf, ep_obj, season, ep_num, season_dir, base))
             result.strm_files += 1
@@ -1151,9 +1319,10 @@ class CatalogGenerator:
             logical_path = str(strm.relative_to(self.root))
             if mf.logical_path != logical_path:
                 mf.logical_path = logical_path
+                changed = True
 
         if strm_paths:
-            await self._write_episode_metadata(
+            if await self._write_episode_metadata(
                 item,
                 episode_rows,
                 strm_paths,
@@ -1161,18 +1330,24 @@ class CatalogGenerator:
                 result,
                 fetch_remote=fetch_episode_metadata,
                 image_size=episode_image_size,
-            )
+            ):
+                changed = True
             if cache_artwork:
+                images_before = result.images
                 artwork_paths, artwork_complete = await self._download_artwork(
                     item, show_dir, image_client, result
                 )
+                if result.images > images_before:
+                    changed = True
                 strm_paths.extend(artwork_paths)
                 self._set_artwork_cache_state(item, artwork_complete)
             nfo_path = show_dir / "tvshow.nfo"
-            self._write_tvshow_nfo(nfo_path, item)
+            if self._write_tvshow_nfo(nfo_path, item):
+                changed = True
             strm_paths.append(nfo_path)
             result.nfo_files += 1
-        result.paths.append(str(show_dir.relative_to(self.root)))
+        if changed:
+            result.paths.append(str(show_dir.relative_to(self.root)))
         return [region_dir, show_dir], strm_paths
 
     async def _write_episode_metadata(
@@ -1187,7 +1362,7 @@ class CatalogGenerator:
         *,
         fetch_remote: bool,
         image_size: str,
-    ) -> None:
+    ) -> bool:
         """Write NFO from persisted episode metadata and cache its still image."""
         del fetch_remote
         try:
@@ -1196,6 +1371,7 @@ class CatalogGenerator:
             item_metadata = {}
         checked: set[str] = set()
         image_size_changed = item_metadata.get("episode_image_size") != image_size
+        changed = False
         for _, episode, season, ep_num, season_dir, base in rows:
             await asyncio.sleep(0)
             key = f"{season}:{ep_num}"
@@ -1221,6 +1397,7 @@ class CatalogGenerator:
                             raise ValueError("empty episode artwork response")
                         atomic_write_bytes(thumb_path, response.content)
                         result.images += 1
+                        changed = True
                         image_ready = True
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
@@ -1233,7 +1410,8 @@ class CatalogGenerator:
                 generated.append(thumb_path)
             if image_ready:
                 checked.add(key)
-            self._write_episode_nfo(nfo_path, item, episode, season, ep_num)
+            if self._write_episode_nfo(nfo_path, item, episode, season, ep_num):
+                changed = True
             generated.append(nfo_path)
             result.nfo_files += 1
 
@@ -1252,6 +1430,7 @@ class CatalogGenerator:
             item.extra_meta = json.dumps(
                 item_metadata, ensure_ascii=False, separators=(",", ":")
             )
+        return changed
 
     async def backfill_artwork(
         self,
@@ -1269,9 +1448,10 @@ class CatalogGenerator:
                     select(MediaItem)
                     .where(MediaItem.id.in_(item_ids))
                     .options(
+                        selectinload(MediaItem.files).selectinload(MediaFile.sources),
                         selectinload(MediaItem.credits).selectinload(
                             MediaCredit.person
-                        )
+                        ),
                     )
                 )
             ).scalars()
@@ -1296,20 +1476,23 @@ class CatalogGenerator:
                 result.artwork_failures += 1
                 result.errors.append(f"{item.title}: published folder not found")
                 return
+            images_before = result.images
             async with semaphore:
                 _, complete = await self._download_artwork(
                     item, folder, image_client, result
                 )
             self._set_artwork_cache_state(item, complete)
             if item.media_type == MediaType.movie:
-                self._write_movie_nfo(folder / "movie.nfo", item)
+                nfo_changed = self._write_movie_nfo(folder / "movie.nfo", item)
             else:
-                self._write_tvshow_nfo(folder / "tvshow.nfo", item)
+                nfo_changed = self._write_tvshow_nfo(folder / "tvshow.nfo", item)
             result.nfo_files += 1
-            result.paths.append(str(folder.relative_to(self.root)))
+            if result.images > images_before or nfo_changed:
+                result.paths.append(str(folder.relative_to(self.root)))
 
         try:
-            await asyncio.gather(*(cache_item(item) for item in rows))
+            async with publication_lease(self.settings):
+                await asyncio.gather(*(cache_item(item) for item in rows))
         finally:
             await image_client.aclose()
         result.paths = list(dict.fromkeys(result.paths))
@@ -1373,9 +1556,11 @@ class CatalogGenerator:
             for name in (
                 DOUBAN_HOT_TV_ROOT,
                 DOUBAN_HOT_MOVIE_ROOT,
+                DOUBAN_HOT_VARIETY_ROOT,
                 DOUBAN_TOP250_ROOT,
                 "电影",
                 "电视剧",
+                "综艺",
                 "短剧",
                 "动漫",
                 "纪录片",
@@ -1400,9 +1585,11 @@ class CatalogGenerator:
         for category in (
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
+            DOUBAN_HOT_VARIETY_ROOT,
             DOUBAN_TOP250_ROOT,
             "电影",
             "电视剧",
+            "综艺",
             "短剧",
             "动漫",
             "纪录片",
@@ -1410,14 +1597,34 @@ class CatalogGenerator:
             cat = self.strm_root / category
             if not cat.exists():
                 continue
+            is_hot = category in {
+                DOUBAN_HOT_TV_ROOT,
+                DOUBAN_HOT_MOVIE_ROOT,
+                DOUBAN_HOT_VARIETY_ROOT,
+                DOUBAN_TOP250_ROOT,
+            }
+            if is_hot:
+                # Remove dangling symlinks inside hot-list views (e.g. after regular entry withdrawal).
+                for path in cat.rglob("*"):
+                    if path.is_symlink() and not path.exists():
+                        path.unlink(missing_ok=True)
+                        removed += 1
             for nfo in (*cat.rglob("movie.nfo"), *cat.rglob("tvshow.nfo")):
                 child = nfo.parent
-                if (child.resolve() in expected_resolved or any(child.rglob("*.strm"))
-                        or not self._entry_streamweave_id(child)):
+                if child.resolve() in expected_resolved or any(child.rglob("*.strm")):
+                    continue
+                if not is_hot and not self._entry_streamweave_id(child):
                     continue
                 # Only generated sidecars are removable; imported files remain.
                 for path in child.rglob("*"):
-                    if path.is_file() and (path.suffix.lower() == ".nfo" or (not preserve_artwork and LOCAL_ARTWORK_RE.fullmatch(path.name))):
+                    if (
+                        (path.is_file() or path.is_symlink())
+                        and (
+                            path.suffix.lower() == ".nfo"
+                            or (is_hot and path.is_symlink())
+                            or (not preserve_artwork and LOCAL_ARTWORK_RE.fullmatch(path.name))
+                        )
+                    ):
                         path.unlink(missing_ok=True)
                         removed += 1
         return removed

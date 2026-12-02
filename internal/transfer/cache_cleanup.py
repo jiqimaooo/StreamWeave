@@ -156,7 +156,8 @@ async def cleanup_quark_cache(
     # records while holding the same live lease that protects a real transfer.
     if not dry_run:
         for job in active_jobs:
-            if job.started_at is None or (current - _aware(job.started_at)).total_seconds() <= max(120, settings.transfer_wait_timeout):
+            reference_at = job.started_at or job.created_at
+            if reference_at is None or (current - _aware(reference_at)).total_seconds() <= max(120, settings.transfer_wait_timeout):
                 continue
             media_id = job.media_file_id
             acquired = False
@@ -203,11 +204,24 @@ async def cleanup_quark_cache(
             _skip(result, "active_transfer")
             continue
         if not _inside_cache_root(cache_root, copy.quark_path):
+            if not dry_run and copy.cleanup_pending and copy.status != CopyStatus.ready:
+                copy.cleanup_pending = False
+                await session.commit()
             _skip(result, "outside_configured_root")
             continue
         eligible, reason = _eligible(copy, config, current)
         if not eligible and not copy.cleanup_pending:
             _skip(result, reason or "not_eligible")
+            continue
+        shared_preview = await session.scalar(select(PersonalCopy.id).where(
+            PersonalCopy.quark_file_id == copy.quark_file_id,
+            PersonalCopy.id != copy.id, PersonalCopy.status == CopyStatus.ready,
+        ).limit(1))
+        if shared_preview is not None:
+            if not dry_run and copy.cleanup_pending and copy.status != CopyStatus.ready:
+                copy.cleanup_pending = False
+                await session.commit()
+            _skip(result, "shared_copy")
             continue
         size = max(0, int(copy.file_size or 0))
         candidate = CleanupCandidate(
@@ -275,7 +289,27 @@ async def cleanup_quark_cache(
                     PersonalCopy.id != copy.id, PersonalCopy.status == CopyStatus.ready,
                 ).limit(1))
                 if active or shared:
+                    if shared and copy.cleanup_pending and copy.status != CopyStatus.ready:
+                        copy.cleanup_pending = False
+                        await session.commit()
                     _skip(result, "active_transfer" if active else "shared_copy")
+                    continue
+                other_media_ids = list((await session.scalars(select(PersonalCopy.media_file_id).where(
+                    PersonalCopy.quark_file_id == copy.quark_file_id,
+                    PersonalCopy.media_file_id != copy.media_file_id,
+                ))).all())
+                other_active = False
+                for other_media_id in set(other_media_ids):
+                    other_lease = ActivityLease(
+                        await lock.backend(),
+                        f"playback:active:{other_media_id}",
+                        allow_local=lock.allow_local,
+                    )
+                    if await other_lease.is_locked():
+                        other_active = True
+                        break
+                if other_active:
+                    _skip(result, "active_playback")
                     continue
                 await session.commit()
                 # Playback starts acquire the same resource lock; no new stream

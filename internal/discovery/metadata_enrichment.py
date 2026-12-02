@@ -108,18 +108,22 @@ async def _repair_tmdb_id(
 
 
 def _available_episode_count(item: MediaItem) -> int:
-    return len(
-        {
-            media_file.episode_id
-            for media_file in item.files
-            if media_file.episode_id
-            and media_file.status in (ItemStatus.active, ItemStatus.unmatched)
-            and any(
-                source.status == SourceStatus.available and source.share_file_id
-                for source in media_file.sources
-            )
-        }
-    )
+    episode_ids: set[str] = set()
+    for media_file in item.files:
+        if not media_file.episode_id or media_file.status not in (
+            ItemStatus.active,
+            ItemStatus.unmatched,
+        ):
+            continue
+        episode = media_file.__dict__.get("episode")
+        if episode is not None and episode.season_number <= 0:
+            continue
+        if any(
+            source.status == SourceStatus.available and source.share_file_id
+            for source in media_file.sources
+        ):
+            episode_ids.add(media_file.episode_id)
+    return len(episode_ids)
 
 
 async def enrich_metadata_batch(
@@ -160,8 +164,11 @@ async def enrich_metadata_batch(
             )
         ).scalars()
         for target in targets:
-            target.status = CatalogTargetStatus.pending
-            target.next_search_at = None
+            if target.status == CatalogTargetStatus.matched:
+                # Newly detected missing episode: wake search immediately once.
+                # Already-pending/not_found targets keep their exponential backoff.
+                target.status = CatalogTargetStatus.pending
+                target.next_search_at = None
     await session.flush()
     return result
 
@@ -185,6 +192,7 @@ async def _enrich_one(session, tmdb, item, details_by_key, result, incomplete_id
         metadata.update(
             {
                 "metadata_hydrated": True,
+                "metadata_schema_version": FULL_METADATA_VERSION,
                 "metadata_unavailable": True,
                 "region": "其他",
                 "publishable": False,

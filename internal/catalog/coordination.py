@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
-from internal.common.leases import RedisLease
+from internal.common.leases import LeaseUnavailable, RedisLease
 from internal.common.redis import get_redis_client
 from internal.config.settings import get_settings
 
@@ -68,7 +68,8 @@ async def catalog_write():
         finally:
             if token is not None:
                 _owner.reset(token)
-            await lease.release()
+            with suppress(LeaseUnavailable):
+                await lease.release()
 
 
 @asynccontextmanager

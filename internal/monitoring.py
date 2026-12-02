@@ -449,9 +449,18 @@ async def update_task_progress(
         state.rate_samples = json.dumps(samples)
         state.rate_per_hour = int(sum(samples) / len(samples))
         remaining = max(0, state.total - state.completed)
-        state.eta_seconds = int(remaining * 3600 / state.rate_per_hour) if state.rate_per_hour else None
+        state.eta_seconds = int(remaining * 3600 / state.rate_per_hour) if state.rate_per_hour and remaining > 0 else 0
+    elif completed and not finished and state.last_started_at is not None:
+        elapsed = (datetime.now(timezone.utc) - _aware_utc(state.last_started_at)).total_seconds()
+        if elapsed >= 1.0:
+            rate = int(completed * 3600 / elapsed)
+            if rate > 0:
+                state.rate_per_hour = rate
+                remaining = max(0, state.total - state.completed)
+                state.eta_seconds = int(remaining * 3600 / rate) if remaining > 0 else 0
     if finished:
         state.last_finished_at = datetime.now(timezone.utc)
+        state.eta_seconds = 0
         # Requests made during a run belong to the next run and must survive.
         state.cancel_requested = False
     await session.flush()

@@ -19,7 +19,15 @@ def watchlist_payload(entry: WatchlistEntry, target: CatalogTarget) -> dict:
         "id": entry.id, "target_id": target.id, "tmdb_id": target.tmdb_id,
         "media_type": target.media_type.value, "title": target.title,
         "year": target.year, "paused": entry.paused,
-        "status": "paused" if entry.paused else "found" if found else "waiting",
+        "status": (
+            "paused"
+            if entry.paused
+            else "found"
+            if found
+            else "stopped"
+            if target.status == CatalogTargetStatus.skipped
+            else "waiting"
+        ),
         "search_attempts": target.search_attempts,
         "last_searched_at": target.last_searched_at,
         "next_search_at": target.next_search_at,
@@ -90,7 +98,9 @@ async def request_search(session: AsyncSession, entry: WatchlistEntry, target: C
     if target.status == CatalogTargetStatus.matched and target.matched_media_item_id:
         raise ValueError("已找到资源，请在媒体详情中使用资源替换")
     from internal.monitoring import ensure_task_states
+    from internal.incidents import resolve_incident
 
+    await resolve_incident(session, f"catalog_failure:{target.id}")
     await ensure_task_states(session)
     task = await session.get(TaskState, "catalog_supplement")
     assert task is not None
@@ -107,16 +117,19 @@ async def request_search(session: AsyncSession, entry: WatchlistEntry, target: C
 async def unsubscribe(session: AsyncSession, entry: WatchlistEntry, target: CatalogTarget) -> None:
     # Stop requests created solely for this list, but keep the metadata/history and
     # never delete a catalog target or a published media item.
+    from internal.incidents import resolve_incident
+
     if target.source == "watchlist" and target.status != CatalogTargetStatus.matched:
         target.status = CatalogTargetStatus.skipped
         target.next_search_at = None
+    await resolve_incident(session, f"watchlist:{entry.id}", reset_fingerprint=True)
     await session.delete(entry)
     await session.flush()
 
 
 async def sync_watchlist(session: AsyncSession) -> int:
     """Emit once when an active subscription becomes available."""
-    from internal.incidents import record_incident
+    from internal.incidents import record_incident, resolve_incident
 
     rows = (await session.execute(select(WatchlistEntry, CatalogTarget).join(
         CatalogTarget, WatchlistEntry.target_id == CatalogTarget.id,
@@ -128,6 +141,8 @@ async def sync_watchlist(session: AsyncSession) -> int:
         if target.status == CatalogTargetStatus.matched and target.matched_media_item_id:
             if not await has_playable_resource(session, target.matched_media_item_id):
                 target.status, target.next_search_at = CatalogTargetStatus.pending, now
+                entry.last_notified_item_id = None
+                await resolve_incident(session, f"watchlist:{entry.id}", reset_fingerprint=True)
         if target.status != CatalogTargetStatus.matched or not target.matched_media_item_id:
             due = target.next_search_at
             requested = entry.last_requested_at

@@ -187,7 +187,17 @@ async def execute_monitored(
             return await finish(result)
     except asyncio.CancelledError:
         if owner:
-            await finish({"status": "interrupted", "phase": "已停止", "error": "任务被停止或 Worker 正在退出"})
+            # Protect final DB status write from repeated control_loop cancellations.
+            done_task = asyncio.create_task(
+                finish({"status": "interrupted", "phase": "已停止", "error": "任务被停止或 Worker 正在退出"})
+            )
+            while not done_task.done():
+                try:
+                    await asyncio.shield(done_task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
         raise
     except LeaseLost as exc:
         if owner:
@@ -211,7 +221,10 @@ async def execute_monitored(
             current_task_owner.reset(context_token)
         try:
             if lease is not None:
-                await lease.release()
+                try:
+                    await lease.release()
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed to release task lease key=%s", key)
         finally:
             running.discard(key)
             if handles.get(key) is current:

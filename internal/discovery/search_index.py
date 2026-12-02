@@ -16,14 +16,16 @@ from internal.discovery.media_quality import parse_specs, video_quality_rank
 from internal.discovery.resource_matching import (
     RESOURCE_EXCLUSION_MARKERS,
     candidate_has_excluded_content,
+    extract_years,
+    resource_text_contains_alias,
 )
 
 
 def normalize_search_text(value: str) -> str:
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value.lower())[:1024]
+    return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+", "", value.lower())[:1024]
 
 
-def index_terms(value: str, *, limit: int = 96) -> list[str]:
+def index_terms(value: str, *, limit: int = 256) -> list[str]:
     """Generate compact bigram terms; exact text is checked after DB lookup."""
     normalized = normalize_search_text(value)
     if not normalized:
@@ -59,7 +61,7 @@ def _entry_id(share_url: str) -> str:
 
 
 def _year(title: str) -> int | None:
-    values = [int(value) for value in re.findall(r"(?:19|20)\d{2}", title)]
+    values = sorted(extract_years(title))
     return values[0] if values else None
 
 
@@ -151,36 +153,87 @@ async def search_local_candidates(
                       (or_(text.like("%2160%"), text.like("%4k%"), text.like("%uhd%")), 5),
                       (text.like("%1440%"), 4), (text.like("%1080%"), 3),
                       (text.like("%720%"), 2), (text.like("%480%"), 1), else_=0)
-    original = case((or_(text.like("%remux%"), text.like("%原盘%"), text.like("%原碟%"), text.like("%bdmv%")), 1), else_=0)
-    ids = (
-        await session.execute(
-            select(SearchIndexTerm.entry_id)
-            .join(SearchIndexEntry, SearchIndexEntry.id == SearchIndexTerm.entry_id)
-            .where(
-                SearchIndexTerm.term.in_(terms),
-                SearchIndexEntry.status == "available",
+    original = case(
+        (
+            or_(
+                text.like("%remux%"),
+                text.like("%原盘%"),
+                text.like("%原碟%"),
+                text.like("%bdmv%"),
+            ),
+            2,
+        ),
+        (
+            or_(
+                text.like("%蓝光%"),
+                text.like("%bluray%"),
+                text.like("%blu-ray%"),
+                text.like("%blu.ray%"),
+                text.like("%bdrip%"),
+            ),
+            1,
+        ),
+        else_=0,
+    )
+    if len(target) == 1:
+        rows = (
+            await session.execute(
+                select(SearchIndexEntry)
+                .where(
+                    SearchIndexEntry.status == "available",
+                    SearchIndexEntry.normalized_text.contains(target),
+                )
+                .order_by(
+                    (resolution * 10 + original).desc(),
+                    SearchIndexEntry.quality_score.desc(),
+                    SearchIndexEntry.last_seen_at.desc(),
+                )
+                .limit(max(limit * 8, limit))
             )
-            .group_by(SearchIndexTerm.entry_id)
-            .having(func.count(SearchIndexTerm.term) >= minimum)
-            .order_by(func.max(resolution * 10 + original).desc(), func.max(SearchIndexEntry.last_seen_at).desc())
-            .limit(max(limit * 8, limit))
-        )
-    ).scalars().all()
-    if not ids:
-        return []
-    rows = (
-        await session.execute(
-            select(SearchIndexEntry)
-            .where(SearchIndexEntry.id.in_(ids))
-            .order_by(SearchIndexEntry.quality_score.desc(), SearchIndexEntry.last_seen_at.desc())
-        )
-    ).scalars().all()
+        ).scalars().all()
+    else:
+        ids = (
+            await session.execute(
+                select(SearchIndexTerm.entry_id)
+                .join(SearchIndexEntry, SearchIndexEntry.id == SearchIndexTerm.entry_id)
+                .where(
+                    SearchIndexTerm.term.in_(terms),
+                    SearchIndexEntry.status == "available",
+                )
+                .group_by(SearchIndexTerm.entry_id)
+                .having(func.count(SearchIndexTerm.term) >= minimum)
+                .order_by(
+                    func.count(SearchIndexTerm.term).desc(),
+                    func.max(resolution * 10 + original).desc(),
+                    func.max(SearchIndexEntry.last_seen_at).desc(),
+                )
+                .limit(max(limit * 8, limit))
+            )
+        ).scalars().all()
+        if not ids:
+            return []
+        rows = (
+            await session.execute(
+                select(SearchIndexEntry)
+                .where(SearchIndexEntry.id.in_(ids))
+                .order_by(SearchIndexEntry.quality_score.desc(), SearchIndexEntry.last_seen_at.desc())
+            )
+        ).scalars().all()
+    title_years = extract_years(title)
     result = []
     for row in sorted(rows, key=lambda value: video_quality_rank({"file_name": value.raw_title}), reverse=True):
-        if target not in row.normalized_text:
+        if len(target) <= 3:
+            if not resource_text_contains_alias(row.raw_title, title):
+                continue
+        elif target not in row.normalized_text:
             continue
-        if year and row.year and row.year != year:
-            continue
+        if year:
+            entry_years = extract_years(row.raw_title) - title_years
+            if entry_years:
+                if year not in entry_years:
+                    continue
+            elif row.year and row.year not in title_years and row.year != year:
+                continue
         result.append(
             SearchCandidate(
                 title=row.raw_title,

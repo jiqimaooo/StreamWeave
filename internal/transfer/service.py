@@ -13,6 +13,7 @@ from sqlalchemy.orm import selectinload
 
 from adapters.quark.base import MediaValidation, QuarkTransferAdapter, Source
 from adapters.quark.factory import get_quark_adapter
+from adapters.quark.share_guard import QuarkShareUnavailable
 from internal.common.logging import get_logger, redact_text
 from internal.common.leases import LeaseUnavailable
 from internal.config.settings import Settings, get_settings
@@ -30,7 +31,7 @@ from internal.db.models import (
 from internal.discovery.search_index import mark_index_invalid
 from internal.discovery.source_health import is_permanent_source_error
 from internal.failures.registry import FailureRegistry
-from internal.monitoring import wake_task_soon
+from internal.monitoring import request_task_run, wake_task_soon
 from internal.transfer.locks import TransferLock
 
 logger = get_logger(__name__)
@@ -50,6 +51,7 @@ class TransferService:
         self.lock = TransferLock(redis, allow_local=self.settings.app_env in {"development", "test"})
         self.failures = FailureRegistry(self.settings)
         self._active_job_id: str | None = None
+        self._last_transfer_prefix_bytes: int = 0
 
     async def get_ready_copy(
         self,
@@ -72,7 +74,22 @@ class TransferService:
         if not verify:
             return copy
         await self.session.commit()
-        personal = await self.adapter.get_personal_file(None, copy.quark_file_id)
+        try:
+            personal = await self.adapter.get_personal_file(None, copy.quark_file_id)
+        except FileNotFoundError:
+            copy.status = CopyStatus.missing
+            await self.session.flush()
+            return None
+        except Exception as exc:  # noqa: BLE001
+            # A transient API/network error must not abort playback with 500 or
+            # falsely delete an existing personal copy; proceed conservatively.
+            logger.warning(
+                "Personal file check temporarily failed media_file_id=%s file_id=%s reason=%s",
+                media_file_id,
+                copy.quark_file_id,
+                redact_text(str(exc)),
+            )
+            return copy
         if not personal.exists:
             copy.status = CopyStatus.missing
             await self.session.flush()
@@ -90,6 +107,7 @@ class TransferService:
             validation = MediaValidation("unknown", f"文件头校验异常：{type(exc).__name__}")
         if validation.status == "invalid":
             copy.status = CopyStatus.missing
+            copy.cleanup_pending = True
             source = (
                 await self.session.get(MediaSource, copy.source_id)
                 if copy.source_id
@@ -97,7 +115,16 @@ class TransferService:
             )
             if source is not None:
                 await self._mark_source_invalid(source, validation.message)
-            await self.session.flush()
+            await self.session.commit()
+            try:
+                await self.adapter.delete_personal_file(None, copy.quark_file_id)
+                copy.cleanup_pending = False
+                await self.session.flush()
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Could not immediately remove invalid personal copy file_id=%s; kept cleanup_pending=True",
+                    copy.quark_file_id,
+                )
             logger.warning(
                 "Rejected invalid personal media file media_file_id=%s reason=%s",
                 media_file_id,
@@ -129,13 +156,13 @@ class TransferService:
         if not acquired:
             # Another worker is transferring — wait for copy
             if wait:
-                copy = await self._wait_for_copy(
+                copy, wait_error = await self._wait_for_copy(
                     media_file_id,
                     verify_existing=verify_existing,
                 )
                 if copy:
                     return copy, None, None
-                return None, None, "transfer_in_progress_timeout"
+                return None, None, wait_error or "transfer_in_progress_timeout"
             return None, None, "transfer_in_progress"
 
         try:
@@ -149,6 +176,7 @@ class TransferService:
                     await self.session.commit()
                     return existing, None, None
 
+                self._last_transfer_prefix_bytes = 0
                 job = await self._run_transfer_with_failover(media_file_id)
                 # The HTTP request dependency normally commits after the response.
                 # Keep the distributed lock until the copy/job is committed so a
@@ -170,10 +198,15 @@ class TransferService:
                         return existing, None, None
                     raise
                 if job.status == JobStatus.success and job.target_file_id:
+                    # DirectQuarkAdapter coalesces /file/download for 15s, so
+                    # verify=True avoids redundant remote hits while keeping
+                    # the personal-file verification contract intact.
                     copy = await self.get_ready_copy(
                         media_file_id,
-                        verify=verify_existing,
+                        verify=True,
                     )
+                    if copy is not None and not getattr(copy, "_streamweave_prefix_bytes", 0):
+                        copy._streamweave_prefix_bytes = self._last_transfer_prefix_bytes
                     await self.session.commit()
                     return copy, job, None
                 return None, job, job.error_message or "transfer_failed"
@@ -197,20 +230,22 @@ class TransferService:
         media_file_id: str,
         *,
         verify_existing: bool = True,
-    ) -> PersonalCopy | None:
-        deadline = asyncio.get_event_loop().time() + self.settings.transfer_wait_timeout
-        while asyncio.get_event_loop().time() < deadline:
+    ) -> tuple[PersonalCopy | None, str | None]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.5, self.settings.transfer_wait_timeout)
+        poll_interval = max(0.1, self.settings.transfer_poll_interval)
+        while loop.time() < deadline:
             await self.session.commit()
             if not await self.lock.is_locked(media_file_id):
                 copy, _, error = await self.ensure_transferred(
                     media_file_id, wait=False, verify_existing=verify_existing,
                 )
                 if copy is not None:
-                    return copy
-                if error == "coordination_unavailable":
-                    return None
-            await asyncio.sleep(self.settings.transfer_poll_interval)
-        return None
+                    return copy, None
+                if error and error not in {"transfer_in_progress", "transfer_in_progress_timeout"}:
+                    return None, error
+            await asyncio.sleep(poll_interval)
+        return None, "transfer_in_progress_timeout"
 
     async def _run_transfer_with_failover(self, media_file_id: str) -> TransferJob:
         result = await self.session.execute(
@@ -238,13 +273,15 @@ class TransferService:
 
         self._active_job_id = job.id
         last_error = "no_available_source"
+        transient_backoff = min(1.0, max(0.05, float(self.settings.transfer_poll_interval or 0.5) * 2))
         for source in sources:
             if source.status == SourceStatus.invalid:
                 continue
-            job.source_id = source.id
-            job.retry_count += 1
-            await self.session.flush()
-            try:
+            max_attempts = 2
+            for attempt in range(max_attempts):
+                job.source_id = source.id
+                job.retry_count += 1
+                await self.session.flush()
                 target_folder = self._target_folder(media_file)
                 src = Source(
                     share_url=source.share_url,
@@ -257,104 +294,170 @@ class TransferService:
                     filename=media_file.filename,
                     fingerprint=media_file.id,
                 )
-                logger.info(
-                    "Starting transfer media_file_id=%s source_id=%s priority=%s",
-                    media_file_id,
-                    source.id,
-                    source.priority,
-                )
-                await self.lock.assert_owned(media_file_id)
-                await self.session.commit()
-                tx = await self.adapter.transfer(None, src, target_folder)
-                await self.lock.assert_owned(media_file_id)
-                job.external_transfer_id = tx.transfer_id
-                await self.session.commit()
-
-                # Poll if pending/running
-                status = tx.status
-                target_file_id = tx.target_file_id
-                target_path = tx.target_path
-                if status in ("pending", "running"):
-                    status, target_file_id, target_path, err = await self._poll_transfer(
-                        tx.transfer_id
+                try:
+                    logger.info(
+                        "Starting transfer media_file_id=%s source_id=%s priority=%s attempt=%s",
+                        media_file_id,
+                        source.id,
+                        source.priority,
+                        attempt + 1,
                     )
-                    if err:
-                        last_error = err
-                        await self._invalidate_source_if_confirmed(source, src, err)
-                        continue
+                    await self.lock.assert_owned(media_file_id)
+                    await self.session.commit()
+                    tx = await self.adapter.transfer(None, src, target_folder)
+                    await self.lock.assert_owned(media_file_id)
+                    job.external_transfer_id = tx.transfer_id
+                    await self.session.commit()
 
-                if status == "success" and target_file_id:
-                    validation = await self._validate_personal_file(
-                        target_file_id,
-                        media_file.filename,
-                    )
-                    if validation.status == "invalid":
-                        last_error = (
-                            "invalid_media_header: "
-                            f"{validation.message or '视频文件头校验失败'}"
+                    # Poll if pending/running
+                    status = tx.status
+                    target_file_id = tx.target_file_id
+                    target_path = tx.target_path
+                    if status in ("pending", "running"):
+                        status, target_file_id, target_path, err = await self._poll_transfer(
+                            tx.transfer_id
                         )
-                        await self._mark_source_invalid(source, last_error)
+                        if err:
+                            last_error = err
+                            confirmed_invalid = await self._invalidate_source_if_confirmed(source, src, err)
+                            if (
+                                not confirmed_invalid
+                                and not is_permanent_source_error(err)
+                                and attempt + 1 < max_attempts
+                            ):
+                                logger.warning(
+                                    "Transient transfer poll error media_file_id=%s source_id=%s reason=%s; retrying",
+                                    media_file_id,
+                                    source.id,
+                                    redact_text(str(err)),
+                                )
+                                await asyncio.sleep(transient_backoff)
+                                continue
+                            break
+
+                    if status == "success" and target_file_id:
+                        validation = await self._validate_personal_file(
+                            target_file_id,
+                            media_file.filename,
+                        )
+                        if validation.status == "invalid":
+                            last_error = (
+                                "invalid_media_header: "
+                                f"{validation.message or '视频文件头校验失败'}"
+                            )
+                            await self._mark_source_invalid(source, last_error)
+                            logger.warning(
+                                "Rejected transferred media file media_file_id=%s source_id=%s reason=%s",
+                                media_file_id,
+                                source.id,
+                                validation.message,
+                            )
+                            # This is a personal cache copy created by this
+                            # transfer, not the user's original share.  Remove it
+                            # when the provider supports deletion; a failure here
+                            # must not hide the source diagnosis or block failover.
+                            await self.session.commit()
+                            try:
+                                await self.adapter.delete_personal_file(None, target_file_id)
+                            except Exception:  # noqa: BLE001
+                                logger.warning(
+                                    "Could not remove rejected personal copy file_id=%s",
+                                    target_file_id,
+                                )
+                            break
+                        await self.lock.assert_owned(media_file_id)
+                        if not target_path or not str(target_path).startswith("/"):
+                            target_path = f"{target_folder.rstrip('/')}/{media_file.filename}"
+                        self._last_transfer_prefix_bytes = max(
+                            0, int(getattr(validation, "prefix_bytes", 0) or 0)
+                        )
+                        job.status = JobStatus.success
+                        job.target_file_id = target_file_id
+                        job.target_path = target_path
+                        job.completed_at = datetime.now(timezone.utc)
+                        job.error_message = None
+                        job.error_code = None
+                        ready_result = await self.session.execute(
+                            select(PersonalCopy).where(
+                                PersonalCopy.media_file_id == media_file_id,
+                                PersonalCopy.status == CopyStatus.ready,
+                            )
+                        )
+                        copy = ready_result.scalars().first()
+                        if copy is None:
+                            copy = PersonalCopy(
+                                media_file_id=media_file_id,
+                                source_id=source.id,
+                                quark_file_id=target_file_id,
+                                quark_path=target_path,
+                                fingerprint=media_file.id,
+                                file_size=media_file.file_size,
+                                status=CopyStatus.ready,
+                                last_verified_at=datetime.now(timezone.utc),
+                            )
+                            self.session.add(copy)
+                        else:
+                            copy.source_id = source.id
+                            copy.quark_file_id = target_file_id
+                            copy.quark_path = target_path
+                            copy.last_verified_at = datetime.now(timezone.utc)
+                        await self.session.flush()
+                        self.failures.resolve("resource", f"media_file:{media_file_id}")
+                        return job
+
+                    last_error = tx.message or f"source {source.id} failed"
+                    confirmed_invalid = await self._invalidate_source_if_confirmed(
+                        source, src, last_error
+                    )
+                    if (
+                        not confirmed_invalid
+                        and not is_permanent_source_error(last_error)
+                        and attempt + 1 < max_attempts
+                    ):
                         logger.warning(
-                            "Rejected transferred media file media_file_id=%s source_id=%s reason=%s",
+                            "Transient transfer failure media_file_id=%s source_id=%s reason=%s; retrying",
                             media_file_id,
                             source.id,
-                            validation.message,
+                            redact_text(str(last_error)),
                         )
-                        # This is a personal cache copy created by this
-                        # transfer, not the user's original share.  Remove it
-                        # when the provider supports deletion; a failure here
-                        # must not hide the source diagnosis or block failover.
-                        await self.session.commit()
-                        try:
-                            await self.adapter.delete_personal_file(None, target_file_id)
-                        except Exception:  # noqa: BLE001
-                            logger.warning(
-                                "Could not remove rejected personal copy file_id=%s",
-                                target_file_id,
-                            )
+                        await asyncio.sleep(transient_backoff)
                         continue
-                    await self.lock.assert_owned(media_file_id)
-                    job.status = JobStatus.success
-                    job.target_file_id = target_file_id
-                    job.target_path = target_path
-                    job.completed_at = datetime.now(timezone.utc)
-                    job.error_message = None
-                    job.error_code = None
-                    ready_result = await self.session.execute(
-                        select(PersonalCopy).where(
-                            PersonalCopy.media_file_id == media_file_id,
-                            PersonalCopy.status == CopyStatus.ready,
-                        )
+                    break
+                except LeaseUnavailable:
+                    raise
+                except QuarkShareUnavailable as exc:
+                    last_error = str(exc)
+                    logger.warning(
+                        "Share request failed media_file_id=%s source_id=%s attempt=%s reason=%s",
+                        media_file_id,
+                        source.id,
+                        attempt + 1,
+                        redact_text(last_error),
                     )
-                    copy = ready_result.scalars().first()
-                    if copy is None:
-                        copy = PersonalCopy(
-                            media_file_id=media_file_id,
-                            source_id=source.id,
-                            quark_file_id=target_file_id,
-                            quark_path=target_path,
-                            fingerprint=media_file.id,
-                            file_size=media_file.file_size,
-                            status=CopyStatus.ready,
-                            last_verified_at=datetime.now(timezone.utc),
-                        )
-                        self.session.add(copy)
-                    await self.session.flush()
-                    self.failures.resolve("resource", f"media_file:{media_file_id}")
-                    return job
-
-                last_error = tx.message or f"source {source.id} failed"
-                await self._invalidate_source_if_confirmed(source, src, last_error)
-            except LeaseUnavailable:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                last_error = str(exc)
-                await self._invalidate_source_if_confirmed(source, src, exc)
-                logger.exception(
-                    "Transfer attempt failed media_file_id=%s source_id=%s",
-                    media_file_id,
-                    source.id,
-                )
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(transient_backoff)
+                        continue
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_error = str(exc)
+                    confirmed_invalid = await self._invalidate_source_if_confirmed(
+                        source, src, exc
+                    )
+                    logger.exception(
+                        "Transfer attempt failed media_file_id=%s source_id=%s attempt=%s",
+                        media_file_id,
+                        source.id,
+                        attempt + 1,
+                    )
+                    if (
+                        not confirmed_invalid
+                        and not isinstance(exc, FileNotFoundError)
+                        and not is_permanent_source_error(exc)
+                        and attempt + 1 < max_attempts
+                    ):
+                        await asyncio.sleep(transient_backoff)
+                        continue
+                    break
 
         await self.lock.assert_owned(media_file_id)
         job.status = JobStatus.failed
@@ -414,8 +517,8 @@ class TransferService:
                 MediaSource.provider == source.provider, identity,
                 MediaSource.status != SourceStatus.invalid,
             ).values(status=SourceStatus.invalid).execution_options(synchronize_session="fetch"))
-        if source.share_url:
-            await mark_index_invalid(self.session, {source.share_url}, reason)
+            if source.share_url:
+                await mark_index_invalid(self.session, {source.share_url}, reason)
         await self.session.flush()
 
     async def _validate_personal_file(
@@ -457,7 +560,8 @@ class TransferService:
         target.status = CatalogTargetStatus.pending
         target.next_search_at = datetime.now(timezone.utc)
         target.matched_media_item_id = item.id
-        await wake_task_soon(self.session, "catalog_supplement")
+        if not await wake_task_soon(self.session, "catalog_supplement"):
+            await request_task_run(self.session, "catalog_supplement")
         await self.session.flush()
         logger.warning(
             "Queued source repair media_file_id=%s tmdb_id=%s",
@@ -468,15 +572,17 @@ class TransferService:
     async def _poll_transfer(
         self, transfer_id: str
     ) -> tuple[str, str | None, str | None, str | None]:
-        deadline = asyncio.get_event_loop().time() + self.settings.transfer_wait_timeout
-        while asyncio.get_event_loop().time() < deadline:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(1.0, self.settings.transfer_wait_timeout)
+        poll_interval = max(0.1, self.settings.transfer_poll_interval)
+        while loop.time() < deadline:
             await self.session.commit()
             st = await self.adapter.get_transfer_status(None, transfer_id)
             if st.status == "success":
                 return "success", st.target_file_id, st.target_path, None
             if st.status == "failed":
                 return "failed", None, None, st.error_message or "transfer failed"
-            await asyncio.sleep(self.settings.transfer_poll_interval)
+            await asyncio.sleep(poll_interval)
         return "timeout", None, None, "transfer poll timeout"
 
     def _target_folder(self, media_file: MediaFile) -> str:

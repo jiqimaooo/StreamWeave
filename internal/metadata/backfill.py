@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from internal.catalog.coordination import catalog_transaction
 from internal.config.settings import Settings
 from internal.db.models import MediaCredit, MediaEpisode, MediaFile, MediaItem, MediaType
 from internal.discovery.tmdb import (
@@ -19,6 +20,7 @@ from internal.discovery.tmdb import (
     tmdb_media_type,
 )
 from internal.emby.client import EmbyClient
+from internal.generator.publication import publication_io, publication_lease
 from internal.metadata.nfo import (
     CreditView,
     EpisodeView,
@@ -415,32 +417,34 @@ async def run_backfill(
                 )
                 summary.fetched += 1
                 if apply:
-                    episode_errors = await hydrate_tmdb_metadata(
-                        session, tmdb, item, details=details
-                    )
-                    if episode_errors:
-                        summary.errors.extend(
-                            f"{item.title}: {error}" for error in episode_errors
+                    async with catalog_transaction(session):
+                        item = await _load_item(session, item_id)
+                        episode_errors = await hydrate_tmdb_metadata(
+                            session, tmdb, item, details=details
                         )
-                    await session.flush()
-                    item = await _load_item(session, item_id)
-                    plans, skipped = _plan_sidecars(
-                        root,
-                        item,
-                        item_credits=_credit_views(list(item.credits)),
-                    )
-                    if _metadata_signature(item) != before:
-                        summary.db_changed += 1
-                    await session.commit()
-                    for plan in plans:
-                        if plan.state == "create":
-                            summary.nfo_created += 1
-                        elif plan.state == "update":
-                            summary.nfo_updated += 1
-                        else:
-                            summary.nfo_unchanged += 1
-                        if write_nfo_update(plan):
-                            refresh_paths.add(plan.refresh_path)
+                        if episode_errors:
+                            summary.errors.extend(
+                                f"{item.title}: {error}" for error in episode_errors
+                            )
+                        await session.flush()
+                        item = await _load_item(session, item_id)
+                        plans, skipped = _plan_sidecars(
+                            root,
+                            item,
+                            item_credits=_credit_views(list(item.credits)),
+                        )
+                        if _metadata_signature(item) != before:
+                            summary.db_changed += 1
+                    async with publication_lease(settings):
+                        for plan in plans:
+                            if plan.state == "create":
+                                summary.nfo_created += 1
+                            elif plan.state == "update":
+                                summary.nfo_updated += 1
+                            else:
+                                summary.nfo_unchanged += 1
+                            if await publication_io(write_nfo_update, plan):
+                                refresh_paths.add(plan.refresh_path)
                 else:
                     preview = _preview_item(item, details)
                     episode_details = await _fetch_episode_details(tmdb, item)
@@ -466,12 +470,14 @@ async def run_backfill(
             summary.errors.append(f"{item_id}: {exc}")
 
     if apply and refresh_paths:
-        result = await (emby or EmbyClient(settings)).notify_media_updated(
-            sorted(refresh_paths)
-        )
-        if result.get("ok"):
-            summary.emby_refreshed = int(result.get("updated") or len(refresh_paths))
-        else:
-            summary.failed += 1
-            summary.errors.append(str(result.get("message") or "Emby 刷新失败"))
+        emby_client = emby or EmbyClient(settings)
+        if emby is not None or emby_client.enabled:
+            result = await emby_client.notify_media_updated(
+                sorted(refresh_paths)
+            )
+            if result.get("ok"):
+                summary.emby_refreshed = int(result.get("updated") or len(refresh_paths))
+            else:
+                summary.failed += 1
+                summary.errors.append(str(result.get("message") or "Emby 刷新失败"))
     return summary

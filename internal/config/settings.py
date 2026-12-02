@@ -50,10 +50,10 @@ class Settings(BaseSettings):
     seed_path: Path = Path("./seed/catalog.sample.json")
 
     # Playback
-    play_url_cache_ttl: int = 300
-    transfer_wait_timeout: int = 90
-    transfer_poll_interval: float = 2.0
-    playback_mode: str = "redirect"  # redirect | proxy
+    play_url_cache_ttl: int = Field(default=300, ge=1, le=3600)
+    transfer_wait_timeout: int = Field(default=90, ge=1, le=600)
+    transfer_poll_interval: float = Field(default=2.0, ge=0.05, le=60.0)
+    playback_mode: Literal["redirect", "proxy"] = "redirect"
     playback_proxy_chunk_mode: Literal["auto", "manual"] = "manual"
     playback_proxy_chunk_size_mb: int = Field(default=256, ge=8, le=512)
 
@@ -63,8 +63,8 @@ class Settings(BaseSettings):
     quark_cache_root: str = "/StreamWeaveCache"
     quark_api_base: str = ""  # reserved for real adapter HTTP service
     quark_enabled: bool = True
-    quark_expand_batch_size: int = 200
-    quark_min_video_size_mb: int = 20
+    quark_expand_batch_size: int = Field(default=200, ge=1, le=2000)
+    quark_min_video_size_mb: int = Field(default=20, ge=0, le=10240)
 
     # TMDB metadata-driven discovery (API Read Access Token)
     tmdb_read_access_token: str = Field(default="", repr=False)
@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     tmdb_language: str = "zh-CN"
     trending_source: Literal["tmdb", "douban"] = "douban"
     tmdb_sync_interval_hours: int = 24
-    tmdb_movie_release_delay_days: int = 60
+    tmdb_movie_release_delay_days: int = Field(default=60, ge=0, le=3650)
 
     # AniList candidate discovery (public GraphQL; no credentials required)
     anilist_api_url: str = "https://graphql.anilist.co"
@@ -86,14 +86,14 @@ class Settings(BaseSettings):
     # Independent public-channel search -> Quark
     search_channel_concurrency: int = 96
     search_index_prefetch_enabled: bool = True
-    search_index_prefetch_concurrency: int = 16
+    search_index_prefetch_concurrency: int = Field(default=16, ge=1, le=64)
     search_index_prefetch_pages_per_channel: int = 10
     search_index_prefetch_interval_minutes: int = 30
     search_index_local_candidate_limit: int = 16
-    catalog_supplement_target_concurrency: int = 24
-    quark_share_candidate_concurrency: int = 192
+    catalog_supplement_target_concurrency: int = Field(default=4, ge=1, le=128)
+    quark_share_candidate_concurrency: int = Field(default=4, ge=1, le=512)
     quark_candidates_per_target: int = 8
-    catalog_supplement_batch_size: int = 200
+    catalog_supplement_batch_size: int = Field(default=20, ge=1, le=2000)
 
     # OpenList
     openlist_url: str = "http://openlist:5244"

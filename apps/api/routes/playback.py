@@ -21,6 +21,7 @@ from internal.security.auth import verify_play_token
 from internal.transfer.locks import TransferLock
 from internal.config.settings import get_settings
 from internal.config.runtime import get_effective_settings
+from internal.db.base import get_session_factory
 from internal.db.models import MediaEpisode, MediaFile, MediaItem
 from internal.playback.prewarm import schedule_next_episode_prewarm
 from internal.playback.resolver import PlaybackResolver
@@ -37,15 +38,17 @@ _AUTO_BUFFER_SECONDS = 60
 _SMALL_PARALLEL_SEGMENT_SIZE = 1 * _MIB
 _SMALL_PARALLEL_RANGE_LIMIT = 16 * _MIB
 _PARALLEL_SEGMENT_SIZE = 8 * _MIB
-# Quark can throttle one range request heavily.  Use a bounded ordered window
-# for aggregate throughput without flooding one account with 32 connections.
-_PARALLEL_CONNECTIONS = 8
-_PARALLEL_BACKGROUND_CONNECTIONS = 32
+# Quark can throttle one range request heavily, and players often open 2-4
+# parallel range requests on start. Keep per-request parallelism bounded at 4
+# so one account is not flooded into CDN 403/412/429 rejections.
+_PARALLEL_CONNECTIONS = 4
+_PARALLEL_BACKGROUND_CONNECTIONS = 16
 _PARALLEL_SEGMENT_ATTEMPTS = 3
 _PARALLEL_SEGMENT_TIMEOUT_SECONDS = 30
 _PROXY_YIELD_SIZE = 256 * 1024
-_UPSTREAM_OPEN_ATTEMPTS = 2
-_RETRYABLE_UPSTREAM_STATUS_CODES = {403, 412, 429, 500, 502, 503, 504}
+_UPSTREAM_OPEN_ATTEMPTS = 3
+_RETRYABLE_UPSTREAM_STATUS_CODES = {401, 403, 412, 429, 500, 502, 503, 504}
+_AUTH_REFRESH_STATUS_CODES = {401, 403, 412}
 _UPSTREAM_POOL_TIMEOUT_SECONDS = 5
 
 
@@ -58,6 +61,7 @@ class _PlaybackMediaProfile:
 def create_playback_http_client() -> httpx.AsyncClient:
     """Create a bounded client for short-lived upstream range responses."""
     return httpx.AsyncClient(
+        follow_redirects=True,
         timeout=httpx.Timeout(
             connect=10,
             read=_PARALLEL_SEGMENT_TIMEOUT_SECONDS,
@@ -232,7 +236,7 @@ def _bounded_proxy_range(
     end = start + chunk_size - 1
     if requested_end is not None:
         end = min(end, requested_end)
-    if total_size and 0 <= start < total_size:
+    elif total_size and 0 <= start < total_size:
         end = min(end, total_size - 1)
     return f"bytes={start}-{end}"
 
@@ -448,14 +452,16 @@ async def play(
 ):
     if not verify_play_token(token or request.query_params.get("token")):
         return JSONResponse(status_code=401, content={"detail": "Invalid play token"})
-    settings = await get_effective_settings(db)
-    await db.commit()
-    lock = TransferLock(redis, allow_local=settings.app_env in {"development", "test"})
+    lock = None
     activity = None
     cleanup = None
     acquired = False
     try:
-        deadline = asyncio.get_running_loop().time() + settings.transfer_wait_timeout
+        settings = await get_effective_settings(db)
+        await db.commit()
+        lock = TransferLock(redis, allow_local=settings.app_env in {"development", "test"})
+        deadline = asyncio.get_running_loop().time() + max(1.0, settings.transfer_wait_timeout)
+        poll_interval = max(0.1, settings.transfer_poll_interval)
         while not acquired:
             acquired = await lock.acquire(media_file_id)
             if acquired:
@@ -463,7 +469,7 @@ async def play(
             if asyncio.get_running_loop().time() >= deadline:
                 return JSONResponse(status_code=503, content={"detail": "Resource is busy"},
                                     headers={"Retry-After": "2"})
-            await asyncio.sleep(settings.transfer_poll_interval)
+            await asyncio.sleep(poll_interval)
         activity = ActivityLease(await lock.backend(), f"playback:active:{media_file_id}",
                                  ttl=90, allow_local=lock.allow_local)
         await activity.acquire()
@@ -484,6 +490,7 @@ async def play(
         return JSONResponse(status_code=503, content={"detail": "Playback coordination unavailable"},
                             headers={"Retry-After": "5"})
     except Exception:
+        logger.exception("Playback request failed media_file_id=%s", media_file_id)
         if cleanup is not None:
             await cleanup()
         if activity is not None:
@@ -491,7 +498,11 @@ async def play(
                 await activity.release()
         await db.rollback()
         await queue_failed_playback(media_file_id, "playback_internal_error")
-        raise
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Playback temporarily unavailable; automatic repair queued"},
+            headers={"Retry-After": "5"},
+        )
     except BaseException:
         if cleanup is not None:
             await cleanup()
@@ -669,17 +680,27 @@ async def _play_response(media_file_id, request, db, token, redis):
                 current_result = resolve_result
                 last_error = ""
                 for attempt in range(_UPSTREAM_OPEN_ATTEMPTS):
+                    should_backoff = False
                     try:
                         opened = await open_upstream(current_result, requested_range)
                     except (TimeoutError, httpx.HTTPError, OSError) as exc:
                         last_error = type(exc).__name__
+                        should_backoff = True
                     else:
                         if opened.status_code not in _RETRYABLE_UPSTREAM_STATUS_CODES:
                             return current_result, opened, None
                         last_error = f"HTTP {opened.status_code}"
+                        should_backoff = opened.status_code not in _AUTH_REFRESH_STATUS_CODES
                         await _close_upstream(opened)
 
                     if attempt + 1 >= _UPSTREAM_OPEN_ATTEMPTS:
+                        logger.warning(
+                            "Playback upstream open failed media_file_id=%s range=%s attempts=%s last_error=%s",
+                            media_file_id,
+                            requested_range,
+                            _UPSTREAM_OPEN_ATTEMPTS,
+                            last_error,
+                        )
                         return current_result, None, JSONResponse(
                             status_code=502,
                             content={
@@ -687,6 +708,13 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 "media_file_id": media_file_id,
                             },
                         )
+
+                    if should_backoff:
+                        delay = min(
+                            0.4 * (attempt + 1),
+                            max(0.01, float(_PARALLEL_SEGMENT_TIMEOUT_SECONDS)),
+                        )
+                        await asyncio.sleep(delay)
 
                     resolver.invalidate_playback_cache(media_file_id)
                     refreshed = await resolver.resolve(
@@ -698,6 +726,12 @@ async def _play_response(media_file_id, request, db, token, redis):
                         or not refreshed.location
                         or refreshed.mode != "proxy"
                     ):
+                        logger.warning(
+                            "Playback refresh failed media_file_id=%s status=%s detail=%s",
+                            media_file_id,
+                            refreshed.status_code,
+                            refreshed.detail,
+                        )
                         return refreshed, None, JSONResponse(
                             status_code=refreshed.status_code,
                             content={
@@ -743,9 +777,27 @@ async def _play_response(media_file_id, request, db, token, redis):
                     else None
                 )
                 # A 200 body always starts at byte zero. It is safe to cap a
-                # first chunk, but a seek must be retried with a precise end.
+                # first chunk (or strip a small recoverable container prefix
+                # starting at byte zero), but a seek must be retried with a precise end.
                 if request.method == "GET" and start > 0:
-                    if not corrected_range or corrected_range == upstream_range:
+                    if corrected_range and corrected_range != upstream_range:
+                        await _close_upstream(upstream)
+                        upstream_range = corrected_range
+                        try:
+                            result, upstream, refresh_error = await open_with_auth_refresh(
+                                result, upstream_range
+                            )
+                        except (TimeoutError, httpx.HTTPError, OSError):
+                            return JSONResponse(
+                                status_code=502,
+                                content={
+                                    "detail": "连接上游视频源超时",
+                                    "media_file_id": media_file_id,
+                                },
+                            )
+                        if refresh_error is not None:
+                            return refresh_error
+                    elif not (result.prefix_bytes > 0 and start == result.prefix_bytes):
                         await _close_upstream(upstream)
                         return JSONResponse(
                             status_code=502,
@@ -754,22 +806,6 @@ async def _play_response(media_file_id, request, db, token, redis):
                                 "media_file_id": media_file_id,
                             },
                         )
-                    await _close_upstream(upstream)
-                    upstream_range = corrected_range
-                    try:
-                        result, upstream, refresh_error = await open_with_auth_refresh(
-                            result, upstream_range
-                        )
-                    except (TimeoutError, httpx.HTTPError, OSError):
-                        return JSONResponse(
-                            status_code=502,
-                            content={
-                                "detail": "连接上游视频源超时",
-                                "media_file_id": media_file_id,
-                            },
-                        )
-                    if refresh_error is not None:
-                        return refresh_error
 
             if upstream.status_code == 416:
                 response_headers = {
@@ -805,6 +841,7 @@ async def _play_response(media_file_id, request, db, token, redis):
             first_content_range = _content_range(
                 upstream.headers.get("content-range")
             )
+            skip_initial_bytes = 0
             if expected_range:
                 expected_start, expected_end = expected_range
                 if upstream.status_code == 206 and first_content_range:
@@ -824,7 +861,9 @@ async def _play_response(media_file_id, request, db, token, redis):
                         total_size,
                     )
                 elif upstream.status_code == 200 and (
-                    expected_start == 0 or request.method == "HEAD"
+                    expected_start == 0
+                    or request.method == "HEAD"
+                    or (result.prefix_bytes > 0 and expected_start == result.prefix_bytes)
                 ):
                     total_size = (
                         _positive_int(upstream.headers.get("content-length"))
@@ -838,6 +877,8 @@ async def _play_response(media_file_id, request, db, token, redis):
                             min(expected_end, total_size - 1),
                             total_size,
                         )
+                        if request.method == "GET" and expected_start > 0:
+                            skip_initial_bytes = expected_start
                 else:
                     first_content_range = None
                 if first_content_range is None:
@@ -861,7 +902,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                     first_end - first_start + 1
                 )
                 upstream_status = 206
-                first_limit = first_end - first_start + 1
+                first_limit = first_end - first_start + 1 + skip_initial_bytes
             elif suffix_length:
                 if upstream.status_code != 206 or not first_content_range:
                     await _close_upstream(upstream)
@@ -885,15 +926,26 @@ async def _play_response(media_file_id, request, db, token, redis):
                             "media_file_id": media_file_id,
                         },
                     )
+                if result.prefix_bytes > 0 and first_start < result.prefix_bytes:
+                    if first_end < result.prefix_bytes:
+                        await _close_upstream(upstream)
+                        return Response(
+                            status_code=416,
+                            headers={"content-range": f"bytes */{max(0, total_size - result.prefix_bytes)}"},
+                        )
+                    skip_initial_bytes = result.prefix_bytes - first_start
+                    clamped_start = result.prefix_bytes
+                else:
+                    clamped_start = first_start
                 response_headers["accept-ranges"] = "bytes"
                 logical_start, logical_end, logical_total_size = _logical_content_range(
-                    first_start, first_end, total_size, result.prefix_bytes
+                    clamped_start, first_end, total_size, result.prefix_bytes
                 )
                 response_headers["content-range"] = (
                     f"bytes {logical_start}-{logical_end}/{logical_total_size}"
                 )
                 response_headers["content-length"] = str(
-                    first_end - first_start + 1
+                    logical_end - logical_start + 1
                 )
                 upstream_status = 206
                 first_limit = first_end - first_start + 1
@@ -920,7 +972,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                 )
 
             parallel_response_range: tuple[int, int, int] | None = None
-            if parallel_target_range and first_content_range:
+            if parallel_target_range and first_content_range and skip_initial_bytes == 0:
                 target_start, target_end = parallel_target_range
                 first_start, first_end, total_size = first_content_range
                 response_end = (
@@ -1008,7 +1060,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                             result,
                             f"bytes={segment_start}-{segment_end}",
                         )
-                        if segment.status_code in {403, 412}:
+                        if segment.status_code in _AUTH_REFRESH_STATUS_CODES:
                             return "auth", None
                         if segment.status_code != 206:
                             return "retry", None
@@ -1076,12 +1128,20 @@ async def _play_response(media_file_id, request, db, token, redis):
 
             async def refresh_parallel_source() -> bool:
                 resolver.invalidate_playback_cache(media_file_id)
-                refreshed = await resolver.resolve(
-                    media_file_id,
-                    token,
-                    client_ip=client_ip,
-                )
-                await db.commit()
+                async with get_session_factory()() as refresh_db:
+                    refresh_settings = await get_effective_settings(refresh_db)
+                    refresh_resolver = PlaybackResolver(
+                        refresh_db,
+                        redis=redis,
+                        settings=refresh_settings,
+                        playback_cache=playback_cache,
+                    )
+                    refreshed = await refresh_resolver.resolve(
+                        media_file_id,
+                        token,
+                        client_ip=client_ip,
+                    )
+                    await refresh_db.commit()
                 if (
                     refreshed.status_code != 302
                     or not refreshed.location
@@ -1268,6 +1328,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                 current = upstream
                 current_range = first_content_range
                 current_limit = first_limit
+                pending_skip = skip_initial_bytes
                 stitched_total_size = (
                     first_content_range[2] if first_content_range else None
                 )
@@ -1276,14 +1337,27 @@ async def _play_response(media_file_id, request, db, token, redis):
                         remaining = current_limit
                         async for chunk in current.aiter_raw():
                             if remaining is None:
+                                if pending_skip > 0:
+                                    if len(chunk) <= pending_skip:
+                                        pending_skip -= len(chunk)
+                                        continue
+                                    chunk = chunk[pending_skip:]
+                                    pending_skip = 0
                                 yield chunk
                                 continue
                             if remaining <= 0:
                                 break
                             payload = chunk[:remaining]
                             if payload:
-                                yield payload
                                 remaining -= len(payload)
+                                if pending_skip > 0:
+                                    if len(payload) <= pending_skip:
+                                        pending_skip -= len(payload)
+                                        continue
+                                    payload = payload[pending_skip:]
+                                    pending_skip = 0
+                                if payload:
+                                    yield payload
                             if remaining <= 0:
                                 break
                         await _close_upstream(current)
@@ -1310,38 +1384,45 @@ async def _play_response(media_file_id, request, db, token, redis):
                             total_size - 1,
                         )
                         next_range = f"bytes={next_start}-{next_end}"
-                        current = await open_upstream(result, next_range)
-                        if current.status_code in {403, 412}:
-                            await _close_upstream(current)
-                            resolver.invalidate_playback_cache(media_file_id)
-                            refreshed = await resolver.resolve(
-                                media_file_id, token, client_ip=client_ip
-                            )
-                            await db.commit()
+                        refreshed_once = False
+                        current = None
+                        for attempt in range(_PARALLEL_SEGMENT_ATTEMPTS):
+                            try:
+                                candidate = await open_upstream(result, next_range)
+                            except (TimeoutError, httpx.HTTPError, OSError):
+                                if attempt + 1 >= _PARALLEL_SEGMENT_ATTEMPTS:
+                                    raise
+                                await asyncio.sleep(0.5 * (attempt + 1))
+                                continue
+                            if candidate.status_code in _AUTH_REFRESH_STATUS_CODES and not refreshed_once:
+                                await _close_upstream(candidate)
+                                refreshed_once = True
+                                if not await refresh_parallel_source():
+                                    logger.warning(
+                                        "Playback source refresh failed media_file_id=%s "
+                                        "range=%s",
+                                        media_file_id,
+                                        next_range,
+                                    )
+                                    await queue_failed_playback(media_file_id, "stream_source_refresh_failed")
+                                    return
+                                candidate = await open_upstream(result, next_range)
                             if (
-                                refreshed.status_code != 302
-                                or not refreshed.location
-                                or refreshed.mode != "proxy"
+                                candidate.status_code in _RETRYABLE_UPSTREAM_STATUS_CODES
+                                and attempt + 1 < _PARALLEL_SEGMENT_ATTEMPTS
                             ):
-                                logger.warning(
-                                    "Playback source refresh failed media_file_id=%s "
-                                    "range=%s",
-                                    media_file_id,
-                                    next_range,
-                                )
-                                await queue_failed_playback(media_file_id, "stream_source_refresh_failed")
-                                return
-                            result.location = refreshed.location
-                            result.upstream_headers = refreshed.upstream_headers
-                            result.prefix_bytes = refreshed.prefix_bytes
-                            current = await open_upstream(result, next_range)
-                        if current.status_code != 206:
+                                await _close_upstream(candidate)
+                                await asyncio.sleep(0.5 * (attempt + 1))
+                                continue
+                            current = candidate
+                            break
+                        if current is None or current.status_code != 206:
                             logger.warning(
                                 "Playback continuation returned unexpected status "
                                 "media_file_id=%s range=%s status=%s",
                                 media_file_id,
                                 next_range,
-                                current.status_code,
+                                current.status_code if current is not None else "none",
                             )
                             await _close_upstream(current)
                             await queue_failed_playback(media_file_id, "stream_continuation_failed")

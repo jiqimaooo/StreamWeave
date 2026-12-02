@@ -184,7 +184,7 @@ export default function LogsPage() {
                   className="cursor-pointer hover:bg-fill/70"
                 >
                   <td className="sw-num whitespace-nowrap pl-4 text-xs text-ink-faint">
-                    {new Date(row.created_at).toLocaleString("zh-CN", { hour12: false })}
+                    {new Date(row.created_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
                   </td>
                   <td><Level level={row.level} /></td>
                   <td className="whitespace-nowrap text-xs">{row.module}</td>
@@ -252,7 +252,7 @@ function Detail({ event, onClose }: { event: EventRow; onClose: () => void }) {
         <Badge tone="outline">{event.module}</Badge>
         {event.task_key && <Badge tone="accent">{event.task_key}</Badge>}
         <span className="sw-num text-2xs text-ink-faint">
-          {new Date(event.created_at).toLocaleString("zh-CN", { hour12: false })}
+          {new Date(event.created_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
         </span>
       </div>
 
@@ -262,7 +262,7 @@ function Detail({ event, onClose }: { event: EventRow; onClose: () => void }) {
       </div>
 
       <dl className="mt-4 space-y-3.5">
-        <DetailRow label="时间" value={new Date(event.created_at).toLocaleString("zh-CN", { hour12: false })} mono />
+        <DetailRow label="时间" value={new Date(event.created_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })} mono />
         <DetailRow label="级别" value={event.level} />
         <DetailRow label="模块" value={event.module} />
         <DetailRow label="事件" value={event.event_type} mono />

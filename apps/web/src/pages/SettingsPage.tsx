@@ -59,8 +59,8 @@ const sections: Section[] = [
     test: true,
     fields: [
       { key: "quark_cookie", label: "Cookie", type: "password", wide: true },
-      { key: "play_url_cache_ttl", label: "播放地址缓存（秒）", type: "number" },
-      { key: "quark_min_video_size_mb", label: "最小视频大小（MB）", type: "number" },
+      { key: "play_url_cache_ttl", label: "播放地址缓存（秒）", type: "number", min: 10, max: 3600 },
+      { key: "quark_min_video_size_mb", label: "最小视频大小（MB）", type: "number", min: 0, max: 10240 },
     ],
     summaries: [
       { label: "账号凭据", keys: ["quark_cookie"], configured: true },
@@ -78,7 +78,7 @@ const sections: Section[] = [
       { key: "tmdb_language", label: "元数据语言" },
       { key: "tmdb_read_access_token", label: "API 读访问令牌", type: "password", wide: true },
       { key: "tmdb_api_key", label: "API Key", type: "password", help: "令牌与 API Key 配置任意一种即可" },
-      { key: "tmdb_movie_release_delay_days", label: "电影上映后等待天数", type: "number" },
+      { key: "tmdb_movie_release_delay_days", label: "电影上映后等待天数", type: "number", min: 0, max: 3650 },
     ],
     summaries: [
       { label: "热门数据源", keys: ["trending_source"] },
@@ -109,7 +109,7 @@ const sections: Section[] = [
     fields: [
       { key: "openlist_url", label: "OpenList 地址", wide: true },
       { key: "openlist_username", label: "管理员用户名" },
-      { key: "openlist_password", label: "管理员密码", type: "password" },
+      { key: "openlist_password", label: "管理员密码", type: "password", help: "填写后测试连接会同步验证管理员登录凭据" },
       { key: "webdav_url", label: "WebDAV 地址", wide: true },
       { key: "openlist_webdav_user", label: "WebDAV 用户名" },
       { key: "openlist_webdav_password", label: "WebDAV 密码", type: "password" },
@@ -149,8 +149,8 @@ const sections: Section[] = [
         help: "可设置 8–512 MB；用于普通或有明确结束位置的请求。Emby/SenPlayer 的开放 Range 会保持连续传输，避免按固定大小反复断线。",
         visibleWhen: { key: "playback_proxy_chunk_mode", value: "manual" },
       },
-      { key: "transfer_wait_timeout", label: "播放准备超时（秒）", type: "number" },
-      { key: "transfer_poll_interval", label: "状态轮询间隔（秒）", type: "number" },
+      { key: "transfer_wait_timeout", label: "播放准备超时（秒）", type: "number", min: 5, max: 600 },
+      { key: "transfer_poll_interval", label: "状态轮询间隔（秒）", type: "number", min: 0.2, max: 60 },
     ],
     summaries: [
       { label: "播放模式", keys: ["playback_mode"] },
@@ -164,10 +164,10 @@ const sections: Section[] = [
     title: "后台任务",
     desc: "补库与索引任务的性能参数",
     fields: [
-      { key: "catalog_supplement_target_concurrency", label: "补库目标并发", type: "number" },
-      { key: "quark_share_candidate_concurrency", label: "夸克候选验证并发", type: "number" },
-      { key: "catalog_supplement_batch_size", label: "补库批量大小", type: "number" },
-      { key: "search_index_prefetch_concurrency", label: "索引预抓取并发", type: "number" },
+      { key: "catalog_supplement_target_concurrency", label: "补库目标并发", type: "number", min: 1, max: 128 },
+      { key: "quark_share_candidate_concurrency", label: "夸克候选验证并发", type: "number", min: 1, max: 512 },
+      { key: "catalog_supplement_batch_size", label: "补库批量大小", type: "number", min: 1, max: 2000 },
+      { key: "search_index_prefetch_concurrency", label: "索引预抓取并发", type: "number", min: 1, max: 64 },
     ],
     summaries: [
       { label: "补库目标并发", keys: ["catalog_supplement_target_concurrency"] },
@@ -320,10 +320,17 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
     setTestResult(null);
   };
 
+  const clearKeys = savableDirty.filter(
+    (key) => Boolean(group[key]?.secret) && values[key] === "" && Boolean(original[key]),
+  );
+
   const save = useMutation({
     mutationFn: () => api<SettingsResponse>("/api/v1/settings", {
       method: "PATCH",
-      body: JSON.stringify({ values: Object.fromEntries(savableDirty.map((key) => [key, values[key]])) }),
+      body: JSON.stringify({
+        values: Object.fromEntries(savableDirty.filter((key) => !clearKeys.includes(key)).map((key) => [key, values[key]])),
+        ...(clearKeys.length ? { clear_keys: clearKeys } : {}),
+      }),
     }),
     onSuccess: async () => {
       await client.invalidateQueries({ queryKey: ["settings"] });
@@ -336,7 +343,11 @@ function SettingsDialog({ section, group, onClose, onNotice }: {
   const test = useMutation({
     mutationFn: () => api<{ ok: boolean; message: string }>("/api/v1/settings/validate", {
       method: "POST",
-      body: JSON.stringify({ target: section.key, values }),
+      body: JSON.stringify({
+        target: section.key,
+        values,
+        ...(clearKeys.length ? { clear_keys: clearKeys } : {}),
+      }),
     }),
     onSuccess: setTestResult,
     onError: (error) => setTestResult({ ok: false, message: (error as Error).message }),

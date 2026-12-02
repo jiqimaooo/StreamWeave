@@ -298,9 +298,13 @@ async def deep_probe_personal_file(
     adapter: QuarkTransferAdapter,
     personal: PersonalFile,
     media_file: MediaFile,
+    *,
+    prefix_bytes: int = 0,
 ) -> dict[str, Any]:
-    """Read at most 24 MiB and run ffprobe on a sparse local sample."""
-    size = int(personal.size or media_file.file_size or 0)
+    """Read bounded samples and run ffprobe, using a seekable local bridge for large VBR files."""
+    raw_size = int(personal.size or media_file.file_size or 0)
+    prefix = max(0, int(prefix_bytes or 0))
+    size = raw_size - prefix
     if size <= 0:
         raise RuntimeError("文件大小未知，无法执行有边界的深入探测")
     play = await adapter.get_playback_url(None, personal.file_id)
@@ -324,7 +328,13 @@ async def deep_probe_personal_file(
                     if sampled_bytes >= MAX_SAMPLE_BYTES:
                         break
                     end = min(size - 1, start + sample_size - 1)
-                    data = await _read_range(client, play.url, play.headers, start, end)
+                    data = await _read_range(
+                        client,
+                        play.url,
+                        play.headers,
+                        start + prefix,
+                        end + prefix,
+                    )
                     target.seek(start)
                     target.write(data)
                     sampled_bytes += len(data)
@@ -352,6 +362,36 @@ async def deep_probe_personal_file(
             except RuntimeError:
                 windows.append({"packets": []})
         sample_result = _assess_packet_windows(windows, int(video.get("index", 0)))
+        # For large VBR files, the midpoint timestamp can lie outside the static
+        # byte-midpoint sparse chunk. Fall back to a byte-capped HTTP bridge so
+        # ffprobe seeks directly to the exact container offset for missing windows.
+        if not sample_result["complete"] and size > MAX_SAMPLE_BYTES and len(starts_seconds) > 1:
+            from internal.playback.interval_probe import ProbeBridge
+
+            video_idx = int(video.get("index", 0))
+            bridge_budget = max(MAX_SAMPLE_BYTES, 32 * 1024 * 1024)
+            async with httpx.AsyncClient(timeout=20, follow_redirects=True) as bridge_client:
+                bridge = ProbeBridge(
+                    bridge_client,
+                    play.url,
+                    play.headers,
+                    raw_size,
+                    limit=bridge_budget,
+                    prefix_bytes=prefix,
+                )
+                async with bridge.serve() as bridge_url:
+                    for idx, start_second in enumerate(starts_seconds):
+                        existing_pts = _video_points(windows[idx].get("packets") or [], video_idx)
+                        if len(existing_pts) >= 10 and existing_pts[-1] - existing_pts[0] >= 0.25:
+                            continue
+                        try:
+                            windows[idx] = await _run_ffprobe(
+                                bridge_url, intervals=f"{start_second:.3f}%+5"
+                            )
+                        except RuntimeError:
+                            pass
+                sampled_bytes += bridge.downloaded
+            sample_result = _assess_packet_windows(windows, video_idx)
         gap_count = sample_result["timestamp_gap_count"]
         max_gap = sample_result["largest_timestamp_gap_seconds"]
         reasons = []

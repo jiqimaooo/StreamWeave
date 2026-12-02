@@ -37,10 +37,11 @@ async def list_watchlist(db: DbSession, admin: CurrentAdmin,
     rows = (await db.execute(select(WatchlistEntry, CatalogTarget).join(
         CatalogTarget, WatchlistEntry.target_id == CatalogTarget.id,
     ).order_by(WatchlistEntry.created_at.desc(), WatchlistEntry.id).offset(offset).limit(limit))).all()
-    task = await db.get(TaskState, "catalog_supplement")
+    # Subscriptions are driven continuously by watchlist_maintenance_loop via the
+    # manual-run path regardless of internal catalog_supplement's schedule state.
     return {"items": [watchlist_payload(entry, target) for entry, target in rows],
             "total": (await db.execute(select(func.count()).select_from(WatchlistEntry))).scalar_one(),
-            "supplement_paused": bool(task and task.paused)}
+            "supplement_paused": False}
 
 
 @router.post("")
@@ -79,6 +80,8 @@ async def resume_watchlist(entry_id: str, db: DbSession, admin: CurrentAdmin):
         entry, target = await _entry(db, entry_id)
         entry.paused = False
         if target.status != CatalogTargetStatus.matched:
+            from internal.incidents import resolve_incident
+            await resolve_incident(db, f"catalog_failure:{target.id}")
             target.status = CatalogTargetStatus.pending
             target.next_search_at = datetime.now(timezone.utc)
         return watchlist_payload(entry, target)

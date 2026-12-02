@@ -61,9 +61,10 @@ export default function LogsDrawer({ onClose }: { onClose: () => void }) {
       return api<EventPage>(`/api/v1/system/events?${params}`);
     },
     getNextPageParam: (last) => last.next_cursor,
-    refetchInterval: 8000,
+    refetchInterval: (q) => ((q.state.data?.pages.length ?? 0) > 1 ? false : 8000),
   });
   const rows = query.data?.pages.flatMap((page) => page.items) || [];
+  const browsingHistory = (query.data?.pages.length ?? 0) > 1;
 
   const openFullPage = () => {
     navigate("/logs");
@@ -73,14 +74,14 @@ export default function LogsDrawer({ onClose }: { onClose: () => void }) {
   return (
     <Drawer
       title="实时日志"
-      desc="最新系统事件，每 8 秒自动刷新"
+      desc={browsingHistory ? "正在浏览历史日志，已暂停自动刷新" : "最新系统事件，每 8 秒自动刷新"}
       onClose={onClose}
       headerExtra={
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Segmented value={level} options={levelOptions} onChange={setLevel} label="按级别筛选" size="sm" />
           <span className="inline-flex items-center gap-1.5 text-2xs text-ink-faint">
-            <StatusDot tone="success" pulse />
-            实时跟随
+            <StatusDot tone={browsingHistory ? "default" : "success"} pulse={!browsingHistory} />
+            {browsingHistory ? "历史模式" : "实时跟随"}
           </span>
         </div>
       }
@@ -187,6 +188,7 @@ function LevelBadge({ level }: { level: string }) {
 
 function formatTime(value: string) {
   return new Date(value).toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
     hour12: false,
     month: "2-digit",
     day: "2-digit",

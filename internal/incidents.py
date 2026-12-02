@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -119,12 +120,21 @@ async def record_incident(
     return row
 
 
-async def resolve_incident(session: AsyncSession, dedup_key: str) -> None:
+async def resolve_incident(
+    session: AsyncSession,
+    dedup_key: str,
+    *,
+    reset_fingerprint: bool = False,
+) -> None:
     row = (await session.execute(select(Incident).where(Incident.dedup_key == dedup_key))).scalar_one_or_none()
-    if row is not None and row.status != "resolved":
+    if row is None:
+        return
+    if row.status != "resolved":
         row.status, row.resolved_at = "resolved", datetime.now(timezone.utc)
         if row.notification_status in {"pending", "retry"}:
             row.notification_status = "cancelled"
+    if reset_fingerprint and not str(row.fingerprint or "").startswith("resolved:"):
+        row.fingerprint = f"resolved:{row.fingerprint}"[:128]
 
 
 def incident_payload(row: Incident) -> dict:
@@ -141,9 +151,13 @@ def incident_payload(row: Incident) -> dict:
 
 async def sync_incidents(session: AsyncSession) -> int:
     """Reconcile current evidence; dedicated resource/generator hooks report theirs."""
+    from internal.monitoring import INTERNAL_TASK_KEYS
+
     count = 0
     tasks = (await session.execute(select(TaskState))).scalars().all()
     for task in tasks:
+        if task.key in INTERNAL_TASK_KEYS:
+            continue
         if task.status in {"failed", "interrupted", "partial"}:
             details = _json(task.result_detail)
             message = task.last_error or str(details.get("error") or task.phase or "任务未完成，请查看运行日志后重试")
@@ -187,7 +201,7 @@ async def sync_incidents(session: AsyncSession) -> int:
     for incident in open_health:
         file_id = _json(incident.context).get("media_file_id")
         file = await session.get(MediaFile, file_id) if file_id else None
-        if file is None or file.status != ItemStatus.active or file.health_status in {"healthy", "ok"}:
+        if file is None or file.status != ItemStatus.active or file.health_status in {"healthy", "ok", "unknown"}:
             await resolve_incident(session, incident.dedup_key)
     await session.flush()
     return count
@@ -208,25 +222,46 @@ async def deliver_notifications(session: AsyncSession, *, transport=None, limit:
         or_(Incident.next_notification_at.is_(None), Incident.next_notification_at <= now),
     ).order_by(Incident.first_seen_at).limit(max(1, min(limit, 5))).with_for_update(skip_locked=True))).scalars().all()
     result = {"sent": 0, "failed": 0, "enabled": True}
+    if not rows:
+        return result
+
+    async def _send_one(client: httpx.AsyncClient, row: Incident) -> tuple[Incident, Exception | None]:
+        payload = {
+            "event": "streamweave.incident",
+            "id": row.id,
+            "kind": row.kind,
+            "severity": row.severity,
+            "title": row.title,
+            "message": row.message,
+            "action_path": row.action_path,
+            "occurrences": row.occurrences,
+        }
+        try:
+            async with client.stream(
+                "POST",
+                config["webhook_url"],
+                json=payload,
+                headers={"Idempotency-Key": f"{row.id}:{row.fingerprint}"},
+            ) as response:
+                if not 200 <= response.status_code < 300:
+                    raise ValueError(f"Webhook 返回 HTTP {response.status_code}")
+            return row, None
+        except Exception as exc:
+            return row, exc
+
     async with httpx.AsyncClient(transport=transport, timeout=5.0, follow_redirects=False, trust_env=False) as client:
-        for row in rows:
-            row.notification_attempts += 1
-            payload = {"event": "streamweave.incident", "id": row.id, "kind": row.kind,
-                       "severity": row.severity, "title": row.title, "message": row.message,
-                       "action_path": row.action_path, "occurrences": row.occurrences}
-            try:
-                async with client.stream("POST", config["webhook_url"], json=payload,
-                                         headers={"Idempotency-Key": f"{row.id}:{row.fingerprint}"}) as response:
-                    if not 200 <= response.status_code < 300:
-                        raise ValueError(f"Webhook 返回 HTTP {response.status_code}")
-                row.notification_status, row.notified_at = "sent", datetime.now(timezone.utc)
-                row.notification_error, row.next_notification_at = None, None
-                result["sent"] += 1
-            except Exception as exc:
-                # Exception URLs can carry webhook credentials; never store them.
-                row.notification_error = str(exc) if isinstance(exc, ValueError) else f"Webhook 请求失败（{type(exc).__name__}）"
-                row.notification_status = "failed" if row.notification_attempts >= 5 else "retry"
-                row.next_notification_at = now + timedelta(minutes=min(60, 2 ** row.notification_attempts))
-                result["failed"] += 1
+        outcomes = await asyncio.gather(*(_send_one(client, row) for row in rows))
+    for row, error in outcomes:
+        row.notification_attempts += 1
+        if error is None:
+            row.notification_status, row.notified_at = "sent", datetime.now(timezone.utc)
+            row.notification_error, row.next_notification_at = None, None
+            result["sent"] += 1
+        else:
+            # Exception URLs can carry webhook credentials; never store them.
+            row.notification_error = str(error) if isinstance(error, ValueError) else f"Webhook 请求失败（{type(error).__name__}）"
+            row.notification_status = "failed" if row.notification_attempts >= 5 else "retry"
+            row.next_notification_at = now + timedelta(minutes=min(60, 2 ** row.notification_attempts))
+            result["failed"] += 1
     await session.flush()
     return result

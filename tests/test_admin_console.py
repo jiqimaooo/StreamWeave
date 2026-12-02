@@ -24,6 +24,7 @@ def test_dashboard_catalog_counts_titles_not_episodes(tmp_path: Path):
         root / "电视剧" / "长剧甲 (2025)" / "{tmdb-2}" / "Season 1" / "S01E02.strm",
         root / "电视剧" / "韩国" / "长剧乙 (2026)" / "Season 1" / "S01E01.strm",
         root / "短剧" / "短剧甲" / "Season 1" / "S01E01.strm",
+        root / "综艺" / "中国" / "综艺甲 (2026)" / "Season 1" / "S01E01.strm",
         root / "动漫" / "动漫甲" / "Season 1" / "S01E01.strm",
         root / "纪录片" / "纪录片甲" / "Season 1" / "S01E01.strm",
     ]
@@ -35,6 +36,7 @@ def test_dashboard_catalog_counts_titles_not_episodes(tmp_path: Path):
         root / "电影" / "中国" / "电影乙 (2025)" / "movie.nfo",
         root / "电视剧" / "长剧甲 (2025)" / "tvshow.nfo",
         root / "电视剧" / "韩国" / "长剧乙 (2026)" / "tvshow.nfo",
+        root / "综艺" / "中国" / "综艺甲 (2026)" / "tvshow.nfo",
         root / "短剧" / "短剧甲" / "tvshow.nfo",
         root / "动漫" / "动漫甲" / "tvshow.nfo",
         root / "纪录片" / "纪录片甲" / "tvshow.nfo",
@@ -45,10 +47,11 @@ def test_dashboard_catalog_counts_titles_not_episodes(tmp_path: Path):
     (root / "电视剧" / "空目录").mkdir(parents=True)
 
     categories, strm_count = _scan_catalog(root)
-    assert strm_count == 8
+    assert strm_count == 9
     assert {row["key"]: row["count"] for row in categories} == {
         "movie": 2,
         "series": 2,
+        "variety": 1,
         "short_drama": 1,
         "anime": 1,
         "documentary": 1,

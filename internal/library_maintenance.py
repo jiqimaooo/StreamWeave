@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from internal.catalog.coordination import catalog_transaction
+from internal.common.leases import LeaseUnavailable
 from internal.common.logging import redact_text, safe_dict
 from internal.db.base import get_session_factory
 from internal.db.models import (
@@ -39,6 +41,29 @@ async def _save(key, workflow, phase):
                 stage.get("status") in {"success", "skipped"} for stage in workflow["stages"].values()):
             state.status = "success"
         await session.commit()
+
+
+def _workflow_totals(workflow: dict) -> dict:
+    stages = list((workflow.get("stages") or {}).values())
+    completed = sum(int(stage.get("completed") or 0) for stage in stages)
+    total = sum(int(stage.get("total") or stage.get("completed") or 0) for stage in stages)
+    success = sum(int((stage.get("result") or {}).get("success") or 0) for stage in stages)
+    failed = sum(int(stage.get("failed") or 0) for stage in stages)
+    errors: list[str] = []
+    for stage in stages:
+        for err in (stage.get("result") or {}).get("errors") or []:
+            errors.append(str(err))
+            if len(errors) >= 20:
+                break
+        if len(errors) >= 20:
+            break
+    return {
+        "completed": completed,
+        "total": max(total, completed),
+        "success": success,
+        "failed": failed,
+        **({"errors": errors} if errors else {}),
+    }
 
 
 async def _run_workflow(key, operations):
@@ -73,7 +98,8 @@ async def _run_workflow(key, operations):
             finished = status not in {"failed", "interrupted"} and (
                 name != "availability" or result.get("scan_complete", False))
             workflow["stages"][name] = {"status": status, "label": label, "finished": finished,
-                "completed": result.get("completed", 0), "failed": result.get("failed", 0),
+                "completed": result.get("completed", 0), "total": result.get("total", result.get("completed", 0)),
+                "failed": result.get("failed", 0),
                 "message": redact_text(str(result.get("phase") or result_error(result, status) or "已完成")),
                 "result": safe_dict({k: v for k, v in result.items() if k in {
                     "success", "removed", "protected", "pending", "pending_item_ids", "paths",
@@ -86,25 +112,34 @@ async def _run_workflow(key, operations):
             raise
         await _save(key, workflow, f"{label}：{status}")
         if not finished:
-            return {"status": "partial", "phase": result.get("phase") or f"{label}未完成，已保存进度"}
+            return {
+                **_workflow_totals(workflow),
+                "status": "partial",
+                "phase": result.get("phase") or f"{label}未完成，已保存进度",
+            }
     workflow["complete"] = True
     await _save(key, workflow, "本轮流程已完成")
     partial = any(s["status"] == "partial" for s in workflow["stages"].values())
-    return {"status": "partial" if partial else "success", "phase": "本轮流程已完成，部分项目待重试" if partial else "本轮流程已完成"}
+    return {
+        **_workflow_totals(workflow),
+        "status": "partial" if partial else "success",
+        "phase": "本轮流程已完成，部分项目待重试" if partial else "本轮流程已完成",
+    }
 
 
 async def _publication(settings, *, item_ids=None, cleanup_hot=False):
     async with get_session_factory()() as session:
         async with catalog_transaction(session):
-            pending = set((await session.scalars(select(MediaFile.media_item_id).join(
+            repair_pending = set((await session.scalars(select(MediaFile.media_item_id).join(
                 PlaybackRepairJob, PlaybackRepairJob.media_file_id == MediaFile.id,
-            ).where(PlaybackRepairJob.status != "success"))).all())
-            pending.update((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
+            ).where(PlaybackRepairJob.status.notin_(["success", "failed"])))).all())
+            target_pending = set((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
                 CatalogTarget.matched_media_item_id.is_not(None),
                 CatalogTarget.status == CatalogTargetStatus.pending,
             ))).all())
             if item_ids is not None:
-                pending.intersection_update(item_ids)
+                repair_pending.intersection_update(item_ids)
+                target_pending.intersection_update(item_ids)
             not_found = set((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
                 CatalogTarget.status == CatalogTargetStatus.not_found,
                 CatalogTarget.matched_media_item_id.is_not(None),
@@ -114,17 +149,23 @@ async def _publication(settings, *, item_ids=None, cleanup_hot=False):
             ).options(
                 selectinload(MediaItem.files).selectinload(MediaFile.sources),
             ))).all()
+            publishable_ids = {item.id for item in items if is_publishable_media(item)}
+            # Keep pending target protection for items that would otherwise be removed;
+            # already-publishable ongoing series should still publish newly added episodes.
+            pending = repair_pending | (target_pending - publishable_ids)
             # Metadata failure, absent identity, pending search and unknown sources are
             # not proof that a published directory should be withdrawn.
             protected = pending | {item.id for item in items
-                if not is_publishable_media(item) and (item.id not in not_found or any(
+                if item.id not in publishable_ids and (item.id not in not_found or any(
                     source.status != SourceStatus.invalid for file in item.files for source in file.sources))}
             saved_files = set((await session.scalars(select(MediaFile.id).join(
                 PersonalCopy, PersonalCopy.media_file_id == MediaFile.id,
             ).where(PersonalCopy.status == CopyStatus.ready))).all())
-            protected.update(item.id for item in items if any(file.id in saved_files and not any(
-                source.status == SourceStatus.available and source.share_file_id for source in file.sources
-            ) for file in item.files))
+            protected.update(item.id for item in items if item.id not in publishable_ids and any(
+                file.id in saved_files and not any(
+                    source.status == SourceStatus.available and source.share_file_id for source in file.sources
+                ) for file in item.files
+            ))
             generated = await CatalogGenerator(session, settings).generate_all(
                 item_ids=item_ids, preserve_item_ids=protected, fetch_episode_metadata=False,
                 cleanup_hot=cleanup_hot, preserve_artwork=True)
@@ -139,13 +180,24 @@ async def _refresh(settings, key="resource_availability"):
     async with get_session_factory()() as session:
         state = await session.get(TaskState, key)
         workflow = json.loads(state.result_detail or "{}").get("_workflow", {})
-        paths = workflow.get("stages", {}).get("publication", {}).get("result", {}).get("paths", [])
+        paths = list(workflow.get("stages", {}).get("publication", {}).get("result", {}).get("paths", []))
     client = EmbyClient(settings)
+    if not client.enabled:
+        return {"skipped": True, "phase": "未配置 Emby，跳过刷新"}
     if key == "tmdb_sync":
         anime = await client.sync_anime_library_path()
         if not anime.get("ok"):
             raise RuntimeError(anime.get("message") or "动漫媒体库更新失败")
-        paths += ["STRM/豆瓣热门电影", "STRM/豆瓣热门剧集", "STRM/豆瓣电影Top250"]
+        if hasattr(client, "sync_variety_library_paths"):
+            variety = await client.sync_variety_library_paths()
+            if not variety.get("ok"):
+                raise RuntimeError(variety.get("message") or "综艺媒体库更新失败")
+        paths += [
+            "STRM/豆瓣热门电影",
+            "STRM/豆瓣热门剧集",
+            "STRM/豆瓣热门综艺",
+            "STRM/豆瓣电影Top250",
+        ]
     if not paths:
         return {"success": 0, "phase": "目录无变更，无需刷新"}
     result = await client.notify_media_updated(paths)
@@ -178,9 +230,30 @@ async def run_catalog_update(settings, *, synchronize, prefetch, supplement):
         async with get_session_factory()() as session:
             state = await session.get(TaskState, "tmdb_sync")
             stages = json.loads(state.result_detail or "{}").get("_workflow", {}).get("stages", {})
+            sync_stage = stages.get("synchronize") or {}
+            sync_skipped = sync_stage.get("status") == "skipped"
             ids = {item_id for name in ("synchronize", "supplement")
                    for item_id in stages.get(name, {}).get("result", {}).get("item_ids", [])}
-        return await _publication(settings, item_ids=ids, cleanup_hot=True)
+            if not sync_skipped:
+                source = "douban_hot" if settings.trending_source == "douban" else "tmdb_trending"
+                ids.update((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
+                    CatalogTarget.source == source,
+                    CatalogTarget.status == CatalogTargetStatus.matched,
+                    CatalogTarget.matched_media_item_id.is_not(None),
+                ))).all())
+                ids.update((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
+                    CatalogTarget.collection_ranks.contains('"douban_top250":'),
+                    CatalogTarget.status == CatalogTargetStatus.matched,
+                    CatalogTarget.matched_media_item_id.is_not(None),
+                ))).all())
+                ids.update((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
+                    CatalogTarget.collection_ranks.contains('"douban_variety":'),
+                    CatalogTarget.status == CatalogTargetStatus.matched,
+                    CatalogTarget.matched_media_item_id.is_not(None),
+                ))).all())
+        if sync_skipped and not ids:
+            return {"success": 0, "failed": 0, "removed": 0, "paths": [], "phase": "目录无变更，跳过发布"}
+        return await _publication(settings, item_ids=ids, cleanup_hot=not sync_skipped)
     return await _run_workflow("tmdb_sync", {
         "synchronize": synchronize, "prefetch": lambda: prefetch_if_due(prefetch), "supplement": supplement,
         "publication": publish_updates, "refresh": lambda: _refresh(settings, "tmdb_sync"),
@@ -200,7 +273,8 @@ async def continue_library_cleanup(settings, *, repair=None):
         async with lease.keepalive():
             await _continue_cleanup(settings, repair=repair)
     finally:
-        await lease.release()
+        with suppress(LeaseUnavailable):
+            await lease.release()
 
 
 async def _continue_cleanup(settings, *, repair=None):
@@ -218,7 +292,10 @@ async def _continue_cleanup(settings, *, repair=None):
     async with get_session_factory()() as session:
         still_pending = set((await session.scalars(select(MediaFile.media_item_id).join(
             PlaybackRepairJob, PlaybackRepairJob.media_file_id == MediaFile.id,
-        ).where(MediaFile.media_item_id.in_(pending), PlaybackRepairJob.status != "success"))).all())
+        ).where(
+            MediaFile.media_item_id.in_(pending),
+            PlaybackRepairJob.status.notin_(["success", "failed"]),
+        ))).all())
         still_pending.update((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
             CatalogTarget.matched_media_item_id.in_(pending), CatalogTarget.status == CatalogTargetStatus.pending,
         ))).all())
@@ -230,12 +307,18 @@ async def _continue_cleanup(settings, *, repair=None):
     if result["failed"]:
         return
     if result["paths"]:
-        refresh = await EmbyClient(settings).notify_media_updated(result["paths"])
-        if not refresh.get("ok"):
-            return
+        client = EmbyClient(settings)
+        if client.enabled:
+            refresh = await client.notify_media_updated(result["paths"])
+            if not refresh.get("ok"):
+                return
     publication["result"]["pending_item_ids"] = sorted(still_pending | (settled & set(result["pending_item_ids"])))
     publication["result"]["pending"] = len(publication["result"]["pending_item_ids"])
     if not publication["result"]["pending"] and not publication.get("failed"):
         publication["status"] = "success"
         publication["message"] = "补源后的目录更新已完成"
+        repair_stage = workflow.get("stages", {}).get("repair")
+        if repair_stage and repair_stage.get("status") == "partial" and not repair_stage.get("failed"):
+            repair_stage["status"] = "success"
+            repair_stage["message"] = "补源已完成"
     await _save("resource_availability", workflow, "补源完成后的目录更新已处理")
