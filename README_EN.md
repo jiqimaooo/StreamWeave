@@ -26,6 +26,7 @@
 ## Table of Contents
 
 - [Overview](#overview)
+- [Screenshots](#screenshots)
 - [Key Features](#key-features)
 - [Architecture](#architecture)
 - [Library Layout](#library-layout)
@@ -44,6 +45,30 @@
 
 - Actual video files remain in your personal cloud drive cache folder; local storage holds only lightweight `.strm` files, metadata, and cached artwork.
 - Ships with a complete **Quark Drive** adapter (`mock` / `direct` / `real`), with a clean adapter boundary ready for additional cloud providers.
+
+---
+
+## Screenshots
+
+> Live screenshots from the StreamWeave Web Console (built with React, TypeScript & Vite, supporting light/dark themes and responsive mobile layout).
+
+### Dashboard — Library Overview & Recent Poster Wall
+
+![StreamWeave Dashboard](docs/screenshots/dashboard.webp)
+
+### Core Workspaces
+
+| Media Center (Poster Wall · Search & Replace · Watchlist) | Tasks & Sources (Schedules · Auto Quality Upgrade) |
+| :---: | :---: |
+| ![StreamWeave Media Center](docs/screenshots/media-hub.webp) | ![StreamWeave Tasks & Sources](docs/screenshots/automation-hub.webp) |
+
+| Settings (Quark QR Login · Encrypted Credentials) | Messages & Logs (Incidents · Events · Audit Trail) |
+| :---: | :---: |
+| ![StreamWeave Settings](docs/screenshots/settings.webp) | ![StreamWeave Messages & Logs](docs/screenshots/messages-hub.webp) |
+
+### Login Page
+
+![StreamWeave Login](docs/screenshots/login.webp)
 
 ---
 

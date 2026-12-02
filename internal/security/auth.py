@@ -19,6 +19,7 @@ from internal.config.settings import get_settings
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 ALGORITHM = "HS256"
+REFRESHED_TOKEN_HEADER = "X-Refreshed-Token"
 _LOCAL_REVOKED_JTIS: dict[str, float] = {}
 _PASSWORD_CHANGED_KEY_PREFIX = "auth_password_changed_at:"
 
@@ -59,6 +60,57 @@ def create_access_token(subject: str, extra: dict[str, Any] | None = None) -> st
     if extra:
         payload.update(extra)
     return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
+
+
+def should_renew_access_token(payload: dict[str, Any], now: float | None = None) -> bool:
+    """判断当前有效访问令牌是否需要滑动续期。
+
+    规则：只要距离上次签发已过 renew_interval（或距到期不足新的总有效期减去续期间隔，
+    例如旧版 24 小时令牌升级到 30 天后），就下发一枚延长满 30 天的新令牌。
+    """
+    settings = get_settings()
+    total_ttl_seconds = max(60, int(settings.access_token_expire_minutes) * 60)
+    renew_interval_seconds = min(
+        max(0, int(settings.access_token_renew_interval_minutes) * 60),
+        total_ttl_seconds // 2,
+    )
+    now_ts = time.time() if now is None else float(now)
+
+    raw_exp = payload.get("exp")
+    if raw_exp is not None:
+        try:
+            remaining = float(raw_exp) - now_ts
+            # 若剩余寿命已低于“总有效期 - 续期间隔”，触发滑动续期
+            if remaining <= total_ttl_seconds - renew_interval_seconds:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    raw_iat = payload.get("iat")
+    if raw_iat is not None:
+        try:
+            if now_ts - float(raw_iat) >= renew_interval_seconds:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    return False
+
+
+def renew_access_token(subject: str, payload: dict[str, Any]) -> str:
+    """复用同一会话 jti 签发新的 30 天滑动令牌，兼顾并发请求稳定与登出统一吊销。"""
+    now_ts = int(time.time())
+    extra: dict[str, Any] = {}
+    existing_jti = payload.get("jti")
+    if isinstance(existing_jti, str) and existing_jti:
+        extra["jti"] = existing_jti
+    raw_iat = payload.get("iat")
+    try:
+        old_iat = int(float(raw_iat)) if raw_iat is not None else now_ts
+    except (TypeError, ValueError):
+        old_iat = now_ts
+    extra["iat"] = max(now_ts, old_iat)
+    return create_access_token(subject, extra=extra)
 
 
 def _prune_local_revocations(now: float) -> None:

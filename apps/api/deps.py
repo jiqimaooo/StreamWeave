@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,9 +16,12 @@ from internal.db.base import get_db
 from internal.db.models import AdminUser, SystemSetting
 from internal.security.auth import (
     AuthError,
+    REFRESHED_TOKEN_HEADER,
     is_token_jti_revoked,
     password_changed_setting_key,
+    renew_access_token,
     require_token_payload,
+    should_renew_access_token,
 )
 
 security = HTTPBearer(auto_error=False)
@@ -36,7 +39,12 @@ async def get_redis():
     return await get_redis_client()
 
 
+_NO_RENEW_PATHS = ("/api/v1/auth/logout", "/api/v1/auth/change-password")
+
+
 async def get_current_admin(
+    request: Request,
+    response: Response,
     db: DbSession,
     creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security)],
 ) -> AdminUser:
@@ -65,6 +73,10 @@ async def get_current_admin(
                 )
         except ValueError:
             pass
+    if request.url.path not in _NO_RENEW_PATHS and should_renew_access_token(payload):
+        response.headers[REFRESHED_TOKEN_HEADER] = renew_access_token(user.username, payload)
+        if "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
     return user
 
 

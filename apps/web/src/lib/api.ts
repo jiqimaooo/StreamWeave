@@ -104,6 +104,14 @@ export async function api<T = unknown>(
     }
     throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
   }
+  const refreshedToken = res.headers.get("X-Refreshed-Token");
+  if (
+    refreshedToken &&
+    !path.includes("/auth/logout") &&
+    !path.includes("/auth/change-password")
+  ) {
+    setToken(refreshedToken);
+  }
   if (res.status === 204) return undefined as T;
   return res.json();
 }

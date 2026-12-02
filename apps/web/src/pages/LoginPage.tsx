@@ -6,7 +6,6 @@ import { resolveTheme, useTheme } from "../lib/theme";
 import { Alert, Button, Field, fieldClassLg, IconButton } from "../components/ui";
 import {
   BrandMark,
-  CheckIcon,
   EyeIcon,
   FilmIcon,
   MoonIcon,
@@ -74,7 +73,6 @@ export default function LoginPage() {
   const [rememberedUsername] = useState(readRememberedUsername);
   const [username, setUsername] = useState(rememberedUsername);
   const [password, setPassword] = useState("");
-  const [rememberUsername, setRememberUsername] = useState(Boolean(rememberedUsername));
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [revealed, setRevealed] = useState(false);
@@ -89,7 +87,7 @@ export default function LoginPage() {
         body: JSON.stringify({ username, password }),
       });
       setToken(res.access_token);
-      saveRememberedUsername(rememberUsername ? username : null);
+      saveRememberedUsername(username.trim() || null);
       const redirect = new URLSearchParams(window.location.search).get("redirect");
       navigate(isSafeInternalPath(redirect) && redirect !== "/login" ? redirect : "/", true);
     } catch (err) {
@@ -100,7 +98,7 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="grid min-h-screen bg-canvas lg:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)]">
+    <div className="grid min-h-[100dvh] bg-canvas lg:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)]">
       {/* 品牌面：小屏折叠为顶部条 */}
       <section className="relative hidden overflow-hidden bg-brand px-12 py-14 text-brand-ink lg:flex lg:flex-col lg:justify-between">
         <div className="sw-grid-pattern absolute inset-0 opacity-60" aria-hidden="true" />
@@ -151,8 +149,8 @@ export default function LoginPage() {
       </section>
 
       {/* 表单面 */}
-      <section className="relative flex items-center justify-center px-5 py-12 sm:px-10">
-        <div className="absolute right-5 top-5 sm:right-8 sm:top-8">
+      <section className="relative flex items-center justify-center px-5 pb-[calc(3rem+env(safe-area-inset-bottom))] pt-[calc(3rem+env(safe-area-inset-top))] sm:px-10">
+        <div className="absolute right-5 top-[calc(1.25rem+env(safe-area-inset-top))] sm:right-8 sm:top-8">
           <IconButton
             label={isDark ? "切换浅色模式" : "切换深色模式"}
             onClick={() => setMode(isDark ? "light" : "dark")}
@@ -212,35 +210,15 @@ export default function LoginPage() {
               </div>
             </Field>
 
-            <label className="sw-focus inline-flex cursor-pointer items-center gap-2 rounded-field text-xs text-ink-soft">
-              <input
-                type="checkbox"
-                className="sr-only"
-                checked={rememberUsername}
-                onChange={(event) => {
-                  const checked = event.target.checked;
-                  setRememberUsername(checked);
-                  if (!checked) saveRememberedUsername(null);
-                }}
-              />
-              <span
-                className={`grid size-4 place-items-center rounded-[0.3rem] border transition-colors ${
-                  rememberUsername
-                    ? "border-solid bg-solid text-solid-ink"
-                    : "border-line-strong bg-surface"
-                }`}
-                aria-hidden="true"
-              >
-                {rememberUsername && <CheckIcon className="size-3" />}
-              </span>
-              <span>记住用户名</span>
-            </label>
-
             {error && <Alert tone="danger">{error}</Alert>}
 
             <Button type="submit" disabled={loading} loading={loading} className="w-full">
               {loading ? "登录中…" : "登录"}
             </Button>
+
+            <p className="pt-1 text-center text-2xs text-ink-faint">
+              30 天内活跃自动续期，无需重复登录
+            </p>
           </form>
         </div>
       </section>

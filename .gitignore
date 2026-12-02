@@ -15,6 +15,7 @@
 .claude/
 docker-compose.override.yml
 LOCAL_ACCESS.md
+LOCAL_CHANGELOG.md
 *.dump
 *.bak
 *.orig

@@ -27,7 +27,12 @@ export function resolveTheme(mode: ThemeMode): "light" | "dark" {
 }
 
 export function applyTheme(mode: ThemeMode) {
-  document.documentElement.setAttribute("data-theme", resolveTheme(mode));
+  const resolved = resolveTheme(mode);
+  document.documentElement.setAttribute("data-theme", resolved);
+  const meta = document.getElementById("sw-theme-color");
+  if (meta) {
+    meta.setAttribute("content", resolved === "dark" ? "#0b0c0f" : "#f6f7fa");
+  }
 }
 
 export function setThemeMode(mode: ThemeMode) {

@@ -70,6 +70,52 @@ async def test_change_password_invalidates_old_tokens_and_issues_fresh_token(cli
 
 
 @pytest.mark.asyncio
+async def test_sliding_access_token_renews_and_shares_session_revocation(client, session):
+    import time
+    from internal.security.auth import (
+        REFRESHED_TOKEN_HEADER,
+        create_access_token,
+        decode_access_token,
+    )
+
+    now = int(time.time())
+    # 模拟 2 小时前签发、剩余约 28 天的旧令牌（超过 1 小时续期间隔）
+    aging_token = create_access_token(
+        "admin",
+        extra={
+            "iat": now - 7200,
+            "exp": now + 28 * 86400,
+        },
+    )
+    aging_payload = decode_access_token(aging_token)
+
+    me_resp = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {aging_token}"})
+    assert me_resp.status_code == 200
+    refreshed = me_resp.headers.get(REFRESHED_TOKEN_HEADER)
+    assert refreshed, "Expected sliding token renewal header"
+
+    refreshed_payload = decode_access_token(refreshed)
+    assert refreshed_payload["sub"] == "admin"
+    assert refreshed_payload["jti"] == aging_payload["jti"]
+    assert refreshed_payload["exp"] > aging_payload["exp"] + 86400
+
+    # 使用刚续签的令牌立即再次请求，未满续期间隔不应重复重签
+    second_resp = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {refreshed}"})
+    assert second_resp.status_code == 200
+    assert second_resp.headers.get(REFRESHED_TOKEN_HEADER) is None
+
+    # 登出后，同会话的新旧令牌应一并失效
+    logout_resp = await client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {refreshed}"})
+    assert logout_resp.status_code == 200
+    assert logout_resp.headers.get(REFRESHED_TOKEN_HEADER) is None
+
+    after_old = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {aging_token}"})
+    after_new = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {refreshed}"})
+    assert after_old.status_code == 401
+    assert after_new.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_dashboard_summary_and_settings_runtime_metadata(client, auth_headers, session):
     await record_incident(
         session,

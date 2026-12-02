@@ -26,6 +26,7 @@
 ## 目录
 
 - [项目简介](#项目简介)
+- [界面预览](#界面预览)
 - [核心特性](#核心特性)
 - [系统架构](#系统架构)
 - [媒体库目录结构](#媒体库目录结构)
@@ -44,6 +45,30 @@
 
 - 真实视频文件始终保存在用户个人云盘缓存目录中，**不向本地硬盘下载完整视频**；
 - 当前内置首个完整云盘适配器为 **夸克网盘（Quark）**，适配器层抽象解耦，便于扩展其他云盘 Provider。
+
+---
+
+## 界面预览
+
+> 以下为实际运行环境中的 Web 管理后台截图（基于 React + TypeScript + Vite，支持浅色 / 深色主题与移动端自适应）。
+
+### 首页总览 — 影音库看板与最近入库海报墙
+
+![StreamWeave 首页总览](docs/screenshots/dashboard.webp)
+
+### 核心工作台
+
+| 影视中心（海报墙 · 搜片换源 · 追更） | 任务与源（定时调度 · 画质自动洗版） |
+| :---: | :---: |
+| ![StreamWeave 影视中心](docs/screenshots/media-hub.webp) | ![StreamWeave 任务与源](docs/screenshots/automation-hub.webp) |
+
+| 系统设置（夸克扫码登录 · 加密凭据管理） | 消息与日志（异常处理 · 系统日志 · 审计） |
+| :---: | :---: |
+| ![StreamWeave 系统设置](docs/screenshots/settings.webp) | ![StreamWeave 消息与日志](docs/screenshots/messages-hub.webp) |
+
+### 登录页
+
+![StreamWeave 登录页](docs/screenshots/login.webp)
 
 ---
 

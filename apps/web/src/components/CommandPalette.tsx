@@ -111,7 +111,7 @@ export function CommandPalette({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[70] flex animate-fade items-start justify-center bg-overlay/55 px-4 pt-[10vh] backdrop-blur-[3px]"
+      className="fixed inset-0 z-[70] flex animate-fade items-start justify-center bg-overlay/55 px-3.5 pb-[calc(1rem+env(safe-area-inset-bottom))] pt-[calc(env(safe-area-inset-top)+0.75rem)] backdrop-blur-[4px] sm:px-4 sm:pt-[10vh]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -150,7 +150,7 @@ export function CommandPalette({
           </button>
         </div>
 
-        <div className="max-h-[62vh] overflow-y-auto p-2">
+        <div className="max-h-[min(62dvh,calc(100dvh-10rem))] overflow-y-auto p-2">
           {/* 输入关键词时的搜片快捷动作 */}
           {keyword && (
             <div className="mb-2">

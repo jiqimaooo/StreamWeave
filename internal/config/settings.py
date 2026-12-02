@@ -39,7 +39,8 @@ class Settings(BaseSettings):
     )
     admin_username: str = "admin"
     admin_password: str = Field(default="admin123", repr=False)
-    access_token_expire_minutes: int = 60 * 24
+    access_token_expire_minutes: int = 60 * 24 * 30
+    access_token_renew_interval_minutes: int = Field(default=60, ge=0, le=60 * 24 * 15)
     play_token: str = Field(default="CLIENT_TOKEN_CHANGE_ME", repr=False)
     encryption_key: str = Field(default="0123456789abcdef0123456789abcdef", repr=False)
 

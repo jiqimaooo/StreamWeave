@@ -1,0 +1,26 @@
+{
+  "id": "/",
+  "name": "StreamWeave · 私人云端影库",
+  "short_name": "StreamWeave",
+  "description": "汇云端好片，织私人影院",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "background_color": "#f6f7fa",
+  "theme_color": "#f6f7fa",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

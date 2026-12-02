@@ -20,7 +20,7 @@ from adapters.quark.factory import shutdown_quark_adapters
 from internal.config.settings import get_settings
 from internal.db.base import close_db, get_session_factory, init_db
 from internal.db.models import AdminUser
-from internal.security.auth import hash_password
+from internal.security.auth import REFRESHED_TOKEN_HEADER, hash_password
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from fastapi.responses import JSONResponse
@@ -116,6 +116,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[REFRESHED_TOKEN_HEADER],
 )
 
 app.include_router(auth.router, prefix="/api/v1")

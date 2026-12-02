@@ -102,7 +102,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {items.length > 0 &&
         createPortal(
           <div
-            className="pointer-events-none fixed inset-x-4 top-4 z-[80] flex flex-col items-center gap-2 sm:items-end"
+            className="pointer-events-none fixed inset-x-4 top-[calc(env(safe-area-inset-top)+0.75rem)] z-[80] flex flex-col items-center gap-2 sm:top-4 sm:items-end"
             aria-live="polite"
           >
             {items.map((item) => {

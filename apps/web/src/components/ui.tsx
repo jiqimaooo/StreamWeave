@@ -775,7 +775,7 @@ export function Modal({
         role={role}
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`flex max-h-[92vh] w-full animate-sheet flex-col overflow-hidden rounded-t-panel border border-line bg-raised shadow-modal outline-hidden sm:rounded-panel ${widths}`}
+        className={`flex max-h-[92dvh] w-full animate-sheet flex-col overflow-hidden rounded-t-panel border border-line bg-raised shadow-modal outline-hidden sm:rounded-panel ${widths}`}
       >
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-5 py-4">
           <div className="flex min-w-0 items-start gap-3">
@@ -801,10 +801,18 @@ export function Modal({
           </IconButton>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">{children}</div>
+        <div
+          className={`min-h-0 flex-1 overflow-y-auto px-5 py-5 ${
+            footer ? "" : "pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-5"
+          }`}
+        >
+          {children}
+        </div>
 
         {footer && (
-          <div className="shrink-0 border-t border-line bg-fill/60 px-5 py-4">{footer}</div>
+          <div className="shrink-0 border-t border-line bg-fill/60 px-5 pb-[calc(1rem+env(safe-area-inset-bottom))] pt-4 sm:py-4">
+            {footer}
+          </div>
         )}
       </section>
     </div>,
@@ -845,9 +853,9 @@ export function Drawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="flex h-full w-full max-w-xl animate-slide-left flex-col border-l border-line bg-raised shadow-modal outline-hidden"
+        className="flex h-[100dvh] w-full max-w-xl animate-slide-left flex-col border-l border-line bg-raised shadow-modal outline-hidden"
       >
-        <div className="shrink-0 border-b border-line px-5 py-4">
+        <div className="shrink-0 border-b border-line px-5 pb-4 pt-[calc(1rem+env(safe-area-inset-top))] sm:py-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
               <h2 id={titleId} className="text-base font-semibold tracking-[-0.01em] text-ink">
@@ -861,9 +869,17 @@ export function Drawer({
           </div>
           {headerExtra && <div className="mt-3">{headerExtra}</div>}
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">{children}</div>
+        <div
+          className={`min-h-0 flex-1 overflow-y-auto px-5 py-5 ${
+            footer ? "" : "pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-5"
+          }`}
+        >
+          {children}
+        </div>
         {footer && (
-          <div className="shrink-0 border-t border-line bg-fill/60 px-5 py-3.5">{footer}</div>
+          <div className="shrink-0 border-t border-line bg-fill/60 px-5 pb-[calc(0.875rem+env(safe-area-inset-bottom))] pt-3.5 sm:py-3.5">
+            {footer}
+          </div>
         )}
       </aside>
     </div>,
@@ -954,7 +970,11 @@ export function Tabs<T extends string>({
 }) {
   return (
     <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-line">
-      <div role="tablist" aria-label={label} className="-mb-px flex items-center gap-1 overflow-x-auto">
+      <div
+        role="tablist"
+        aria-label={label}
+        className="sw-no-scrollbar -mx-4 -mb-px flex items-center gap-1 overflow-x-auto px-4 sm:mx-0 sm:px-0"
+      >
         {options.map((opt) => {
           const active = opt.value === value;
           return (
