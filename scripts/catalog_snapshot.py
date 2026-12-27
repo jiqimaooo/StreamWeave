@@ -108,8 +108,11 @@ async def _cmd_import(args: argparse.Namespace) -> int:
     if args.publish:
         async with factory() as db:
             gen = CatalogGenerator(db, settings)
-            # Generate STRM & NFO fast without blocking on tens of thousands of artwork downloads
-            gen_res = await gen.generate_all(download_artwork=False)
+            # Generate STRM & NFO fast without blocking on remote episode metadata fetches
+            gen_res = await gen.generate_all(
+                fetch_episode_metadata=False,
+                preserve_artwork=True,
+            )
             await db.commit()
             publish_summary = {"paths": len(gen_res.paths), "strm_files": gen_res.strm_files, "nfo_files": gen_res.nfo_files}
         emby = EmbyClient(settings)

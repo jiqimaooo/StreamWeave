@@ -16,7 +16,11 @@ from internal.db.models import (
     SourceStatus,
 )
 from internal.discovery.douban import DoubanClient
-from internal.discovery.hot_targets import sync_hot_targets, sync_top250_targets
+from internal.discovery.hot_targets import (
+    sync_hot_targets,
+    sync_top250_targets,
+    sync_variety_targets,
+)
 from internal.discovery.tmdb import TMDBClient
 
 
@@ -424,4 +428,85 @@ async def test_hot_sync_only_marks_items_with_active_files_as_matched(session):
     media_file.status = ItemStatus.active
     await session.flush()
     await sync_hot_targets(session, settings, StaticTMDB(), StaticDouban())
+    assert target.status == CatalogTargetStatus.matched
+
+
+@pytest.mark.asyncio
+async def test_variety_sync_requeues_ongoing_show_for_daily_catchup(session):
+    from datetime import datetime, timedelta, timezone
+
+    item = MediaItem(
+        id="variety-item",
+        media_type=MediaType.tv,
+        title="现在就出发",
+        year=2023,
+        tmdb_id="231620",
+        status=ItemStatus.active,
+        extra_meta=json.dumps(
+            {"content_kind": "variety", "series_status": "Returning Series"},
+            ensure_ascii=False,
+        ),
+    )
+    media_file = MediaFile(
+        id="variety-file",
+        media_item_id=item.id,
+        filename="S04E01.mkv",
+        status=ItemStatus.active,
+    )
+    source = MediaSource(
+        id="variety-source",
+        media_file_id=media_file.id,
+        provider="quark",
+        share_url="https://pan.quark.cn/s/var1",
+        share_file_id="fid-var-1",
+        status=SourceStatus.available,
+    )
+    target = CatalogTarget(
+        id="variety-target",
+        source="douban_variety",
+        source_rank=1,
+        media_type=MediaType.tv,
+        title=item.title,
+        year=item.year,
+        tmdb_id="231620",
+        status=CatalogTargetStatus.matched,
+        matched_media_item_id=item.id,
+        last_searched_at=datetime.now(timezone.utc) - timedelta(days=2),
+    )
+    session.add_all([item, media_file, source, target])
+    await session.flush()
+
+    class StaticDouban:
+        async def hot_variety(self):
+            return [{
+                "douban_id": "37111111",
+                "media_type": "tv",
+                "title": "现在就出发 第四季",
+                "year": 2026,
+                "rank": 1,
+            }]
+
+    class StaticTMDB:
+        async def search(self, media_type: str, title: str, year=None):
+            return [{
+                "id": 231620,
+                "name": "现在就出发",
+                "first_air_date": "2023-08-13",
+                "popularity": 50,
+            }]
+
+        @staticmethod
+        def _tv_is_available(first_air_date, *, today=None):
+            return True
+
+    settings = _settings("douban")
+    res = await sync_variety_targets(session, settings, StaticTMDB(), StaticDouban())
+    assert target.status == CatalogTargetStatus.pending
+    assert res.reprioritized >= 1
+
+    # Recently searched (<20h ago) should stay matched until the next daily cycle
+    target.last_searched_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    target.status = CatalogTargetStatus.matched
+    await session.flush()
+    await sync_variety_targets(session, settings, StaticTMDB(), StaticDouban())
     assert target.status == CatalogTargetStatus.matched

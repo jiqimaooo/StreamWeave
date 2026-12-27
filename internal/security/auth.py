@@ -160,6 +160,7 @@ def decode_access_token(token: str) -> dict[str, Any]:
         token,
         settings.secret_key,
         algorithms=[ALGORITHM],
+        leeway=5,
         options={"require": ["sub", "exp", "type"]},
     )
 

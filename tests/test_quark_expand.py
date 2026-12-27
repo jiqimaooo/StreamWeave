@@ -7,8 +7,10 @@ from sqlalchemy.orm import selectinload
 
 from internal.catalog.dedup import deduplicate_media_item_files
 from internal.catalog.quark_expand import (
+    detect_variety_split_seasons,
     episode_numbers,
     expand_quark_shares,
+    is_variety_bonus_video,
     materialize_verified_share,
 )
 from internal.db.models import (
@@ -355,3 +357,119 @@ async def test_disabled_short_drama_share_stays_as_one_show(session):
     assert [show.title for show in shows] == ["今日短剧汇总"]
     files = (await session.execute(select(MediaFile))).scalars().all()
     assert {row.media_item_id for row in files} == {show.id for show in shows}
+
+
+def test_variety_half_episode_numbering_and_bonus_filter():
+    videos = [
+        {"relative_path": "X现 在JCF 第4季/先导片上：沙滩.mkv", "file_name": "先导片上：沙滩.mkv"},
+        {"relative_path": "X现 在JCF 第4季/第1期上：落汤鸡.mkv", "file_name": "第1期上：落汤鸡.mkv"},
+        {"relative_path": "X现 在JCF 第4季/第1期下：狼人杀.mkv", "file_name": "第1期下：狼人杀.mkv"},
+        {"relative_path": "X现 在JCF 第4季/第1期加更：猜词.mkv", "file_name": "第1期加更：猜词.mkv"},
+        {"relative_path": "X现 在JCF 第4季/2026.12.13.第10期下：收官.mkv", "file_name": "2026.12.13.第10期下：收官.mkv"},
+        {"relative_path": "X现 在JCF 第4季/2026.12.19.特别加更：KTV.mkv", "file_name": "2026.12.19.特别加更：KTV.mkv"},
+    ]
+    assert is_variety_bonus_video(videos[0]["relative_path"])
+    assert not is_variety_bonus_video(videos[1]["relative_path"])
+    assert is_variety_bonus_video(videos[3]["relative_path"])
+    assert is_variety_bonus_video(videos[5]["relative_path"])
+
+    split_seasons = detect_variety_split_seasons(videos, is_variety=True)
+    assert split_seasons == {4}
+    assert episode_numbers(videos[1]["relative_path"], 1, split_half_seasons=split_seasons) == (4, 1)
+    assert episode_numbers(videos[2]["relative_path"], 2, split_half_seasons=split_seasons) == (4, 2)
+    assert episode_numbers(videos[4]["relative_path"], 3, split_half_seasons=split_seasons) == (4, 20)
+
+
+@pytest.mark.asyncio
+async def test_materialize_variety_splits_halves_filters_extras_and_uses_context_specs(session):
+    from internal.db.models import SearchIndexEntry
+
+    item = MediaItem(
+        id="variety-s4-show",
+        media_type=MediaType.tv,
+        title="现在就出发",
+        year=2023,
+        tmdb_id="231620",
+        extra_meta=json.dumps(
+            {
+                "content_kind": "variety",
+                "first_air_date": "2023-08-13",
+                "seasons": [{"season_number": 4, "episode_count": 20, "air_date": "2026-10-10"}],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    placeholder = MediaFile(
+        id="variety-s4-ph",
+        media_item_id=item.id,
+        filename="placeholder",
+        status=ItemStatus.active,
+    )
+    source = MediaSource(
+        id="variety-s4-src",
+        media_file_id=placeholder.id,
+        provider="quark",
+        share_url="https://pan.quark.cn/s/variety4k",
+        status=SourceStatus.available,
+    )
+    idx = SearchIndexEntry(
+        id="qsi_var4k",
+        share_url="https://pan.quark.cn/s/variety4k",
+        raw_title="现在就出发 第四季 (2026) 4K 臻彩MAX 中字",
+        normalized_text="现在就出发第四季20264k臻彩max中字",
+        year=2026,
+        status="available",
+    )
+    session.add_all([item, placeholder, source, idx])
+    await session.flush()
+
+    videos = [
+        {"fid": "f1", "parent_id": "p", "file_name": "第1期上：落汤鸡.mkv", "relative_path": "X现 在JCF 第4季/第1期上：落汤鸡.mkv", "size": 5_000_000_000},
+        {"fid": "f2", "parent_id": "p", "file_name": "第1期下：狼人杀.mkv", "relative_path": "X现 在JCF 第4季/第1期下：狼人杀.mkv", "size": 5_200_000_000},
+        {"fid": "f3", "parent_id": "p", "file_name": "第1期加更：猜词.mkv", "relative_path": "X现 在JCF 第4季/第1期加更：猜词.mkv", "size": 1_500_000_000},
+        {"fid": "f4", "parent_id": "p", "file_name": "2026.12.13.第10期下：收官.mkv", "relative_path": "X现 在JCF 第4季/2026.12.13.第10期下：收官.mkv", "size": 5_100_000_000},
+    ]
+    await materialize_verified_share(
+        session, MovieListingAdapter(), item, placeholder, source, videos
+    )
+    await session.flush()
+
+    rows = (
+        await session.execute(
+            select(MediaFile)
+            .where(MediaFile.media_item_id == item.id, MediaFile.status == ItemStatus.active)
+            .options(selectinload(MediaFile.episode))
+        )
+    ).scalars().all()
+    mapped = {(r.episode.season_number, r.episode.episode_number): r for r in rows if r.episode}
+    assert set(mapped) == {(4, 1), (4, 2), (4, 20)}
+    assert mapped[(4, 1)].resolution == "2160p / 4K"
+    assert is_variety_bonus_video("2026.08.30_迷妹专访_4K.mp4")
+    assert is_variety_bonus_video("2026.07.27_会客厅.mp4")
+    assert is_variety_bonus_video("2026.07.26_直播回放_4K.mp4")
+    assert is_variety_bonus_video("2026.09.05_福利篇第1期上_4K.mp4")
+
+
+@pytest.mark.asyncio
+async def test_search_local_candidates_focus_sort_works_without_name_error(session):
+    from internal.discovery.search_index import SearchCandidate, search_local_candidates, store_candidates
+
+    await store_candidates(
+        session,
+        [
+            SearchCandidate(
+                title="现在就出发 第四季 (2026) 4K HDR 高码率",
+                share_url="https://pan.quark.cn/s/focus4k001",
+            ),
+            SearchCandidate(
+                title="杂烩贴\n第一行无关\n第二行无关\n第三行无关\n现在就出发 第四季 1080p",
+                share_url="https://pan.quark.cn/s/focus1080",
+            ),
+        ],
+    )
+    await session.flush()
+    found = await search_local_candidates(session, "现在就出发", None, limit=10)
+    assert [c.share_url for c in found] == [
+        "https://pan.quark.cn/s/focus4k001",
+        "https://pan.quark.cn/s/focus1080",
+    ]

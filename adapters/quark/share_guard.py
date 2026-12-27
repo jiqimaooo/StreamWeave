@@ -10,7 +10,11 @@ from weakref import WeakKeyDictionary
 logger = logging.getLogger(__name__)
 
 REQUEST_INTERVAL = 0.6
+MAX_ADAPTIVE_INTERVAL = 3.5
+SUCCESS_STREAK_TO_DECAY = 10
 THROTTLE_BACKOFF_SECONDS: tuple[float, ...] = (15.0, 45.0, 120.0)
+THROTTLE_WINDOW_SECONDS = 300.0
+THROTTLE_WINDOW_LIMIT = 5
 CIRCUIT_OPEN_SECONDS = 300.0
 _states: WeakKeyDictionary = WeakKeyDictionary()
 
@@ -31,6 +35,9 @@ def _state() -> dict:
             "pace": asyncio.Lock(),
             "next_request": 0.0,
             "consecutive_throttles": 0,
+            "throttle_timestamps": [],
+            "adaptive_interval": REQUEST_INTERVAL,
+            "success_streak": 0,
             "cooldown_until": 0.0,
             "circuit_until": 0.0,
         }
@@ -62,6 +69,14 @@ def share_circuit_remaining_seconds() -> float:
     return max(0.0, state["circuit_until"] - time.monotonic())
 
 
+def current_request_interval() -> float:
+    try:
+        state = _state()
+    except RuntimeError:
+        return REQUEST_INTERVAL
+    return max(REQUEST_INTERVAL, float(state["adaptive_interval"]))
+
+
 def record_share_success() -> None:
     try:
         state = _state()
@@ -70,6 +85,17 @@ def record_share_success() -> None:
     state["consecutive_throttles"] = 0
     state["cooldown_until"] = 0.0
     state["circuit_until"] = 0.0
+    # Keep recent throttle_timestamps intact so intermittent 200/404 responses
+    # cannot mask persistent 403/429 throttling inside the sliding window.
+    streak = int(state["success_streak"]) + 1
+    if streak >= SUCCESS_STREAK_TO_DECAY:
+        state["success_streak"] = 0
+        state["adaptive_interval"] = max(
+            REQUEST_INTERVAL,
+            round(float(state["adaptive_interval"]) - 0.3, 3),
+        )
+    else:
+        state["success_streak"] = streak
 
 
 def record_share_throttle(status_code: int = 403) -> bool:
@@ -81,23 +107,38 @@ def record_share_throttle(status_code: int = 403) -> bool:
     now = time.monotonic()
     count = int(state["consecutive_throttles"]) + 1
     state["consecutive_throttles"] = count
-    if count > len(THROTTLE_BACKOFF_SECONDS):
+    state["success_streak"] = 0
+    window_cutoff = now - THROTTLE_WINDOW_SECONDS
+    timestamps = [ts for ts in state["throttle_timestamps"] if ts >= window_cutoff]
+    timestamps.append(now)
+    state["throttle_timestamps"] = timestamps
+    window_count = len(timestamps)
+    state["adaptive_interval"] = min(
+        MAX_ADAPTIVE_INTERVAL,
+        round(max(1.5, float(state["adaptive_interval"]) * 1.5), 3),
+    )
+
+    if count > len(THROTTLE_BACKOFF_SECONDS) or window_count >= THROTTLE_WINDOW_LIMIT:
         state["circuit_until"] = max(state["circuit_until"], now + CIRCUIT_OPEN_SECONDS)
         state["cooldown_until"] = max(state["cooldown_until"], state["circuit_until"])
         logger.warning(
-            "Quark share API throttled (HTTP %s x%s); circuit open for %.0fs",
+            "Quark share API throttled (HTTP %s consecutive=%s window_5m=%s); circuit open for %.0fs (interval=%.2fs)",
             status_code,
             count,
+            window_count,
             CIRCUIT_OPEN_SECONDS,
+            state["adaptive_interval"],
         )
         return True
     delay = THROTTLE_BACKOFF_SECONDS[count - 1]
     state["cooldown_until"] = max(state["cooldown_until"], now + delay)
     logger.warning(
-        "Quark share API throttled (HTTP %s x%s); backing off for %.0fs",
+        "Quark share API throttled (HTTP %s consecutive=%s window_5m=%s); backing off for %.0fs (interval=%.2fs)",
         status_code,
         count,
+        window_count,
         delay,
+        state["adaptive_interval"],
     )
     return False
 
@@ -130,5 +171,6 @@ async def share_request():
             wait_until = max(state["next_request"], state["cooldown_until"])
             if wait_until > now:
                 await asyncio.sleep(wait_until - now)
-            state["next_request"] = time.monotonic() + REQUEST_INTERVAL
+            interval = max(REQUEST_INTERVAL, float(state["adaptive_interval"]))
+            state["next_request"] = time.monotonic() + interval
         yield

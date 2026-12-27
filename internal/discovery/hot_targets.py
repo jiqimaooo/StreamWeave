@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import select
@@ -254,6 +254,63 @@ async def _load_hot_rows(
     return len(source_rows), [row for row in resolved if row is not None]
 
 
+_ONGOING_SERIES_STATUSES = {"returning series", "in production"}
+_ONGOING_RECHECK_INTERVAL = timedelta(hours=20)
+
+
+def _item_extra_meta(raw: str | None) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _needs_ongoing_recheck(
+    target: CatalogTarget,
+    item_meta: dict,
+    *,
+    now: datetime,
+) -> bool:
+    """Keep active/incomplete episodic hot targets eligible for daily episode catch-up."""
+    if target.media_type not in {MediaType.tv, MediaType.anime}:
+        return False
+    if target.status == CatalogTargetStatus.skipped:
+        return False
+    series_incomplete = item_meta.get("series_complete") is False
+    series_status = str(item_meta.get("series_status") or "").strip().lower()
+    is_ongoing = series_status in _ONGOING_SERIES_STATUSES
+    if not (series_incomplete or is_ongoing):
+        return False
+    last_searched = target.last_searched_at
+    if last_searched is not None:
+        if last_searched.tzinfo is None:
+            last_searched = last_searched.replace(tzinfo=timezone.utc)
+        if now - last_searched < _ONGOING_RECHECK_INTERVAL:
+            return False
+    return True
+
+
+def _apply_existing_item_status(
+    target: CatalogTarget,
+    media_item_id: str,
+    item_meta: dict,
+    *,
+    now: datetime,
+) -> bool:
+    """Update target status when a matching MediaItem exists; return True if newly queued."""
+    target.matched_media_item_id = media_item_id
+    if _needs_ongoing_recheck(target, item_meta, now=now):
+        target.status = CatalogTargetStatus.pending
+        target.next_search_at = None
+        return True
+    target.status = CatalogTargetStatus.matched
+    target.next_search_at = None
+    return False
+
+
 async def sync_hot_targets(
     session: AsyncSession,
     settings: Settings,
@@ -281,23 +338,30 @@ async def sync_hot_targets(
         (target.media_type, target.tmdb_id): target
         for target in (await session.execute(select(CatalogTarget))).scalars()
     }
-    existing_items = {
-        (media_type, tmdb_id): item_id
-        for media_type, tmdb_id, item_id in (
-            await session.execute(
-                select(MediaItem.media_type, MediaItem.tmdb_id, MediaItem.id)
-                .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
-                .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
-                .where(
-                    MediaItem.tmdb_id.is_not(None),
-                    MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
-                    MediaSource.status == SourceStatus.available,
-                    MediaSource.share_file_id.is_not(None),
-                )
-                .distinct()
+    now = datetime.now(timezone.utc)
+    existing_items: dict[tuple[MediaType, str], str] = {}
+    existing_items_meta: dict[str, dict] = {}
+    for media_type, tmdb_id, item_id, extra_meta in (
+        await session.execute(
+            select(
+                MediaItem.media_type,
+                MediaItem.tmdb_id,
+                MediaItem.id,
+                MediaItem.extra_meta,
             )
-        ).all()
-    }
+            .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
+            .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
+            .where(
+                MediaItem.tmdb_id.is_not(None),
+                MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
+                MediaSource.status == SourceStatus.available,
+                MediaSource.share_file_id.is_not(None),
+            )
+            .distinct()
+        )
+    ).all():
+        existing_items[(media_type, tmdb_id)] = item_id
+        existing_items_meta[item_id] = _item_extra_meta(extra_meta)
 
     seen: set[tuple[MediaType, str]] = set()
     for row in rows:
@@ -317,36 +381,44 @@ async def sync_hot_targets(
         media_item_id = existing_items.get(key)
         target = existing_targets.get(key)
         if target is None:
-            session.add(
-                CatalogTarget(
-                    id=_target_id(media_type, tmdb_id),
-                    source=source,
-                    source_rank=row.get("rank"),
-                    media_type=media_type,
-                    title=str(row["title"]),
-                    year=row.get("year"),
-                    tmdb_id=tmdb_id,
-                    status=(
-                        CatalogTargetStatus.matched
-                        if media_item_id
-                        else CatalogTargetStatus.pending
-                    ),
-                    matched_media_item_id=media_item_id,
-                )
+            new_target = CatalogTarget(
+                id=_target_id(media_type, tmdb_id),
+                source=source,
+                source_rank=row.get("rank"),
+                media_type=media_type,
+                title=str(row["title"]),
+                year=row.get("year"),
+                tmdb_id=tmdb_id,
+                status=CatalogTargetStatus.pending,
+                matched_media_item_id=media_item_id,
             )
-            result.created += 1
             if media_item_id:
-                result.already_matched += 1
+                queued = _apply_existing_item_status(
+                    new_target,
+                    media_item_id,
+                    existing_items_meta.get(media_item_id, {}),
+                    now=now,
+                )
+                if not queued:
+                    result.already_matched += 1
+            session.add(new_target)
+            result.created += 1
             continue
         target.source = source
         target.source_rank = row.get("rank")
         target.title = str(row["title"])
         target.year = row.get("year") or target.year
         if media_item_id:
-            target.matched_media_item_id = media_item_id
-            target.status = CatalogTargetStatus.matched
-            target.next_search_at = None
-            result.already_matched += 1
+            queued = _apply_existing_item_status(
+                target,
+                media_item_id,
+                existing_items_meta.get(media_item_id, {}),
+                now=now,
+            )
+            if queued:
+                result.reprioritized += 1
+            else:
+                result.already_matched += 1
             continue
         if target.status != CatalogTargetStatus.skipped:
             target.status = CatalogTargetStatus.pending
@@ -403,23 +475,30 @@ async def sync_top250_targets(
     existing_targets = {
         (target.media_type, target.tmdb_id): target for target in targets
     }
-    existing_items = {
-        (media_type, tmdb_id): item_id
-        for media_type, tmdb_id, item_id in (
-            await session.execute(
-                select(MediaItem.media_type, MediaItem.tmdb_id, MediaItem.id)
-                .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
-                .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
-                .where(
-                    MediaItem.tmdb_id.is_not(None),
-                    MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
-                    MediaSource.status == SourceStatus.available,
-                    MediaSource.share_file_id.is_not(None),
-                )
-                .distinct()
+    now = datetime.now(timezone.utc)
+    existing_items: dict[tuple[MediaType, str], str] = {}
+    existing_items_meta: dict[str, dict] = {}
+    for media_type, tmdb_id, item_id, extra_meta in (
+        await session.execute(
+            select(
+                MediaItem.media_type,
+                MediaItem.tmdb_id,
+                MediaItem.id,
+                MediaItem.extra_meta,
             )
-        ).all()
-    }
+            .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
+            .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
+            .where(
+                MediaItem.tmdb_id.is_not(None),
+                MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
+                MediaSource.status == SourceStatus.available,
+                MediaSource.share_file_id.is_not(None),
+            )
+            .distinct()
+        )
+    ).all():
+        existing_items[(media_type, tmdb_id)] = item_id
+        existing_items_meta[item_id] = _item_extra_meta(extra_meta)
 
     for row in rows:
         media_type = MediaType.movie
@@ -530,23 +609,30 @@ async def sync_variety_targets(
     existing_targets = {
         (target.media_type, target.tmdb_id): target for target in targets
     }
-    existing_items = {
-        (media_type, tmdb_id): item_id
-        for media_type, tmdb_id, item_id in (
-            await session.execute(
-                select(MediaItem.media_type, MediaItem.tmdb_id, MediaItem.id)
-                .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
-                .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
-                .where(
-                    MediaItem.tmdb_id.is_not(None),
-                    MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
-                    MediaSource.status == SourceStatus.available,
-                    MediaSource.share_file_id.is_not(None),
-                )
-                .distinct()
+    now = datetime.now(timezone.utc)
+    existing_items: dict[tuple[MediaType, str], str] = {}
+    existing_items_meta: dict[str, dict] = {}
+    for media_type, tmdb_id, item_id, extra_meta in (
+        await session.execute(
+            select(
+                MediaItem.media_type,
+                MediaItem.tmdb_id,
+                MediaItem.id,
+                MediaItem.extra_meta,
             )
-        ).all()
-    }
+            .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
+            .join(MediaSource, MediaSource.media_file_id == MediaFile.id)
+            .where(
+                MediaItem.tmdb_id.is_not(None),
+                MediaFile.status.in_([ItemStatus.active, ItemStatus.unmatched]),
+                MediaSource.status == SourceStatus.available,
+                MediaSource.share_file_id.is_not(None),
+            )
+            .distinct()
+        )
+    ).all():
+        existing_items[(media_type, tmdb_id)] = item_id
+        existing_items_meta[item_id] = _item_extra_meta(extra_meta)
 
     seen: set[tuple[MediaType, str]] = set()
     matched_item_ids: set[str] = set()
@@ -594,11 +680,17 @@ async def sync_variety_targets(
         target.title = str(row["title"])
         target.year = row.get("year") or target.year
         if media_item_id:
-            target.matched_media_item_id = media_item_id
-            target.status = CatalogTargetStatus.matched
-            target.next_search_at = None
+            queued = _apply_existing_item_status(
+                target,
+                media_item_id,
+                existing_items_meta.get(media_item_id, {}),
+                now=now,
+            )
             matched_item_ids.add(media_item_id)
-            result.already_matched += 1
+            if queued:
+                result.reprioritized += 1
+            else:
+                result.already_matched += 1
         elif target.status not in {CatalogTargetStatus.matched, CatalogTargetStatus.skipped}:
             target.status = CatalogTargetStatus.pending
             target.next_search_at = None

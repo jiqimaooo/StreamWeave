@@ -227,7 +227,7 @@ async def search_local_candidates(
 
     def _focus_score(raw: str) -> int:
         lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
-        first = normalize_resource_text(lines[0]) if lines else ""
+        first = normalize_search_text(lines[0]) if lines else ""
         in_first = bool(target and target in first)
         if in_first and len(lines) <= 2 and len(raw or "") <= 160:
             return 3
@@ -243,6 +243,7 @@ async def search_local_candidates(
         key=lambda value: (
             _focus_score(value.raw_title or ""),
             video_quality_rank({"file_name": value.raw_title}),
+            value.last_seen_at.timestamp() if value.last_seen_at else 0.0,
         ),
         reverse=True,
     ):

@@ -1,7 +1,7 @@
 import type React from "react";
 import { FormEvent, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../lib/api";
+import { api, getToken } from "../lib/api";
 import { formatShortTime } from "../lib/format";
 import {
   Alert,
@@ -20,6 +20,8 @@ import {
 } from "../components/ui";
 import {
   CloudIcon,
+  DatabaseIcon,
+  DownloadIcon,
   ExternalLinkIcon,
   EyeIcon,
   FilmIcon,
@@ -27,11 +29,13 @@ import {
   InboxIcon,
   KeyIcon,
   PlayCircleIcon,
+  RefreshIcon,
   ServerIcon,
   ShieldIcon,
   SlidersIcon,
   SparkleIcon,
   TrashIcon,
+  UploadIcon,
 } from "../components/icons";
 import { ChangePasswordModal } from "../components/ChangePasswordModal";
 import {
@@ -78,10 +82,11 @@ type SectionKey =
   | "openlist"
   | "playback"
   | "tasks"
+  | "snapshots"
   | "system";
 
 type ConfigSection = {
-  key: Exclude<SectionKey, "notifications" | "system">;
+  key: Exclude<SectionKey, "notifications" | "snapshots" | "system">;
   title: string;
   desc: string;
   fields: FieldDef[];
@@ -212,6 +217,7 @@ const navGroups: Array<{
     items: [
       { key: "playback", label: "播放链路", icon: <PlayCircleIcon className="size-4" /> },
       { key: "tasks", label: "任务并发", icon: <SlidersIcon className="size-4" /> },
+      { key: "snapshots", label: "目录快照", icon: <DatabaseIcon className="size-4" /> },
       { key: "system", label: "运行环境与安全", icon: <ShieldIcon className="size-4" /> },
     ],
   },
@@ -238,7 +244,7 @@ export default function SettingsPage() {
 
   const isSectionReady = (key: SectionKey): boolean | null => {
     if (key === "notifications") return Boolean(notifQuery.data?.enabled && notifQuery.data?.configured);
-    if (key === "system" || key === "playback" || key === "tasks") return null;
+    if (key === "system" || key === "playback" || key === "tasks" || key === "snapshots") return null;
     const sec = configSections[key];
     if (!sec.readyKeys) return null;
     if (key === "quark" && runtime?.quark_adapter_mode === "mock") return true;
@@ -298,6 +304,8 @@ export default function SettingsPage() {
             ) : (
               <LoadingState label="正在读取通知配置…" />
             )
+          ) : activeKey === "snapshots" ? (
+            <CatalogSnapshotPanel />
           ) : activeKey === "system" ? (
             <SystemAndSecurityPanel runtime={runtime} />
           ) : (
@@ -917,6 +925,315 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
         </div>
       </Card>
     </form>
+  );
+}
+
+type SnapshotItem = {
+  filename: string;
+  scope: "curated" | "full" | "custom";
+  size_bytes: number;
+  size_mb: number;
+  modified_at: string;
+};
+
+type SnapshotListResponse = {
+  items: SnapshotItem[];
+  busy: boolean;
+};
+
+type SnapshotExportResponse = {
+  filename: string;
+  scope: string;
+  size_bytes: number;
+  size_mb: number;
+  sha256_prefix: string;
+  counts: Record<string, number>;
+  skipped_unsafe_rows: number;
+  audit_passed: boolean;
+  audit_lines_scanned: number;
+};
+
+type SnapshotImportResponse = {
+  ok: boolean;
+  source: string;
+  imported: Record<string, number>;
+  audit_lines_scanned: number;
+  publish_queued: boolean;
+};
+
+function CatalogSnapshotPanel() {
+  const client = useQueryClient();
+  const toast = useToast();
+  const [exportScope, setExportScope] = useState<"curated" | "full">("curated");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [importSearchIndex, setImportSearchIndex] = useState(true);
+  const [publishAfterImport, setPublishAfterImport] = useState(true);
+  const [downloadingName, setDownloadingName] = useState<string | null>(null);
+  const [lastSummary, setLastSummary] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
+
+  const listQuery = useQuery({
+    queryKey: ["catalog-snapshots"],
+    queryFn: () => api<SnapshotListResponse>("/api/v1/catalog/snapshots"),
+  });
+
+  const exportMut = useMutation({
+    mutationFn: () =>
+      api<SnapshotExportResponse>("/api/v1/catalog/snapshots/export", {
+        method: "POST",
+        timeoutMs: 300_000,
+        body: JSON.stringify({
+          scope: exportScope,
+          include_search_index: true,
+          include_credits: true,
+        }),
+      }),
+    onSuccess: (res) => {
+      const msg = `已导出 ${res.filename}（${res.size_mb} MB，作品 ${res.counts.media_item ?? 0} 部，资源源 ${res.counts.media_source ?? 0} 条，安全审计扫描 ${res.audit_lines_scanned} 行全部通过）`;
+      setLastSummary({ tone: "success", text: msg });
+      toast.success("脱敏目录快照已导出并通过安全审计");
+      client.invalidateQueries({ queryKey: ["catalog-snapshots"] });
+    },
+    onError: (err: Error) => {
+      setLastSummary({ tone: "danger", text: `导出失败：${err.message}` });
+      toast.error(err.message);
+    },
+  });
+
+  const importMut = useMutation({
+    mutationFn: async (opts: { file?: File; localFilename?: string }) => {
+      const form = new FormData();
+      if (opts.file) form.append("file", opts.file);
+      if (opts.localFilename) form.append("local_filename", opts.localFilename);
+      form.append("import_search_index", String(importSearchIndex));
+      form.append("publish", String(publishAfterImport));
+      return api<SnapshotImportResponse>("/api/v1/catalog/snapshots/import", {
+        method: "POST",
+        timeoutMs: 600_000,
+        body: form,
+      });
+    },
+    onSuccess: (res) => {
+      const addedItems = res.imported.media_item ?? 0;
+      const addedSources = res.imported.media_source ?? 0;
+      const extra = res.publish_queued ? "；后台正在重建 STRM/NFO 并通知 Emby 刷新。" : "。";
+      setLastSummary({
+        tone: "success",
+        text: `快照 ${res.source} 导入完成：新增作品 ${addedItems} 部、资源源 ${addedSources} 条（已幂等跳过重复项）${extra}`,
+      });
+      setSelectedFile(null);
+      toast.success("目录快照导入成功");
+      client.invalidateQueries({ queryKey: ["catalog-snapshots"] });
+    },
+    onError: (err: Error) => {
+      setLastSummary({ tone: "danger", text: `导入失败：${err.message}` });
+      toast.error(err.message);
+    },
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (filename: string) =>
+      api<{ ok: boolean }>(`/api/v1/catalog/snapshots/${encodeURIComponent(filename)}`, {
+        method: "DELETE",
+      }),
+    onSuccess: () => {
+      toast.success("快照已删除");
+      client.invalidateQueries({ queryKey: ["catalog-snapshots"] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const handleDownload = async (filename: string) => {
+    setDownloadingName(filename);
+    try {
+      const token = getToken();
+      const res = await fetch(`/api/v1/catalog/snapshots/${encodeURIComponent(filename)}/download`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        throw new Error(`下载失败（HTTP ${res.status}）`);
+      }
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "下载快照失败");
+    } finally {
+      setDownloadingName(null);
+    }
+  };
+
+  const items = listQuery.data?.items ?? [];
+
+  return (
+    <div className="space-y-4">
+      <Card
+        title="导出脱敏目录快照"
+        desc="生成可安全迁移或分享的 .swsnap.gz 快照包；强制白名单脱敏并通过零敏感信息审计。"
+      >
+        <div className="space-y-4">
+          <Alert tone="info">
+            快照仅包含公开影视元数据与规范化分享链接，不含任何封面大图、夸克 Cookie、管理员密码、播放记录、个人缓存或内网地址；未通过安全审计的文件会自动销毁。
+          </Alert>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Segmented
+              value={exportScope}
+              label="快照导出范围"
+              onChange={(v) => setExportScope(v as "curated" | "full")}
+              options={[
+                { value: "curated", label: "精选开箱包（热门 + Top250 + 综艺）" },
+                { value: "full", label: "全量目录包（全部有效库与索引）" },
+              ]}
+            />
+            <Button
+              type="button"
+              disabled={exportMut.isPending || importMut.isPending}
+              loading={exportMut.isPending}
+              onClick={() => exportMut.mutate()}
+            >
+              <DownloadIcon className="size-3.5" />
+              立即导出快照
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      <Card
+        title="上传并导入目录快照"
+        desc="上传任意合规的 .swsnap.gz 目录快照，幂等合并入当前数据库（重复作品自动跳过，不覆盖个人配置）。"
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <input
+              type="file"
+              accept=".gz,.swsnap.gz"
+              onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+              className="block max-w-full text-sm text-ink-soft file:mr-3 file:rounded-field file:border file:border-line file:bg-fill file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-ink hover:file:bg-surface"
+            />
+            <Button
+              type="button"
+              disabled={!selectedFile || importMut.isPending || exportMut.isPending}
+              loading={importMut.isPending}
+              onClick={() => selectedFile && importMut.mutate({ file: selectedFile })}
+            >
+              <UploadIcon className="size-3.5" />
+              校验并导入
+            </Button>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex items-center justify-between gap-3 rounded-card border border-line p-3">
+              <div>
+                <p className="text-sm font-medium text-ink">同步导入分享搜索索引</p>
+                <p className="mt-0.5 text-xs text-ink-faint">加速后续自动补库与定向搜索命中。</p>
+              </div>
+              <Switch
+                label="同步导入分享搜索索引"
+                checked={importSearchIndex}
+                onChange={() => setImportSearchIndex((v) => !v)}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-card border border-line p-3">
+              <div>
+                <p className="text-sm font-medium text-ink">导入后重建 STRM/NFO</p>
+                <p className="mt-0.5 text-xs text-ink-faint">后台快速生成目录并通知 Emby 扫描。</p>
+              </div>
+              <Switch
+                label="导入后重建 STRM/NFO"
+                checked={publishAfterImport}
+                onChange={() => setPublishAfterImport((v) => !v)}
+              />
+            </div>
+          </div>
+
+          {lastSummary && <Alert tone={lastSummary.tone}>{lastSummary.text}</Alert>}
+        </div>
+      </Card>
+
+      <Card
+        title="本机已有快照包"
+        desc="保存在服务端 snapshots 目录下的已审计快照，可下载留存或直接再次导入。"
+        action={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => listQuery.refetch()}
+            disabled={listQuery.isFetching}
+          >
+            <RefreshIcon className="size-3.5" />
+            刷新列表
+          </Button>
+        }
+      >
+        {listQuery.isLoading ? (
+          <LoadingState label="正在读取快照列表…" />
+        ) : items.length === 0 ? (
+          <p className="text-sm text-ink-faint">暂无本地快照文件，可在上方点击「立即导出快照」。</p>
+        ) : (
+          <div className="divide-y divide-line">
+            {items.map((item) => (
+              <div
+                key={item.filename}
+                className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate font-mono text-sm font-medium text-ink">{item.filename}</span>
+                    <Badge tone={item.scope === "curated" ? "accent" : item.scope === "full" ? "success" : "outline"}>
+                      {item.scope === "curated" ? "精选包" : item.scope === "full" ? "全量包" : "自定义"}
+                    </Badge>
+                  </div>
+                  <p className="mt-1 text-xs text-ink-faint">
+                    体积 {item.size_mb} MB · 生成于 {formatShortTime(item.modified_at)}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={downloadingName === item.filename}
+                    loading={downloadingName === item.filename}
+                    onClick={() => handleDownload(item.filename)}
+                  >
+                    <DownloadIcon className="size-3.5" />
+                    下载
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={importMut.isPending || exportMut.isPending}
+                    onClick={() => importMut.mutate({ localFilename: item.filename })}
+                  >
+                    导入
+                  </Button>
+                  <IconButton
+                    label={`删除 ${item.filename}`}
+                    size="sm"
+                    disabled={deleteMut.isPending}
+                    onClick={() => {
+                      if (window.confirm(`确认删除快照文件 ${item.filename}？`)) {
+                        deleteMut.mutate(item.filename);
+                      }
+                    }}
+                  >
+                    <TrashIcon className="size-3.5" />
+                  </IconButton>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
   );
 }
 

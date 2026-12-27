@@ -20,6 +20,9 @@ REGION_FOLDERS = {
     "中国", "美国", "日本", "韩国", "英国", "法国", "德国", "印度",
     "泰国", "加拿大", "澳大利亚", "西班牙", "意大利", "俄罗斯", "其他",
 }
+NOTIFY_COALESCE_THRESHOLD = 120
+NOTIFY_BATCH_SIZE = 80
+SERIES_REFRESH_MAX_ITEMS = 40
 LIBRARY_ORDER = (
     "豆瓣热门电影",
     "豆瓣热门剧集",
@@ -722,6 +725,24 @@ class EmbyClient:
         results.append(await self.refresh_library(None))
         return {"ok": all(r.get("ok") for r in results), "results": results}
 
+    async def _is_library_scan_running(self, client: httpx.AsyncClient, url: str) -> bool:
+        try:
+            tasks = await client.get(
+                f"{url}/ScheduledTasks",
+                headers=self._headers(),
+            )
+            tasks.raise_for_status()
+            return any(
+                str(task.get("State") or "").lower() == "running"
+                and (
+                    task.get("Key") == "RefreshLibrary"
+                    or task.get("Name") in {"Scan Media Library", "扫描媒体库"}
+                )
+                for task in tasks.json()
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
     async def notify_media_updated(self, paths: list[str]) -> dict[str, Any]:
         """Notify Emby about changed media folders without a full scan."""
         if not self.enabled:
@@ -738,7 +759,8 @@ class EmbyClient:
         url = self.settings.emby_url.rstrip("/")
         try:
             async with httpx.AsyncClient(
-                timeout=30.0, transport=self.transport
+                timeout=httpx.Timeout(60.0, connect=15.0),
+                transport=self.transport,
             ) as client:
                 roots_response = await client.get(
                     f"{url}/Library/PhysicalPaths",
@@ -748,8 +770,9 @@ class EmbyClient:
                 physical_roots = [Path(str(path)) for path in roots_response.json()]
 
                 mapped: set[str] = set()
+                matched_roots: set[str] = set()
                 for relative in relative_paths:
-                    matches: list[tuple[int, Path]] = []
+                    matches: list[tuple[int, Path, Path]] = []
                     for root in physical_roots:
                         try:
                             marker_index = root.parts.index("STRM")
@@ -759,10 +782,12 @@ class EmbyClient:
                         if relative.parts[: len(suffix)] != suffix:
                             continue
                         matches.append(
-                            (len(suffix), root.joinpath(*relative.parts[len(suffix) :]))
+                            (len(suffix), root, root.joinpath(*relative.parts[len(suffix) :]))
                         )
                     if matches:
-                        mapped.add(str(max(matches, key=lambda value: value[0])[1]))
+                        _, best_root, best_path = max(matches, key=lambda value: value[0])
+                        mapped.add(str(best_path))
+                        matched_roots.add(str(best_root))
 
                 if not mapped:
                     return {
@@ -771,24 +796,81 @@ class EmbyClient:
                         "message": "changed paths do not match Emby libraries",
                     }
 
-                response = await client.post(
-                    f"{url}/Library/Media/Updated",
-                    headers=self._headers(),
-                    json={
+                coalesced = False
+                if len(mapped) > NOTIFY_COALESCE_THRESHOLD:
+                    logger.info(
+                        "Coalescing %s changed Emby paths into %s library roots",
+                        len(mapped),
+                        len(matched_roots),
+                    )
+                    target_paths = sorted(matched_roots)
+                    coalesced = True
+                else:
+                    target_paths = sorted(mapped)
+
+                updated_count = 0
+                for start in range(0, len(target_paths), NOTIFY_BATCH_SIZE):
+                    batch = target_paths[start : start + NOTIFY_BATCH_SIZE]
+                    payload = {
                         "Updates": [
                             {"Path": path, "UpdateType": "Modified"}
-                            for path in sorted(mapped)
+                            for path in batch
                         ]
-                    },
+                    }
+                    last_exc: Exception | None = None
+                    for attempt in range(2):
+                        try:
+                            response = await client.post(
+                                f"{url}/Library/Media/Updated",
+                                headers=self._headers(),
+                                json=payload,
+                            )
+                            if response.status_code >= 500 and attempt == 0:
+                                await asyncio.sleep(1.5)
+                                continue
+                            response.raise_for_status()
+                            updated_count += len(batch)
+                            last_exc = None
+                            break
+                        except httpx.TimeoutException as exc:
+                            last_exc = exc
+                            if attempt == 0:
+                                await asyncio.sleep(1.5)
+                                continue
+                        except Exception as exc:  # noqa: BLE001
+                            last_exc = exc
+                            break
+                    if last_exc is not None:
+                        if isinstance(last_exc, httpx.TimeoutException) and await self._is_library_scan_running(client, url):
+                            logger.warning(
+                                "Emby incremental update timed out while library scan is already running (sent=%s/%s)",
+                                updated_count,
+                                len(target_paths),
+                            )
+                            return {
+                                "ok": True,
+                                "updated": updated_count,
+                                "skipped": True,
+                                "reason": "scan_running",
+                                "message": "library scan already running; incremental notification deferred",
+                            }
+                        raise last_exc
+
+                series_refresh = None
+                if not coalesced:
+                    series_refresh = await self._refresh_changed_series(client, mapped)
+                logger.info(
+                    "Emby incremental update paths=%s coalesced=%s",
+                    updated_count,
+                    coalesced,
                 )
-                response.raise_for_status()
-                series_refresh = await self._refresh_changed_series(client, mapped)
-                logger.info("Emby incremental update paths=%s", len(mapped))
-                result = {
+                result: dict[str, Any] = {
                     "ok": True,
-                    "updated": len(mapped),
+                    "updated": updated_count,
                     "message": "incremental update notified",
                 }
+                if coalesced:
+                    result["coalesced"] = True
                 if series_refresh is not None:
                     result["series_refreshed"] = series_refresh
                 return result
@@ -861,37 +943,53 @@ class EmbyClient:
         }
         if not series_paths:
             return None
-        response = await client.get(
-            f"{self.settings.emby_url.rstrip('/')}/Items",
-            headers=self._headers(),
-            params={
-                "Recursive": "true",
-                "IncludeItemTypes": "Series",
-                "Fields": "Path",
-                "Limit": 50000,
-            },
-        )
-        response.raise_for_status()
+        if len(series_paths) > SERIES_REFRESH_MAX_ITEMS:
+            logger.info(
+                "Skipping per-series Emby refresh for %s changed series (limit=%s); relying on incremental scan",
+                len(series_paths),
+                SERIES_REFRESH_MAX_ITEMS,
+            )
+            return None
+        try:
+            response = await client.get(
+                f"{self.settings.emby_url.rstrip('/')}/Items",
+                headers=self._headers(),
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Series",
+                    "Fields": "Path",
+                    "Limit": 50000,
+                },
+            )
+            response.raise_for_status()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby series listing skipped after incremental update: %s", exc)
+            return 0
         series_ids = {
             str(item.get("Id") or "")
             for item in (response.json().get("Items") or [])
             if str(item.get("Path") or "").rstrip("/") in series_paths
             and item.get("Id")
         }
+        refreshed = 0
         for item_id in series_ids:
-            refresh = await client.post(
-                f"{self.settings.emby_url.rstrip('/')}/Items/{item_id}/Refresh",
-                headers=self._headers(),
-                params={
-                    "Recursive": "true",
-                    "MetadataRefreshMode": "Default",
-                    "ImageRefreshMode": "FullRefresh",
-                    "ReplaceAllMetadata": "false",
-                    "ReplaceAllImages": "false",
-                },
-            )
-            refresh.raise_for_status()
-        return len(series_ids)
+            try:
+                refresh = await client.post(
+                    f"{self.settings.emby_url.rstrip('/')}/Items/{item_id}/Refresh",
+                    headers=self._headers(),
+                    params={
+                        "Recursive": "true",
+                        "MetadataRefreshMode": "Default",
+                        "ImageRefreshMode": "FullRefresh",
+                        "ReplaceAllMetadata": "false",
+                        "ReplaceAllImages": "false",
+                    },
+                )
+                refresh.raise_for_status()
+                refreshed += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Emby per-series refresh skipped id=%s: %s", item_id, exc)
+        return refreshed
 
     async def refresh_missing_local_metadata(
         self, *, concurrency: int = 6

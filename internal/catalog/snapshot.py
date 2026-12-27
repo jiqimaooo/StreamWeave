@@ -105,6 +105,13 @@ _EXTRA_META_ALLOWLIST = {
     "tagline",
     "vote_average",
     "vote_count",
+    "region",
+    "series_status",
+    "metadata_hydrated",
+    "metadata_schema_version",
+    "publishable",
+    "anime_directory_v1",
+    "anime_collection",
 }
 
 # Strict allowlist for external_ids JSON keys
@@ -948,6 +955,19 @@ async def import_catalog_snapshot(
                 if tmdb_id and (mtype.value, str(tmdb_id)) in existing_tmdb_items:
                     item_id_remap[src_id] = existing_tmdb_items[(mtype.value, str(tmdb_id))]
                     continue
+                sanitized_meta_str = sanitize_extra_meta(data.get("extra_meta"))
+                if tmdb_id:
+                    try:
+                        meta_obj = json.loads(sanitized_meta_str or "{}")
+                    except (TypeError, ValueError):
+                        meta_obj = {}
+                    if not isinstance(meta_obj, dict):
+                        meta_obj = {}
+                    meta_obj.setdefault("metadata_hydrated", True)
+                    meta_obj.setdefault("publishable", True)
+                    sanitized_meta_str = json.dumps(
+                        meta_obj, ensure_ascii=False, separators=(",", ":")
+                    )
                 session.add(
                     MediaItem(
                         id=src_id,
@@ -972,7 +992,7 @@ async def import_catalog_snapshot(
                         tmdb_id=tmdb_id,
                         status=ItemStatus.active,
                         demo_data=False,
-                        extra_meta=sanitize_extra_meta(data.get("extra_meta")),
+                        extra_meta=sanitized_meta_str,
                     )
                 )
                 existing_items.add(src_id)

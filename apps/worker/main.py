@@ -7,6 +7,7 @@ import json
 import secrets
 import signal
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -1062,9 +1063,15 @@ async def op_maintenance_repair(
                 ~active_repair,
                 *([CatalogTarget.matched_media_item_id.in_(item_ids)] if item_ids is not None else []),
             ))).all())
+    from adapters.quark.share_guard import is_share_circuit_open
     target_ids = await ready_targets()
     result = {"completed": 0, "total": 0, "success": 0, "failed": 0}
+    started = time.monotonic()
     while target_ids:
+        if is_share_circuit_open():
+            result["status"] = "partial"
+            result["phase"] = "夸克分享接口触发限流，已暂停本轮补源并保留目录"
+            break
         batch = await op_supplement(
             target_ids=target_ids,
             publish=False,
@@ -1075,6 +1082,14 @@ async def op_maintenance_repair(
         result["success"] += int(batch.get("success") or 0)
         result["failed"] += int(batch.get("failed") or 0)
         result["errors"] = (result.get("errors", []) + batch.get("errors", []))[:20]
+        if is_share_circuit_open():
+            result["status"] = "partial"
+            result["phase"] = "夸克分享接口触发限流，已暂停本轮补源并保留目录"
+            break
+        if time.monotonic() - started >= 2400.0:
+            result["status"] = "partial"
+            result["phase"] = "本轮统一补源已达单次时长上限，已保存进度并继续后续发布"
+            break
         remaining = await ready_targets()
         if remaining == target_ids or int(batch.get("work_progressed") or 0) <= 0:
             result["status"] = "partial"
@@ -1095,6 +1110,7 @@ async def op_catalog_update() -> dict:
             wait_for_lock=True,
             report_key="tmdb_sync",
             max_batches=8,
+            max_duration_seconds=2400.0,
         ))
 
 
@@ -1329,6 +1345,7 @@ async def run_catalog_supplement(
     wait_for_lock: bool = False,
     report_key: str = "catalog_supplement",
     max_batches: int | None = None,
+    max_duration_seconds: float | None = None,
 ) -> dict:
     """Drain productive supplement batches, then return to the idle schedule."""
     if not wait_for_lock and supplement_drain_lock.locked():
@@ -1337,7 +1354,7 @@ async def run_catalog_supplement(
         return await _drain_catalog_supplement(
             allow_disabled=allow_disabled, request_only=request_only,
             after_batch=after_batch, publish=publish, report_key=report_key,
-            max_batches=max_batches,
+            max_batches=max_batches, max_duration_seconds=max_duration_seconds,
         )
 
 
@@ -1349,11 +1366,13 @@ async def _drain_catalog_supplement(
     publish: bool = True,
     report_key: str = "catalog_supplement",
     max_batches: int | None = None,
+    max_duration_seconds: float | None = None,
 ) -> dict:
     from adapters.quark.share_guard import is_share_circuit_open
     affected_ids: set[str] = set()
     first_batch = True
     batches_run = 0
+    started_monotonic = time.monotonic()
     totals = {
         "completed": 0,
         "success": 0,
@@ -1424,6 +1443,11 @@ async def _drain_catalog_supplement(
             aggregated = _aggregate()
             aggregated["status"] = "partial"
             aggregated["phase"] = "夸克分享接口触发限流，已保存本轮补库进度并提前进入目录发布"
+            return aggregated
+        if max_duration_seconds is not None and (time.monotonic() - started_monotonic) >= max_duration_seconds:
+            aggregated = _aggregate()
+            aggregated["status"] = "partial"
+            aggregated["phase"] = f"本轮补库已达单次时长上限（已完成 {batches_run} 批），剩余目标留待下次继续"
             return aggregated
         if max_batches is not None and batches_run >= max_batches:
             aggregated = _aggregate()

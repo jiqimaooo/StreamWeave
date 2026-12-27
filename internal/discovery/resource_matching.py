@@ -64,6 +64,27 @@ def contains_excluded_marker(
     return any(marker in text for marker in RESOURCE_EXCLUSION_MARKERS)
 
 
+_COMPANION_FILENAME_RE = re.compile(
+    r"(?:片头曲?|片尾曲?|主题曲|插曲|预告片?|先导片|花絮|彩蛋|特辑|幕后|番外|宣传片)",
+    re.I,
+)
+
+
+def is_companion_video_path(*values: object) -> bool:
+    """Return True when a video's filename itself is a non-episode clip (e.g. 片头/片尾/花絮)."""
+    for value in values:
+        if not value:
+            continue
+        name = PurePosixPath(str(value).replace("\\", "/")).name
+        stem = PurePosixPath(name).stem
+        if not stem:
+            continue
+        cleaned = re.sub(r"无\s*(?:片头|片尾|广告|水印)", "", stem)
+        if _COMPANION_FILENAME_RE.search(cleaned):
+            return True
+    return False
+
+
 _NOVEL_ADAPTATION_PROSE = re.compile(
     r"((?:影片|本片|该片|电影)改编自[^\r\n。！？!?；;：:/\\]{0,80})小说"
     r"(?=[。！？!?；;，,\s]|$)"

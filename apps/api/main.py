@@ -37,6 +37,7 @@ from apps.api.routes import (
     playback,
     search_sources,
     settings as settings_routes,
+    snapshot,
     system,
     tasks,
 )
@@ -127,6 +128,7 @@ app.include_router(media_management.router, prefix="/api/v1")
 app.include_router(watchlist.router, prefix="/api/v1")
 app.include_router(incidents.router, prefix="/api/v1")
 app.include_router(catalog.router, prefix="/api/v1")
+app.include_router(snapshot.router, prefix="/api/v1")
 app.include_router(playback.router, prefix="/api/v1")
 app.include_router(search_sources.router, prefix="/api/v1")
 app.include_router(settings_routes.router, prefix="/api/v1")

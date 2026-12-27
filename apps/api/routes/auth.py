@@ -122,5 +122,5 @@ async def change_password(
         message=f"管理员 {admin.username} 已修改登录密码，其他终端会话已失效",
     )
     await db.flush()
-    new_token = create_access_token(admin.username, extra={"iat": changed_ts + 1})
+    new_token = create_access_token(admin.username, extra={"iat": changed_ts})
     return LoginResponse(access_token=new_token, username=admin.username)

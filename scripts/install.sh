@@ -219,6 +219,11 @@ main() {
     read -r -p "5) 可选：输入 TMDB API Key（回车跳过，稍后可在 Web 后台配置）: " tmdb_input || true
   fi
 
+  local snapshot_source="${STREAMWEAVE_SNAPSHOT_FILE:-${STREAMWEAVE_SNAPSHOT_URL:-}}"
+  if [[ -z "$snapshot_source" ]]; then
+    read -r -p "6) 可选：导入脱敏目录快照（本地 .swsnap.gz 路径或公开 https:// 直链，回车跳过）: " snapshot_source || true
+  fi
+
   # --- Persist configuration into .env ---
   upsert_env PUBLIC_API_BASE "$api_base"
   upsert_env WEB_PORT "$web_port"
@@ -273,6 +278,40 @@ main() {
     fi
     sleep 2
   done
+
+  if [[ "$ready" -eq 1 && -n "$snapshot_source" ]]; then
+    info "准备导入脱敏目录快照..."
+    mkdir -p "$ROOT_DIR/data/logs/snapshots"
+    local tmp_snap="$ROOT_DIR/data/logs/snapshots/_install_import.swsnap.gz"
+    local snap_ready=0
+    if [[ "$snapshot_source" =~ ^https?:// ]]; then
+      if command -v curl >/dev/null 2>&1 && curl -fsSL "$snapshot_source" -o "$tmp_snap"; then
+        snap_ready=1
+      else
+        warn "快照下载失败，已跳过导入（稍后可在 Web 后台「系统设置 → 目录快照」手动上传导入）。"
+      fi
+    elif [[ -f "$snapshot_source" ]]; then
+      cp "$snapshot_source" "$tmp_snap"
+      snap_ready=1
+    else
+      warn "未找到指定的快照文件：$snapshot_source，已跳过导入。"
+    fi
+
+    if [[ "$snap_ready" -eq 1 ]]; then
+      info "正在对快照执行安全脱敏审计..."
+      if docker exec sw-api python -m scripts.catalog_snapshot audit --no-env-secrets /data/logs/snapshots/_install_import.swsnap.gz >/dev/null; then
+        info "安全审计通过，正在合并目录并生成 STRM/NFO（大包可能需要 1~3 分钟）..."
+        if docker exec sw-api python -m scripts.catalog_snapshot import --publish /data/logs/snapshots/_install_import.swsnap.gz; then
+          ok "目录快照已成功导入并重建 STRM/NFO！"
+        else
+          warn "目录快照导入过程发生异常，可稍后在 Web 后台重新导入。"
+        fi
+      else
+        warn "快照未通过安全与结构审计，已拒绝导入。"
+      fi
+    fi
+    rm -f "$tmp_snap"
+  fi
 
   echo ""
   echo "============================================================"

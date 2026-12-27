@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -205,6 +205,8 @@ async def list_items(
 @router.get("/items/{item_id}/poster")
 async def get_item_poster(
     item_id: str,
+    request: Request,
+    response: Response,
     db: DbSession,
     settings: AppSettings,
     w: PosterSize = Query("card"),
@@ -212,7 +214,7 @@ async def get_item_poster(
     creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security)] = None,
 ):
     if not verify_poster_signature(item_id, sig, settings.secret_key):
-        await get_current_admin(db=db, creds=creds)
+        await get_current_admin(request=request, response=response, db=db, creds=creds)
     item = await db.get(MediaItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="媒体条目不存在")

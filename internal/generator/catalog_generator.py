@@ -832,9 +832,11 @@ class CatalogGenerator:
                 await publication_io(self.failures.resolve, "generate", f"media_item:{key}")
                 await resolve_incident(self.session, f"directory:{key}")
         result.removed += removed
+        seen_result_paths = set(result.paths)
         for path in sorted(changed_paths):
             relative = str(path.relative_to(self.root))
-            if relative not in result.paths:
+            if relative not in seen_result_paths:
+                seen_result_paths.add(relative)
                 result.paths.append(relative)
 
         if cleanup_hot and not result.errors:
@@ -969,17 +971,18 @@ class CatalogGenerator:
             except OSError:
                 pass
 
+        link_root_resolved = self.link_root.resolve()
         for item_id, item in items.items():
             expected = expected_by_item.get(item_id, set())
+            published_canonical_targets = {
+                self._symlink_target_path(path)
+                for path in expected
+                if path.suffix.lower() == ".strm" and path.is_symlink()
+            }
             for media_file in item.files:
                 canonical = self.link_root / f"{media_file.id}.strm"
-                has_published_alias = any(
-                    path.suffix.lower() == ".strm"
-                    and path.is_symlink()
-                    and self._symlink_target_path(path)
-                    == self._canonical_strm_path(media_file.id)
-                    for path in expected
-                )
+                canonical_resolved = link_root_resolved / f"{media_file.id}.strm"
+                has_published_alias = canonical_resolved in published_canonical_targets
                 if not has_published_alias and (
                     canonical.is_file() or canonical.is_symlink()
                 ):

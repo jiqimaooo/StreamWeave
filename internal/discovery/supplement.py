@@ -19,7 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
-from internal.catalog.quark_expand import episode_numbers, materialize_verified_share
+from internal.catalog.quark_expand import (
+    detect_variety_split_seasons,
+    episode_numbers,
+    is_variety_bonus_video,
+    materialize_verified_share,
+)
 from internal.config.settings import Settings
 from internal.db.models import (
     CatalogTarget,
@@ -59,6 +64,7 @@ from internal.discovery.resource_matching import (
     contains_excluded_marker,
     candidate_has_excluded_content,
     extract_years,
+    is_companion_video_path,
     match_movie_video,
     resource_text_contains_alias,
     select_movie_videos,
@@ -178,8 +184,10 @@ class IndependentSearchClient:
         self.settings = settings
         self.transport = transport
         self.channels = channels or []
+        # Cap concurrent public t.me requests so large channel rosters do not
+        # trigger connection drops or flood resets when searching remotely.
         self._request_semaphore = asyncio.Semaphore(
-            max(1, self.settings.search_channel_concurrency)
+            min(max(1, self.settings.search_channel_concurrency), 16)
         )
 
     @property
@@ -274,14 +282,21 @@ class IndependentSearchClient:
         title: str,
         year: int | None,
     ) -> tuple[bool, list[SearchCandidate]]:
+        response = None
         async with self._request_semaphore:
-            try:
-                response = await client.get(
-                    f"/s/{channel['channel_id']}", params={"q": title}
-                )
-                response.raise_for_status()
-            except Exception:
-                return False, []
+            for attempt in range(2):
+                try:
+                    response = await client.get(
+                        f"/s/{channel['channel_id']}", params={"q": title}
+                    )
+                    response.raise_for_status()
+                    break
+                except Exception:
+                    response = None
+                    if attempt == 0:
+                        await asyncio.sleep(0.35)
+        if response is None:
+            return False, []
         target_key = _key(title)
         found: list[SearchCandidate] = []
         page_candidates, _, _, _ = self._page_candidates(
@@ -320,15 +335,16 @@ class IndependentSearchClient:
                 )
             )
         successful = sum(1 for ok, _ in channel_results if ok)
-        if successful < max(1, len(self.channels) // 2):
-            raise RuntimeError(
-                f"public channel search incomplete: {successful}/{len(self.channels)}"
-            )
         candidates = [
             candidate
             for _, batch in channel_results
             for candidate in batch
         ]
+        min_ok = max(1, len(self.channels) // 2)
+        if successful == 0 or (not candidates and successful < min_ok):
+            raise RuntimeError(
+                f"public channel search incomplete: {successful}/{len(self.channels)}"
+            )
         seen: set[str] = set()
         unique_candidates = []
         for candidate in candidates:
@@ -514,7 +530,33 @@ def _candidate_quality_rank(
     )
 
 
-def _retry_at(attempts: int) -> datetime:
+_HOT_FAST_RETRY_SOURCES = {
+    "douban_hot",
+    "douban_variety",
+    "tmdb_trending",
+    "anilist_seasonal",
+}
+
+
+def _is_hot_fast_retry_target(target: CatalogTarget | None) -> bool:
+    if target is None:
+        return False
+    if target.source in _HOT_FAST_RETRY_SOURCES:
+        return True
+    try:
+        ranks = json.loads(target.collection_ranks or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(ranks, dict) and bool(
+        set(ranks) & _HOT_FAST_RETRY_SOURCES
+    )
+
+
+def _retry_at(attempts: int, *, target: CatalogTarget | None = None) -> datetime:
+    if _is_hot_fast_retry_target(target):
+        # Trending/airing shows get daily re-uploads; cap backoff at 24h (6h -> 12h -> 24h).
+        hours = min(24, 6 * (2 ** min(max(attempts - 1, 0), 2)))
+        return datetime.now(timezone.utc) + timedelta(hours=hours)
     days = min(30, 2 ** min(max(attempts - 1, 0), 5))
     return datetime.now(timezone.utc) + timedelta(days=days)
 
@@ -586,6 +628,12 @@ async def _search_and_verify_target(
                     target=target, deferred=True, tmdb_details=details
                 )
             is_variety = _is_variety_target(target, details)
+            series_status = str(details.get("status") or "").strip().lower()
+            is_ongoing_series = (
+                target.media_type in {MediaType.tv, MediaType.anime}
+                and not is_variety
+                and series_status not in {"ended", "canceled"}
+            )
             expected_episodes = (
                 aired_episode_count(details)
                 if (
@@ -603,6 +651,12 @@ async def _search_and_verify_target(
                 )
                 else {}
             )
+            season_total_limits = {
+                int(season.get("season_number") or 0): int(season.get("episode_count") or 0)
+                for season in (details.get("seasons") or [])
+                if int(season.get("season_number") or 0) > 0
+                and int(season.get("episode_count") or 0) > 0
+            }
             invalid_urls: set[str] = set()
             verification_errors: list[str] = []
 
@@ -650,17 +704,36 @@ async def _search_and_verify_target(
                                     quark, valid_videos, context=candidate.title
                                 ),
                             )
+                        candidate_videos = videos
+                        if is_variety:
+                            main_videos = [
+                                video
+                                for video in videos
+                                if not is_variety_bonus_video(
+                                    str(video.get("relative_path") or video.get("file_name") or "")
+                                )
+                            ]
+                            if main_videos:
+                                candidate_videos = main_videos
+                        split_half_seasons = detect_variety_split_seasons(
+                            candidate_videos, is_variety=is_variety
+                        )
                         valid_videos: list[dict] = []
                         episodes: set[tuple[int, int]] = set()
                         has_out_of_range_episode = False
-                        for index, video in enumerate(videos, start=1):
+                        for index, video in enumerate(candidate_videos, start=1):
                             if contains_excluded_marker(
+                                video.get("file_name"),
+                                video.get("relative_path"),
+                            ) or is_companion_video_path(
                                 video.get("file_name"),
                                 video.get("relative_path"),
                             ):
                                 continue
                             season, episode = episode_numbers(
-                                video["relative_path"], index
+                                video["relative_path"],
+                                index,
+                                split_half_seasons=split_half_seasons,
                             )
                             if not series_video_matches(
                                 details, fallback_title=target.title, fallback_year=target.year,
@@ -670,9 +743,18 @@ async def _search_and_verify_target(
                             if season == 0:
                                 continue
                             limit = episode_limits.get(season)
-                            if limit and 1 <= episode <= limit:
-                                valid_videos.append(video)
-                                episodes.add((season, episode))
+                            if limit:
+                                # Ongoing series often have SVIP early-access episodes ahead of TMDB's
+                                # broadcast schedule; allow up to +6 episodes capped by the season total.
+                                effective_limit = limit
+                                if is_ongoing_series:
+                                    season_cap = season_total_limits.get(season) or (limit + 6)
+                                    effective_limit = max(limit, min(season_cap, limit + 6))
+                                if 1 <= episode <= effective_limit:
+                                    valid_videos.append(video)
+                                    episodes.add((season, episode))
+                                else:
+                                    has_out_of_range_episode = True
                             elif episode_limits:
                                 has_out_of_range_episode = True
                             else:
@@ -686,7 +768,11 @@ async def _search_and_verify_target(
                             len(episodes),
                             has_out_of_range_episode,
                             0,
-                            _candidate_quality_rank(quark, valid_videos),
+                            _candidate_quality_rank(
+                                quark,
+                                valid_videos,
+                                context=candidate.title if is_variety else "",
+                            ),
                         )
                     except Exception as exc:
                         if is_permanent_source_error(exc):
@@ -729,14 +815,32 @@ async def _search_and_verify_target(
                         if (
                             not expected_episodes
                             or (
-                                row[2] == expected_episodes
+                                (
+                                    row[2] >= expected_episodes
+                                    if is_ongoing_series
+                                    else row[2] == expected_episodes
+                                )
                                 and not row[3]
                             )
                         )
                     ]
+                    if not batch_complete and is_ongoing_series and expected_episodes > 0:
+                        min_acceptable = max(
+                            1,
+                            min(
+                                expected_episodes - 4,
+                                int(expected_episodes * 0.7),
+                            ),
+                        )
+                        batch_complete = [
+                            row
+                            for row in inspected
+                            if not row[3] and row[2] >= min_acceptable
+                        ]
                     complete.extend(batch_complete)
-                    if any(
-                        all(
+                    if not is_variety and any(
+                        (not is_ongoing_series or row[2] >= expected_episodes)
+                        and all(
                             is_uhd_original(
                                 {**video, "candidate_context": row[0].title}
                                 if target.media_type == MediaType.movie
@@ -750,7 +854,7 @@ async def _search_and_verify_target(
                 if not complete:
                     return None
                 # Identity/coverage are gates; quality orders accepted releases.
-                if is_variety:
+                if is_variety or is_ongoing_series:
                     complete.sort(key=lambda row: (row[2], row[5], row[4]), reverse=True)
                 else:
                     complete.sort(key=lambda row: (row[5], row[4]), reverse=True)
@@ -778,7 +882,7 @@ async def _search_and_verify_target(
                 if _candidate_matches_aliases(candidate, aliases)
             ]
             local_verified = await verify(local_candidates) if local_candidates else None
-            if _verified_is_uhd_original(local_verified):
+            if not is_variety and _verified_is_uhd_original(local_verified):
                 return TargetSearchOutcome(
                     target=target,
                     verified=local_verified,
@@ -930,7 +1034,44 @@ async def prefetch_search_index(
     return len({candidate.share_url for candidate in batch.candidates}), inserted
 
 
+def _is_transient_rate_limit_error(error: object) -> bool:
+    from adapters.quark.share_guard import QuarkShareThrottled
+
+    if isinstance(error, QuarkShareThrottled):
+        return True
+    if isinstance(error, httpx.HTTPStatusError) and error.response is not None:
+        if error.response.status_code in {403, 429}:
+            return True
+    text = str(error or "").lower()
+    if not text:
+        return False
+    return any(
+        token in text
+        for token in (
+            "风控限流",
+            "熔断冷却",
+            "too many requests",
+            "rate limit",
+            "client error '403",
+            "client error '429",
+            "status 403",
+            "http 403",
+            "403 forbidden",
+            "403/429",
+            "status 429",
+            "http 429",
+        )
+    )
+
+
 async def _target_failure(session: AsyncSession, target: CatalogTarget, error: object, now: datetime) -> None:
+    if _is_transient_rate_limit_error(error):
+        # Upstream rate-limiting / 403 circuit breaker is an environment condition,
+        # not proof that the target has failed permanently. Defer retry without
+        # burning MAX_RESOURCE_FAILURES or marking the target skipped.
+        target.status = CatalogTargetStatus.pending
+        target.next_search_at = now + timedelta(hours=2)
+        return
     key = f"catalog_failure:{target.id}"
     previous = await session.scalar(select(Incident).where(Incident.dedup_key == key))
     failures = (
@@ -1206,26 +1347,32 @@ async def supplement_catalog(
                 result.skipped += 1
                 continue
             result.searched += 1
-            target.search_attempts += 1
-            target.last_searched_at = now
             if outcome.error:
                 # Infrastructure/rate-limit failures are not evidence that a title
-                # has no resource. Back off and stop after repeated infrastructure failures.
+                # has no resource. Transient 403/429 rate-limits simply defer retry;
+                # repeated non-rate-limit failures back off and stop after the cap.
                 err_text = str(outcome.error).strip() or type(outcome.error).__name__
-                await _target_failure(session, target, err_text, datetime.now(timezone.utc))
+                is_rate_limit = _is_transient_rate_limit_error(outcome.error) or _is_transient_rate_limit_error(err_text)
+                if not is_rate_limit:
+                    target.search_attempts += 1
+                target.last_searched_at = now
+                await _target_failure(session, target, outcome.error if is_rate_limit else err_text, datetime.now(timezone.utc))
                 result.errors.append(f"{target.title}: {err_text}")
-                failures.record(
-                    "resource",
-                    f"catalog_target:{target.id}",
-                    f"{target.title} ({target.year})" if target.year else target.title,
-                    err_text,
-                    detail={"target_id": target.id, "tmdb_id": target.tmdb_id},
-                )
+                if not is_rate_limit:
+                    failures.record(
+                        "resource",
+                        f"catalog_target:{target.id}",
+                        f"{target.title} ({target.year})" if target.year else target.title,
+                        err_text,
+                        detail={"target_id": target.id, "tmdb_id": target.tmdb_id},
+                    )
                 continue
+            target.search_attempts += 1
+            target.last_searched_at = now
             if not outcome.verified:
                 await resolve_incident(session, f"catalog_failure:{target.id}")
                 target.status = CatalogTargetStatus.not_found
-                target.next_search_at = _retry_at(target.search_attempts)
+                target.next_search_at = _retry_at(target.search_attempts, target=target)
                 result.not_found += 1
                 if target.matched_media_item_id:
                     result.media_item_ids.add(target.matched_media_item_id)

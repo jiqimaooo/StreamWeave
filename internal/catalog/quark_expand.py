@@ -33,7 +33,11 @@ from internal.db.models import (
 from internal.catalog.dedup import deduplicate_media_item_files
 from internal.discovery.source_health import is_permanent_source_error
 from internal.failures.registry import FailureRegistry
-from internal.discovery.resource_matching import movie_video_is_serialized, series_video_matches
+from internal.discovery.resource_matching import (
+    is_companion_video_path,
+    movie_video_is_serialized,
+    series_video_matches,
+)
 
 EPISODE_RE = re.compile(r"(?<![a-z0-9])S0*(\d{1,2})[._\-\s]*E0*(\d{1,4})(?!\d)", re.I)
 EP_ONLY_RE = re.compile(
@@ -42,6 +46,13 @@ EP_ONLY_RE = re.compile(
 )
 CHINESE_EPISODE_RE = re.compile(
     r"第\s*([0-9]{1,4}|[〇零一二两三四五六七八九十百千]+)\s*[集话話期回]"
+)
+VARIETY_HALF_EPISODE_RE = re.compile(
+    r"第\s*([0-9]{1,3}|[〇零一二两三四五六七八九十百]+)\s*期\s*([上下])"
+)
+_VARIETY_BONUS_RE = re.compile(
+    r"(?:先导片|特别加更|超前彩蛋|超前看|加更(?:版)?|纯享(?:版)?|未播(?:片段|花絮)?|彩蛋|抢先看|会员版|衍生|直拍|特辑|看点|精华版|幕后|陪看|reaction|福利篇|专访|直播回放|特别联动|会客厅|聊天室|花絮|片花|番外)",
+    re.I,
 )
 BRACKET_EP_RE = re.compile(
     r"(?:[\[【]|\s-\s)\s*0*(\d{1,4})(?:v\d)?\s*(?:[\]】]|(?=\s*[\[【(（.]|\s|$))",
@@ -142,11 +153,56 @@ def _stable_id(prefix: str, source_id: str, fid: str) -> str:
     return f"{prefix}_{digest}"
 
 
-def episode_numbers(path: str, fallback: int) -> tuple[int, int]:
+def is_variety_bonus_video(path: str) -> bool:
+    """Return True when a variety file is a companion extra rather than a main episode."""
+    filename = PurePosixPath(path.replace("\\", "/")).name
+    return bool(_VARIETY_BONUS_RE.search(filename))
+
+
+def detect_variety_split_seasons(
+    videos: list[dict],
+    *,
+    is_variety: bool = False,
+) -> set[int]:
+    """Detect seasons whose variety episodes are published as 第N期上 / 第N期下 pairs."""
+    halves_by_season: dict[int, set[str]] = {}
+    for video in videos:
+        path = str(video.get("relative_path") or video.get("file_name") or "")
+        if not path or is_variety_bonus_video(path):
+            continue
+        filename = PurePosixPath(path.replace("\\", "/")).name
+        if EPISODE_RE.search(filename):
+            continue
+        match = VARIETY_HALF_EPISODE_RE.search(filename)
+        if not match:
+            continue
+        season = _season_from_path(path)
+        halves_by_season.setdefault(season, set()).add(match.group(2))
+    return {
+        season
+        for season, halves in halves_by_season.items()
+        if (is_variety and bool(halves)) or halves == {"上", "下"}
+    }
+
+
+def episode_numbers(
+    path: str,
+    fallback: int,
+    *,
+    split_half_seasons: set[int] | None = None,
+) -> tuple[int, int]:
     filename = PurePosixPath(path.replace("\\", "/")).name
     match = EPISODE_RE.search(filename) or EPISODE_RE.search(path)
     if match:
         return int(match.group(1)), int(match.group(2))
+    if split_half_seasons:
+        half_match = VARIETY_HALF_EPISODE_RE.search(filename) or VARIETY_HALF_EPISODE_RE.search(path)
+        if half_match:
+            season = _season_from_path(path)
+            parsed = _chinese_number(half_match.group(1))
+            if season in split_half_seasons and parsed is not None:
+                offset = 0 if half_match.group(2) == "上" else 1
+                return season, parsed * 2 - 1 + offset
     match = CHINESE_EPISODE_RE.search(filename) or CHINESE_EPISODE_RE.search(path)
     if match:
         parsed = _chinese_number(match.group(1))
@@ -183,9 +239,16 @@ def _short_show_name(relative_path: str) -> str:
 
 
 async def _find_or_create_episode(
-    session: AsyncSession, item: MediaItem, filename: str, fallback: int
+    session: AsyncSession,
+    item: MediaItem,
+    filename: str,
+    fallback: int,
+    *,
+    split_half_seasons: set[int] | None = None,
 ) -> MediaEpisode:
-    season, episode = episode_numbers(filename, fallback)
+    season, episode = episode_numbers(
+        filename, fallback, split_half_seasons=split_half_seasons
+    )
     existing = (
         await session.execute(
             select(MediaEpisode).where(
@@ -306,10 +369,13 @@ async def materialize_verified_share(
     """Turn an already verified video listing into file-level catalog rows."""
     result = result or ExpandResult()
     movie_context = ""
+    spec_context = ""
+    is_variety_item = False
     if item.media_type == MediaType.movie:
         movie_context = await session.scalar(select(SearchIndexEntry.raw_title).where(
             SearchIndexEntry.share_url == source.share_url,
         )) or ""
+        spec_context = movie_context
         videos = [video for video in videos if not movie_video_is_serialized(movie_context, video)]
         if not videos:
             raise ValueError("电影来源包含短剧或分集文件，不能作为电影版本入库")
@@ -317,14 +383,67 @@ async def materialize_verified_share(
         context = await session.scalar(select(SearchIndexEntry.raw_title).where(
             SearchIndexEntry.share_url == source.share_url,
         )) or item.title
+        spec_context = context
         metadata = json.loads(item.extra_meta or "{}")
+        is_variety_item = metadata.get("content_kind") == "variety"
         videos = [video for video in videos if series_video_matches(
             metadata, fallback_title=item.title, fallback_year=item.year,
             candidate_context=context, video=video,
             season=episode_numbers(video.get("relative_path") or video.get("file_name") or "", 0)[0],
         )]
+        if is_variety_item:
+            main_videos = [
+                video
+                for video in videos
+                if not is_variety_bonus_video(
+                    str(video.get("relative_path") or video.get("file_name") or "")
+                )
+            ]
+            if main_videos:
+                videos = main_videos
+        else:
+            main_videos = [
+                video
+                for video in videos
+                if not is_companion_video_path(
+                    video.get("file_name"),
+                    video.get("relative_path"),
+                )
+            ]
+            if main_videos:
+                videos = main_videos
         if not videos:
             raise ValueError("电视剧来源的标题或年份与媒体身份不一致")
+    elif item.media_type in {MediaType.tv, MediaType.anime}:
+        metadata = json.loads(item.extra_meta or "{}")
+        is_variety_item = metadata.get("content_kind") == "variety"
+        if is_variety_item:
+            main_videos = [
+                video
+                for video in videos
+                if not is_variety_bonus_video(
+                    str(video.get("relative_path") or video.get("file_name") or "")
+                )
+            ]
+            if main_videos:
+                videos = main_videos
+        else:
+            main_videos = [
+                video
+                for video in videos
+                if not is_companion_video_path(
+                    video.get("file_name"),
+                    video.get("relative_path"),
+                )
+            ]
+            if main_videos:
+                videos = main_videos
+
+    split_half_seasons = (
+        detect_variety_split_seasons(videos, is_variety=is_variety_item)
+        if item.media_type in {MediaType.tv, MediaType.anime}
+        else set()
+    )
     # Keep all semantically verified versions long enough to attach their
     # sources.  The dedup pass below merges same-movie/same-episode files into
     # one Emby-visible MediaFile; quality only decides the canonical row.
@@ -400,7 +519,11 @@ async def materialize_verified_share(
                 continue
             if episodic_item:
                 episode = await _find_or_create_episode(
-                    session, item, video["relative_path"], fallback_ep
+                    session,
+                    item,
+                    video["relative_path"],
+                    fallback_ep,
+                    split_half_seasons=split_half_seasons,
                 )
                 if existing_file.episode_id != episode.id:
                     raise ValueError("分享文件的集数与已有绑定不一致，请人工核对")
@@ -452,7 +575,7 @@ async def materialize_verified_share(
             video["file_name"],
             video.get("relative_path") or "",
             video.get("size"),
-            context=movie_context,
+            context=spec_context,
         )
         media_file.resolution, media_file.codec, media_file.hdr_type = specs["resolution"], specs["codec"], specs["hdr"]
         media_file.status = ItemStatus.active
@@ -462,7 +585,11 @@ async def materialize_verified_share(
         sources_by_fid[video["fid"]] = media_source
         if episodic_item:
             episode = await _find_or_create_episode(
-                session, item, video["relative_path"], fallback_ep
+                session,
+                item,
+                video["relative_path"],
+                fallback_ep,
+                split_half_seasons=split_half_seasons,
             )
             media_file.episode_id = episode.id
         result.files_created += 1
