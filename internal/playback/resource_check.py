@@ -216,10 +216,12 @@ async def check_resources(session, settings, *, share_adapter=None, copy_adapter
                         if file_id and await enqueue_playback_repair(file_id, "定时巡检确认分享或文件失效，自动查找有效来源", resource_only=True):
                             result["repair_queued"] += 1
                             queued_titles.add(item_id)
-                result["checked_shares"] += len(batch)
-                result["_share_cursor"] = batch[-1]
+                all_throttled = batch_errors == len(batch) and batch_throttled > 0
+                if not all_throttled and not is_share_circuit_open():
+                    result["checked_shares"] += len(batch)
+                    result["_share_cursor"] = batch[-1]
                 await save()
-                if batch_errors == len(batch) and batch_throttled > 0:
+                if all_throttled:
                     consecutive_error_batches += 1
                 else:
                     consecutive_error_batches = 0
@@ -246,9 +248,11 @@ async def check_resources(session, settings, *, share_adapter=None, copy_adapter
                 batch = copies[start:start + config.concurrency]
                 checked = await asyncio.gather(*(_inspect_copy(personal, row["quark_file_id"], row["filename"]) for row in batch))
                 broken = []
+                copy_batch_unknown = 0
                 async with catalog_transaction(session):
                     for observed, (status, message) in zip(batch, checked):
                         if status == "unknown":
+                            copy_batch_unknown += 1
                             result["unknown"] += 1
                             if len(result["findings"]) < 20:
                                 result["findings"].append({"kind": "unknown_copy", "message": message})
@@ -264,11 +268,36 @@ async def check_resources(session, settings, *, share_adapter=None, copy_adapter
                                             bad_src.status = SourceStatus.invalid
                                             result["invalid_sources"] += 1
                                 result["invalid_copies"] += 1
-                                broken.append(observed["media_file_id"])
+                                has_healthy_source = False
+                                if status == "missing":
+                                    has_healthy_source = (
+                                        await session.scalar(
+                                            select(MediaSource.id).where(
+                                                MediaSource.media_file_id == observed["media_file_id"],
+                                                MediaSource.status == SourceStatus.available,
+                                                MediaSource.share_file_id.is_not(None),
+                                                MediaSource.share_file_id != "",
+                                            ).limit(1)
+                                        )
+                                        is not None
+                                    )
+                                if not has_healthy_source:
+                                    broken.append(observed["media_file_id"])
                 if config.auto_repair:
                     for file_id in broken:
-                        if await enqueue_playback_repair(file_id, "定时巡检确认已转存副本不可用，自动恢复播放入口"):
+                        if await enqueue_playback_repair(
+                            file_id,
+                            "定时巡检确认已转存副本不可用，自动恢复播放入口",
+                            resource_only=True,
+                        ):
                             result["repair_queued"] += 1
+                if copy_batch_unknown == len(batch) and any(
+                    "401" in msg or "Cookie" in msg or "登录" in msg
+                    for _, msg in checked
+                ):
+                    outage = True
+                    await save()
+                    break
                 result["checked_copies"] += len(batch)
                 result["_copy_cursor"] = batch[-1]["id"]
                 await save()

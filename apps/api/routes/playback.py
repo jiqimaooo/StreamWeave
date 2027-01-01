@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from contextlib import suppress
+import json
 from pathlib import Path
 import re
 from typing import Optional
@@ -15,7 +16,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
 from apps.api.deps import DbSession, get_redis
-from internal.common.logging import get_logger
+from internal.common.logging import get_logger, redact_text
 from internal.common.leases import ActivityLease, LeaseUnavailable
 from internal.security.auth import verify_play_token
 from internal.transfer.locks import TransferLock
@@ -23,6 +24,7 @@ from internal.config.settings import get_settings
 from internal.config.runtime import get_effective_settings
 from internal.db.base import get_session_factory
 from internal.db.models import MediaEpisode, MediaFile, MediaItem
+from internal.emby.playback_monitor import schedule_stream_playback_notification
 from internal.playback.prewarm import schedule_next_episode_prewarm
 from internal.playback.resolver import PlaybackResolver
 from internal.playback.repair import queue_failed_playback
@@ -442,6 +444,23 @@ class _ActivePlaybackResponse(Response):
                     await self.activity.release()
 
 
+def _extract_playback_error_reason(response: Response) -> str:
+    """Extract a concise, redacted reason from a failed playback HTTP response."""
+    code = response.status_code
+    detail = ""
+    raw_body = getattr(response, "body", None)
+    if isinstance(raw_body, (bytes, bytearray)) and raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict) and parsed.get("detail"):
+                detail = str(parsed["detail"]).strip()
+        except (TypeError, ValueError):
+            pass
+    if detail:
+        return f"playback_http_{code}: {redact_text(detail)[:350]}"
+    return f"playback_http_{code}"
+
+
 @router.api_route("/play/{media_file_id}", methods=["GET", "HEAD"])
 async def play(
     media_file_id: str,
@@ -478,7 +497,13 @@ async def play(
         async with activity.keepalive():
             response = await _play_response(media_file_id, request, db, token, await lock.backend())
             if response.status_code in {500, 502, 504}:
-                await queue_failed_playback(media_file_id, f"playback_http_{response.status_code}")
+                await queue_failed_playback(media_file_id, _extract_playback_error_reason(response))
+            elif (request.scope.get("method") or "").upper() == "GET" and response.status_code in {200, 206, 302}:
+                schedule_stream_playback_notification(
+                    media_file_id,
+                    user_agent=request.headers.get("user-agent"),
+                    client_ip=request.client.host if request.client else None,
+                )
             cleanup = _PlaybackResponseCleanup(response)
         return _ActivePlaybackResponse(response, activity, cleanup)
     except LeaseUnavailable:
@@ -489,15 +514,18 @@ async def play(
                 await activity.release()
         return JSONResponse(status_code=503, content={"detail": "Playback coordination unavailable"},
                             headers={"Retry-After": "5"})
-    except Exception:
+    except Exception as exc:
         logger.exception("Playback request failed media_file_id=%s", media_file_id)
         if cleanup is not None:
             await cleanup()
         if activity is not None:
             with suppress(LeaseUnavailable):
                 await activity.release()
-        await db.rollback()
-        await queue_failed_playback(media_file_id, "playback_internal_error")
+        if hasattr(db, "rollback"):
+            await db.rollback()
+        err_detail = redact_text(str(exc))[:300]
+        reason = f"playback_internal_error: {type(exc).__name__}" + (f" ({err_detail})" if err_detail else "")
+        await queue_failed_playback(media_file_id, reason)
         return JSONResponse(
             status_code=503,
             content={"detail": "Playback temporarily unavailable; automatic repair queued"},
@@ -651,6 +679,7 @@ async def _play_response(media_file_id, request, db, token, redis):
                     headers=headers,
                 )
                 _begin_playback_client_operation(request, operation_client)
+                opened = None
                 try:
                     async with asyncio.timeout(_PARALLEL_SEGMENT_TIMEOUT_SECONDS):
                         opened = await operation_client.send(
@@ -668,6 +697,11 @@ async def _play_response(media_file_id, request, db, token, redis):
                     await _reset_playback_http_client(request, operation_client)
                     raise
                 except (TimeoutError, httpx.HTTPError, OSError):
+                    raise
+                except BaseException:
+                    if opened is not None:
+                        with suppress(Exception):
+                            await opened.aclose()
                     raise
                 finally:
                     _end_playback_client_operation(request, operation_client)
@@ -716,11 +750,23 @@ async def _play_response(media_file_id, request, db, token, redis):
                         )
                         await asyncio.sleep(delay)
 
-                    resolver.invalidate_playback_cache(media_file_id)
+                    resolver.invalidate_playback_cache(
+                        media_file_id,
+                        reset_auth=not should_backoff,
+                    )
                     refreshed = await resolver.resolve(
                         media_file_id, token, client_ip=client_ip
                     )
                     await db.commit()
+                    if (
+                        refreshed.status_code == 302
+                        and refreshed.location
+                        and refreshed.mode == "redirect"
+                    ):
+                        return refreshed, None, RedirectResponse(
+                            url=refreshed.location,
+                            status_code=302,
+                        )
                     if (
                         refreshed.status_code != 302
                         or not refreshed.location
@@ -732,8 +778,13 @@ async def _play_response(media_file_id, request, db, token, redis):
                             refreshed.status_code,
                             refreshed.detail,
                         )
+                        error_status = (
+                            502
+                            if refreshed.status_code == 302
+                            else refreshed.status_code
+                        )
                         return refreshed, None, JSONResponse(
-                            status_code=refreshed.status_code,
+                            status_code=error_status,
                             content={
                                 "detail": refreshed.detail
                                 or "刷新上游播放地址失败",
@@ -1406,7 +1457,13 @@ async def _play_response(media_file_id, request, db, token, redis):
                                     )
                                     await queue_failed_playback(media_file_id, "stream_source_refresh_failed")
                                     return
-                                candidate = await open_upstream(result, next_range)
+                                try:
+                                    candidate = await open_upstream(result, next_range)
+                                except (TimeoutError, httpx.HTTPError, OSError):
+                                    if attempt + 1 >= _PARALLEL_SEGMENT_ATTEMPTS:
+                                        raise
+                                    await asyncio.sleep(0.5 * (attempt + 1))
+                                    continue
                             if (
                                 candidate.status_code in _RETRYABLE_UPSTREAM_STATUS_CODES
                                 and attempt + 1 < _PARALLEL_SEGMENT_ATTEMPTS
@@ -1511,6 +1568,8 @@ async def _play_response(media_file_id, request, db, token, redis):
 async def mock_quark_stream(file_id: str, request: Request):
     """Serve local development media with Range support."""
     settings = get_settings()
+    if (settings.quark_adapter_mode or "mock").strip().lower() != "mock":
+        return JSONResponse(status_code=404, content={"detail": "Not in mock mode"})
     adapter = get_quark_adapter(settings)
     if not isinstance(adapter, MockQuarkAdapter):
         return JSONResponse(status_code=404, content={"detail": "Not in mock mode"})

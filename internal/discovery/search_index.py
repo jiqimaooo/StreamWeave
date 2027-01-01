@@ -16,7 +16,10 @@ from internal.discovery.media_quality import parse_specs, video_quality_rank
 from internal.discovery.resource_matching import (
     RESOURCE_EXCLUSION_MARKERS,
     candidate_has_excluded_content,
+    candidate_is_non_video_noise,
+    candidate_title_header,
     extract_years,
+    is_collection_post,
     resource_text_contains_alias,
 )
 
@@ -81,14 +84,15 @@ async def store_candidates(
     inserted = 0
     now = datetime.now(timezone.utc)
     for share_url, candidate in unique.items():
-        excluded = candidate_has_excluded_content(candidate.title)
+        has_excluded = candidate_has_excluded_content(candidate.title)
+        is_noise = candidate_is_non_video_noise(candidate.title)
+        excluded = has_excluded or is_noise
         normalized = normalize_search_text(candidate.title)
         row = existing.get(share_url)
         if row is None:
             if excluded:
                 # Do not pollute the inverted index with known companion
-                # material.  A later crawl can still see the URL, but it will
-                # never become a local playable candidate.
+                # material or non-video noise (games/music/exam/short-drama).
                 continue
             row = SearchIndexEntry(
                 id=_entry_id(share_url),
@@ -110,7 +114,11 @@ async def store_candidates(
             continue
         if excluded:
             row.status = "invalid"
-            row.last_error = "候选上下文包含非正片内容关键词"
+            row.last_error = (
+                "候选上下文包含非正片内容关键词"
+                if has_excluded
+                else "候选上下文为非影视噪声内容"
+            )
             row.last_verified_at = now
             continue
         row.raw_title = candidate.title
@@ -140,12 +148,13 @@ async def search_local_candidates(
     year: int | None,
     *,
     limit: int = 16,
+    allow_later_years: bool = False,
 ) -> list[SearchCandidate]:
     target = normalize_search_text(title)
     terms = index_terms(title, limit=16)
     if not target or not terms:
         return []
-    await invalidate_excluded_index_entries(session, title=title)
+    await invalidate_excluded_index_entries(session, title=title, allowed_aliases=(title,))
     minimum = max(1, int(len(terms) * 0.6))
     # Rank before the shortlist limit, including rows written with older scores.
     text = func.lower(SearchIndexEntry.raw_title)
@@ -250,18 +259,29 @@ async def search_local_candidates(
         # Drop multi-link digest spam walls where a single message attaches >=4 unrelated share links.
         if title_counts.get(row.raw_title or "", 0) >= 4:
             continue
+        if candidate_is_non_video_noise(row.raw_title, allowed_aliases=(title,)):
+            continue
+        title_header = candidate_title_header(row.raw_title or "")
+        if not title_header:
+            continue
         if len(target) <= 3:
-            if not resource_text_contains_alias(row.raw_title, title):
+            if not resource_text_contains_alias(title_header, title):
                 continue
-        elif target not in row.normalized_text:
+        elif target not in normalize_search_text(title_header):
             continue
         if year:
-            entry_years = extract_years(row.raw_title) - title_years
+            entry_years = extract_years(title_header) - title_years
+            allow_collection_later = is_collection_post(title_header)
             if entry_years:
                 if year not in entry_years:
-                    continue
+                    if not (
+                        (allow_later_years or allow_collection_later)
+                        and any(y >= year for y in entry_years)
+                    ):
+                        continue
             elif row.year and row.year not in title_years and row.year != year:
-                continue
+                if not ((allow_later_years or allow_collection_later) and row.year >= year):
+                    continue
         result.append(
             SearchCandidate(
                 title=row.raw_title,
@@ -273,6 +293,25 @@ async def search_local_candidates(
         if len(result) >= limit:
             break
     return result
+
+
+async def known_invalid_share_urls(
+    session: AsyncSession,
+    share_urls: set[str] | list[str],
+) -> set[str]:
+    """Return URLs already confirmed invalid in the local search index."""
+    cleaned = [str(url).strip() for url in share_urls if str(url or "").strip()]
+    if not cleaned:
+        return set()
+    rows = (
+        await session.execute(
+            select(SearchIndexEntry.share_url).where(
+                SearchIndexEntry.share_url.in_(cleaned),
+                SearchIndexEntry.status == "invalid",
+            )
+        )
+    ).scalars().all()
+    return set(rows)
 
 
 async def mark_index_invalid(
@@ -306,10 +345,16 @@ async def mark_index_verified(session: AsyncSession, share_url: str) -> None:
         await session.flush()
 
 
-async def invalidate_excluded_index_entries(session: AsyncSession, *, title: str | None = None) -> int:
+async def invalidate_excluded_index_entries(
+    session: AsyncSession,
+    *,
+    title: str | None = None,
+    allowed_aliases: tuple[str, ...] | set[str] | list[str] = (),
+) -> int:
     """Invalidate old index rows that predate the candidate content filter."""
     if not RESOURCE_EXCLUSION_MARKERS:
         return 0
+    effective_aliases = allowed_aliases or ((title,) if title else ())
     conditions = [
         SearchIndexEntry.raw_title.ilike(f"%{marker}%")
         for marker in RESOURCE_EXCLUSION_MARKERS
@@ -333,7 +378,11 @@ async def invalidate_excluded_index_entries(session: AsyncSession, *, title: str
         if not rows:
             break
         cursor = rows[-1].id
-        rejected = [row.id for row in rows if candidate_has_excluded_content(row.raw_title)]
+        rejected = [
+            row.id
+            for row in rows
+            if candidate_has_excluded_content(row.raw_title, allowed_aliases=effective_aliases)
+        ]
         if rejected:
             result = await session.execute(update(SearchIndexEntry).where(
                 SearchIndexEntry.id.in_(rejected), SearchIndexEntry.status == "available",

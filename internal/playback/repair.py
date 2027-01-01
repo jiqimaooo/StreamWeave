@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -17,12 +17,13 @@ from adapters.quark.base import Source
 from adapters.quark.direct import DirectQuarkAdapter
 from internal.catalog.coordination import catalog_transaction
 from internal.catalog.quark_expand import episode_numbers
+from internal.common.error_messages import humanize_error_message
 from internal.common.leases import RedisLease, LeaseLost, LeaseUnavailable
 from internal.common.logging import get_logger, redact_text
 from internal.db.base import get_session_factory
 from internal.db.models import (
     CopyStatus, DirectedSearchJob, DirectedSearchJobStatus, DirectedSearchResult,
-    ItemStatus, MediaEpisode, MediaFile, MediaItem, MediaSource, MediaType,
+    Incident, ItemStatus, MediaEpisode, MediaFile, MediaItem, MediaSource, MediaType,
     PersonalCopy, PlaybackRepairJob, ResourceRejection, SearchIndexEntry,
     SourceStatus, TransferJob,
 )
@@ -33,7 +34,13 @@ from internal.discovery.search_index import SearchCandidate, store_candidates
 from internal.discovery.source_health import is_permanent_source_error
 from internal.discovery.tmdb import TMDBClient, tmdb_media_type
 from internal.emby.client import EmbyClient
-from internal.incidents import record_incident, resolve_incident
+from internal.incidents import (
+    is_notification_kind_enabled,
+    notification_config,
+    record_incident,
+    resolve_incident,
+    send_repair_outcome_notification,
+)
 from internal.monitoring import add_event
 from internal.transfer.service import TransferService
 from internal.discovery.media_quality import video_quality_rank, parse_specs
@@ -41,6 +48,7 @@ from internal.discovery.retry_policy import MAX_RESOURCE_FAILURES, resource_retr
 
 logger = get_logger("playback_repair")
 MAX_REPAIR_ATTEMPTS = MAX_RESOURCE_FAILURES
+_PLAYBACK_REPEAT_NOTIFY_COOLDOWN_SECONDS = 60
 
 
 def _now():
@@ -49,6 +57,31 @@ def _now():
 
 def _utc(value):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _humanize_playback_reason(reason: str | None) -> str:
+    return humanize_error_message(reason, fallback="播放请求失败（未知原因）", max_length=320)
+
+
+def _format_size_gb(size_bytes: int | None) -> str:
+    if not size_bytes or size_bytes <= 0:
+        return ""
+    if size_bytes >= 1024 ** 3:
+        return f"{size_bytes / (1024 ** 3):.2f} GB"
+    return f"{size_bytes / (1024 ** 2):.1f} MB"
+
+
+async def _describe_media_entry(session, file: MediaFile | None) -> tuple[str, str | None, str, str]:
+    """Return (display_label, media_item_id, item_title, filename)."""
+    if file is None:
+        return "未知媒体", None, "", ""
+    item = await session.get(MediaItem, file.media_item_id) if file.media_item_id else None
+    ep = await session.get(MediaEpisode, file.episode_id) if file.episode_id else None
+    title = (item.title if item else None) or file.filename or "未知媒体"
+    year_part = f" ({item.year})" if item and item.year else ""
+    ep_part = f" S{ep.season_number:02d}E{ep.episode_number:02d}" if ep is not None else ""
+    label = f"《{title}》{year_part}{ep_part}"
+    return label, (item.id if item else None), title, (file.filename or "")
 
 
 async def enqueue_playback_repair(media_file_id: str, reason: str, *, audit_title: bool = True,
@@ -87,6 +120,65 @@ async def enqueue_playback_repair(media_file_id: str, reason: str, *, audit_titl
                 row.result = json.dumps({"audit_title": True})
                 if row.status != "running":
                     row.status, row.next_retry_at = "queued", now
+            if not resource_only:
+                existing_inc = await session.scalar(select(Incident).where(
+                    Incident.dedup_key == f"playback_repair:{media_file_id}",
+                ))
+                notif_cfg = await notification_config(session)
+                notif_enabled = bool(notif_cfg.get("enabled")) and is_notification_kind_enabled(
+                    notif_cfg, "playback_repair"
+                )
+                age_sec = (
+                    (now - _utc(existing_inc.last_seen_at)).total_seconds()
+                    if existing_inc is not None and existing_inc.last_seen_at is not None
+                    else float("inf")
+                )
+                should_notify = (
+                    existing_inc is None
+                    or (notif_enabled and existing_inc.notification_status == "disabled")
+                    or age_sec >= _PLAYBACK_REPEAT_NOTIFY_COOLDOWN_SECONDS
+                )
+                if should_notify:
+                    label, item_id, item_title, filename = await _describe_media_entry(session, file)
+                    readable_reason = _humanize_playback_reason(reason)
+                    msg_lines = [
+                        f"**作品**：{label}",
+                        f"**错误原因**：{readable_reason}",
+                    ]
+                    if filename:
+                        msg_lines.append(f"**当前文件**：`{filename[:140]}`")
+                    if row.status == "running":
+                        msg_lines.append(
+                            f"**当前修复进度**：后台正在执行第 {max(1, row.attempts)}/{MAX_RESOURCE_FAILURES} 次自动寻源替换，完成后将推送结果。"
+                        )
+                    elif row.status == "retry":
+                        wait_mins = max(1, int((_utc(row.next_retry_at) - now).total_seconds() // 60)) if row.next_retry_at else 1
+                        prev_err = _humanize_playback_reason(row.error) if row.error else ""
+                        progress = f"第 {row.attempts}/{MAX_RESOURCE_FAILURES} 次自动替换尚未成功，预计约 {wait_mins} 分钟后再次自动重试"
+                        if prev_err:
+                            progress += f"（上次原因：{prev_err}）"
+                        msg_lines.append(f"**当前修复进度**：⏳ {progress}；也可直接点下方按钮立即重修或搜候选源。")
+                    else:
+                        msg_lines.append("**当前修复进度**：已在自动修复队列等待执行，完成后将推送修复结果。")
+                    await record_incident(
+                        session,
+                        kind="playback_repair",
+                        dedup_key=f"playback_repair:{media_file_id}",
+                        title=f"播放报错（修复进行中）：{label}",
+                        message="\n".join(msg_lines),
+                        fingerprint=f"{row.id}:playback_repeat:{int(now.timestamp())}:{reason[:80]}",
+                        context={
+                            "media_file_id": media_file_id,
+                            "media_item_id": item_id,
+                            "title": item_title,
+                            "label": label,
+                            "reason": readable_reason,
+                            "repair_job_id": row.id,
+                            "status": row.status,
+                            "attempts": row.attempts,
+                        },
+                        action_path="/incidents",
+                    )
             await session.commit()
             return row.id
         elif not created:
@@ -97,14 +189,37 @@ async def enqueue_playback_repair(media_file_id: str, reason: str, *, audit_titl
             row.attempts, row.result, row.next_retry_at = 0, json.dumps({"audit_title": audit_title, "resource_only": resource_only}), now
         row.error = redact_text(reason)[:1000]
         row.updated_at = now
+        label, item_id, item_title, filename = await _describe_media_entry(session, file)
+        readable_reason = _humanize_playback_reason(reason)
         await add_event(session, level="warning", module="playback", event_type="playback.repair_queued",
-                        message="巡检发现失效资源，已安排自动补源" if resource_only else "播放失败，已安排优先修复当前集，再排查整部作品",
-                        detail={"media_file_id": media_file_id, "repair_job_id": row.id})
-        await record_incident(session, kind="playback_repair", dedup_key=f"playback_repair:{media_file_id}",
-                              title="播放资源自动修复", message="正在排队，自动寻找有效来源" if resource_only else "正在排队，优先处理当前播放入口",
-                              fingerprint=row.id + ":" + now.isoformat(),
-                              context={"media_file_id": media_file_id, "repair_job_id": row.id},
-                              action_path="/incidents")
+                        message=f"{'巡检发现失效资源' if resource_only else '播放失败'}：{label}（{readable_reason}），已安排自动替换修复",
+                        detail={"media_file_id": media_file_id, "media_item_id": item_id, "repair_job_id": row.id, "reason": readable_reason})
+        msg_lines = [
+            f"**作品**：{label}",
+            f"**错误原因**：{readable_reason}",
+        ]
+        if filename:
+            msg_lines.append(f"**当前文件**：`{filename[:140]}`")
+        msg_lines.append(
+            "**当前处理**：已加入自动修复队列，后台正在搜索并验证有效替代源，完成后将推送修复结果。"
+        )
+        await record_incident(
+            session,
+            kind="playback_repair",
+            dedup_key=f"playback_repair:{media_file_id}",
+            title=f"{'巡检异常，启动补源' if resource_only else '播放报错，启动自动修复'}：{label}",
+            message="\n".join(msg_lines),
+            fingerprint=row.id + ":" + now.isoformat(),
+            context={
+                "media_file_id": media_file_id,
+                "media_item_id": item_id,
+                "title": item_title,
+                "label": label,
+                "reason": readable_reason,
+                "repair_job_id": row.id,
+            },
+            action_path="/incidents",
+        )
         await session.commit()
         return row.id
 
@@ -128,16 +243,31 @@ async def next_repair_id(session, *, exclude_ids=()) -> str | None:
 
 async def _stop_repair(session, row):
     row.status = "stopped"
-    row.error = "自动修复已停止：连续失败达到上限，重新播放可发起新一轮。最近原因：" + (row.error or "资源仍不可用")[:800]
+    file = await session.get(MediaFile, row.media_file_id)
+    label, item_id, item_title, filename = await _describe_media_entry(session, file)
+    readable_reason = _humanize_playback_reason(row.error or "资源仍不可用")
+    row.error = f"自动修复已停止：连续失败达到上限（{row.attempts}/{MAX_RESOURCE_FAILURES}），重新播放或点击按钮可发起新一轮。最近原因：{readable_reason}"[:950]
+    msg_lines = [
+        f"**作品**：{label}",
+        f"**修复结果**：❌ 自动替换未成功（已连续尝试 {row.attempts} 次，已暂停重试）",
+        f"**失败原因**：{readable_reason}",
+    ]
+    if filename:
+        msg_lines.append(f"**原文件**：`{filename[:140]}`")
+    if item_title:
+        msg_lines.append(f"**建议操作**：可点击下方按钮重修，或直接回复 `搜 {item_title}` 手动挑源替换。")
     await record_incident(
         session,
         kind="playback_repair",
         dedup_key=f"playback_repair:{row.media_file_id}",
-        title="播放自动修复已停止",
-        message=row.error,
+        title=f"自动修复失败已停止：{label}",
+        message="\n".join(msg_lines),
         fingerprint=f"{row.id}:{row.phase}:stopped:{row.attempts}",
         context={
             "media_file_id": row.media_file_id,
+            "media_item_id": item_id,
+            "title": item_title,
+            "label": label,
             "phase": row.phase,
             "attempts": row.attempts,
             "status": "stopped",
@@ -168,9 +298,9 @@ async def stop_exhausted_repairs(session) -> int:
 async def _verify_playback_response(settings, media_file_id):
     """Confirm the repaired entry returns video through the actual API route."""
     bases = [settings.public_api_base.rstrip("/")]
-    parsed = urlparse(bases[0])
-    if parsed.hostname in {"localhost", "127.0.0.1"}:
-        bases.append("http://streamweave-api:8080")
+    internal_fallback = "http://streamweave-api:8080"
+    if internal_fallback not in bases:
+        bases.append(internal_fallback)
     follow_redirects = settings.playback_mode != "redirect"
     last_connect_error: Exception | None = None
     for index, base in enumerate(bases):
@@ -230,7 +360,7 @@ async def _search_results(session, row, file, item, settings, lease):
         await _checkpoint(session, row, lease)
     await session.commit()
     if job.status in {DirectedSearchJobStatus.queued, DirectedSearchJobStatus.interrupted}:
-        async with asyncio.timeout(180):
+        async with asyncio.timeout(200):
             await run_directed_search_job(job.id, settings)
     await session.refresh(job)
     if job.status == DirectedSearchJobStatus.running:
@@ -301,9 +431,59 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
                 if not refresh.get("ok"):
                     raise ApplicationDeferred("资源已修复，等待 Emby 更新码流信息重试")
             await _checkpoint(session, row, lease)
-            return {"current_repaired": True, "method": "refreshed_existing_copy"}
+            return {
+                "current_repaired": True,
+                "method": "refreshed_existing_copy",
+                "replacement_filename": file.filename,
+                "replacement_resolution": file.resolution,
+                "replacement_size": file.file_size,
+            }
         if validation.status == "unknown":
             raise RuntimeError("暂时无法验证现有副本，保留资源并重试：" + redact_text(validation.message or "未知原因"))
+    elif existing is None:
+        has_available_source = (
+            await session.scalar(
+                select(MediaSource.id).where(
+                    MediaSource.media_file_id == file.id,
+                    MediaSource.status == SourceStatus.available,
+                    MediaSource.share_file_id.is_not(None),
+                    MediaSource.share_file_id != "",
+                ).limit(1)
+            )
+            is not None
+        )
+        if has_available_source:
+            retransferred, _, _ = await service.ensure_transferred(
+                file.id, wait=True, verify_existing=True
+            )
+            if retransferred is not None:
+                re_ctx = await session.scalar(
+                    select(SearchIndexEntry.raw_title)
+                    .join(MediaSource, MediaSource.share_url == SearchIndexEntry.share_url)
+                    .where(MediaSource.id == retransferred.source_id)
+                )
+                if _matches(item, details, re_ctx or item.title, existing_video, episode):
+                    re_val = await service.adapter.validate_personal_file(
+                        None, retransferred.quark_file_id, filename=file.filename
+                    )
+                    if re_val.status == "valid":
+                        await service.adapter.get_playback_url(None, retransferred.quark_file_id)
+                        retransferred.fingerprint = f"{file.id}:repair:{row.id}:{row.attempts}"
+                        if redis is not None:
+                            await redis.delete("playurl:" + file.id)
+                        await _checkpoint(session, row, lease)
+                        return {
+                            "current_repaired": True,
+                            "method": "retransferred_existing_source",
+                            "replacement_filename": file.filename,
+                            "replacement_resolution": file.resolution,
+                            "replacement_size": file.file_size,
+                        }
+                    if re_val.status == "unknown":
+                        raise RuntimeError(
+                            "暂时无法验证重新转存的副本，保留原来源并重试："
+                            + redact_text(re_val.message or "未知原因")
+                        )
     staged = await session.get(MediaFile, row.staged_file_id) if row.staged_file_id else None
     state = _json_object(row.result)
     if staged is not None and state.get("staged_tmdb_id") != item.tmdb_id:
@@ -368,6 +548,8 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
             await _checkpoint(session, row, lease)
         raise RuntimeError("新资源尚未通过视频容器验证，保留原入口：" + redact_text(validation.message or "未知原因"))
     new_source = await session.get(MediaSource, copy.source_id)
+    if new_source is None:
+        raise RuntimeError("新资源绑定已丢失，等待重试")
     await session.commit()
     async with _protect_files([file.id], settings, redis):
         async with catalog_transaction(session):
@@ -396,8 +578,16 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
             file.health_status, file.health_detail, file.health_checked_at = "unknown", None, None
             new_source.media_file_id = file.id
             copy.media_file_id, copy.fingerprint = file.id, file.id
+            await session.execute(
+                update(PersonalCopy)
+                .where(PersonalCopy.media_file_id == staged.id, PersonalCopy.id != copy.id)
+                .values(media_file_id=file.id, status=CopyStatus.missing, cleanup_pending=True)
+            )
             await session.execute(update(TransferJob).where(TransferJob.media_file_id == staged.id).values(media_file_id=file.id))
-            await session.delete(staged)
+            await session.flush()
+            staged_id = staged.id
+            session.expunge(staged)
+            await session.execute(delete(MediaFile).where(MediaFile.id == staged_id))
             row.staged_file_id = None
             await lease.assert_owned()
         if redis is not None:
@@ -414,7 +604,14 @@ async def _repair_current(session, row, file, item, settings, redis, lease):
             stream_refresh = await EmbyClient(settings).refresh_stream_info(file.logical_path, item.title)
             if not stream_refresh.get("ok"):
                 raise ApplicationDeferred("资源已修复，等待 Emby 更新码流信息重试")
-    return {"current_repaired": True, "method": "verified_replacement", "stable_file_id": file.id}
+    return {
+        "current_repaired": True,
+        "method": "verified_replacement",
+        "stable_file_id": file.id,
+        "replacement_filename": file.filename,
+        "replacement_resolution": file.resolution,
+        "replacement_size": file.file_size,
+    }
 
 
 async def _audit_title(session, row, file, item, settings, lease):
@@ -516,7 +713,12 @@ async def _audit_title(session, row, file, item, settings, lease):
                 queue_ids.append(entry.id)
         await lease.assert_owned()
     for file_id in queue_ids:
-        await enqueue_playback_repair(file_id, "整部作品排查发现失效或错绑资源，优先验证并恢复此集", audit_title=False)
+        await enqueue_playback_repair(
+            file_id,
+            "整部作品排查发现失效或错绑资源，优先验证并恢复此集",
+            audit_title=False,
+            resource_only=True,
+        )
     return {"audited_files": len(files), "replacement_sources_added": changed,
             "missing_file_ids": missing, "unverified_shares": len(set(unknown)),
             "queued_episode_repairs": len(queue_ids)}
@@ -568,18 +770,45 @@ async def process_playback_repair(job_id, settings, redis):
                     await _checkpoint(session, row, lease)
                     return
                 if row.phase == "current":
-                    result.update(await _repair_current(session, row, file, item, settings, redis, lease))
+                    repair_outcome = await _repair_current(session, row, file, item, settings, redis, lease)
+                    result.update(repair_outcome)
                     await _verify_playback_response(settings, file.id)
                     row.phase, row.search_job_id = "audit" if result.get("audit_title", True) else "done", None
                     row.attempts = 0  # A productive phase gives the following audit its own budget.
                     row.status, row.error, row.next_retry_at = "queued" if row.phase == "audit" else "success", None, _now()
+                    label, item_id, item_title, _ = await _describe_media_entry(session, file)
+                    method_label = (
+                        "已自动替换为新的有效分享源并转存校验通过"
+                        if repair_outcome.get("method") == "verified_replacement"
+                        else "已验证并刷新现有网盘副本直链"
+                    )
+                    rep_file = repair_outcome.get("replacement_filename") or file.filename or ""
+                    rep_res = repair_outcome.get("replacement_resolution") or file.resolution or ""
+                    rep_size = _format_size_gb(repair_outcome.get("replacement_size") or file.file_size)
+                    spec_str = " · ".join(part for part in (rep_res, rep_size) if part)
+                    outcome_lines = [
+                        f"**作品**：{label}",
+                        f"**修复结果**：✅ {method_label}，播放接口实测可播！",
+                    ]
+                    if rep_file:
+                        outcome_lines.append(f"**新文件**：`{rep_file[:140]}`" + (f"（{spec_str}）" if spec_str else ""))
+                    if row.phase == "audit":
+                        outcome_lines.append("**后续**：你现在可以直接重新播放；后台将继续顺手巡检该作品其余剧集。")
                     await add_event(session, level="info", module="playback", event_type="playback.current_repaired",
-                                    message="当前播放入口已修复" + ("，开始排查整部作品" if row.phase == "audit" else ""),
-                                    detail={"media_file_id": file.id, "repair_job_id": row.id})
+                                    message=f"当前播放入口已修复：{label}（{method_label}）" + ("，开始排查整部作品" if row.phase == "audit" else ""),
+                                    detail={"media_file_id": file.id, "media_item_id": item_id, "repair_job_id": row.id, "method": repair_outcome.get("method")})
                     if row.status == "success":
-                        await resolve_incident(session, f"playback_repair:{file.id}")
+                        await resolve_incident(session, f"playback_repair:{file.id}", reset_fingerprint=True)
+                    await send_repair_outcome_notification(
+                        session,
+                        title=f"自动修复成功：{label}",
+                        message="\n".join(outcome_lines),
+                        severity="success",
+                        context={"media_file_id": file.id, "media_item_id": item_id, "title": item_title, "label": label},
+                    )
                 else:
-                    result.update(await _audit_title(session, row, file, item, settings, lease))
+                    audit_outcome = await _audit_title(session, row, file, item, settings, lease)
+                    result.update(audit_outcome)
                     # Playback failures can promote an in-flight background audit.
                     # Refresh before publishing its outcome so current-entry repair wins.
                     await session.refresh(row)
@@ -587,6 +816,9 @@ async def process_playback_repair(job_id, settings, redis):
                         row.status, row.error, row.next_retry_at = "queued", None, _now()
                         await _checkpoint(session, row, lease)
                         return
+                    merged_result = _json_object(row.result)
+                    merged_result.update(result)
+                    result = merged_result
                     row.result = json.dumps(result, ensure_ascii=False)
                     if result.get("missing_file_ids") or result.get("unverified_shares"):
                         row.search_job_id = None
@@ -594,7 +826,17 @@ async def process_playback_repair(job_id, settings, redis):
                         raise RuntimeError("整部作品仍有待补源或待验证的资源" if result.get("resource_only") else "当前入口已恢复，整部作品仍有待修复或待验证资源")
                     row.status, row.error = "success", None
                     row.next_retry_at = _now() + timedelta(minutes=2)
-                    await resolve_incident(session, f"playback_repair:{file.id}")
+                    await resolve_incident(session, f"playback_repair:{file.id}", reset_fingerprint=True)
+                    added_cnt = int(audit_outcome.get("replacement_sources_added") or 0)
+                    if added_cnt > 0:
+                        label, item_id, item_title, _ = await _describe_media_entry(session, file)
+                        await send_repair_outcome_notification(
+                            session,
+                            title=f"整部补源完成：《{item_title}》",
+                            message=f"**作品**：《{item_title}》\n**修复结果**：✅ 整部巡检完成，共自动替换补充 **{added_cnt}** 集有效来源。",
+                            severity="success",
+                            context={"media_file_id": file.id, "media_item_id": item_id, "title": item_title},
+                        )
                 row.result = json.dumps(result, ensure_ascii=False)
                 await _checkpoint(session, row, lease)
             except Exception as exc:
@@ -610,21 +852,37 @@ async def process_playback_repair(job_id, settings, redis):
                     await _stop_repair(session, row)
                 else:
                     row.status = "retry"
-                    row.next_retry_at = _now() + resource_retry_delay(row.attempts)
+                    delay = resource_retry_delay(row.attempts)
+                    row.next_retry_at = _now() + delay
+                    err_file = await session.get(MediaFile, row.media_file_id)
+                    label, item_id, item_title, _ = await _describe_media_entry(session, err_file)
+                    readable_err = _humanize_playback_reason(row.error)
+                    retry_mins = max(1, int(delay.total_seconds() // 60))
+                    msg_lines = [
+                        f"**作品**：{label}",
+                        f"**本次结果**：⏳ 第 {row.attempts}/{MAX_RESOURCE_FAILURES} 次自动替换未成功，将在约 {retry_mins} 分钟后自动重试",
+                        f"**具体原因**：{readable_err}",
+                    ]
+                    if item_title:
+                        msg_lines.append(f"**快捷操作**：可点下方按钮立即重试，或回复 `搜 {item_title}` 手动挑源。")
                     await record_incident(
                         session,
                         kind="playback_repair",
                         dedup_key=f"playback_repair:{row.media_file_id}",
-                        title="播放自动修复等待重试",
-                        message=row.error,
+                        title=f"自动修复待重试（{row.attempts}/{MAX_RESOURCE_FAILURES}）：{label}",
+                        message="\n".join(msg_lines),
                         fingerprint=f"{row.id}:{row.phase}:{row.attempts}:{row.error}",
                         context={
                             "media_file_id": row.media_file_id,
+                            "media_item_id": item_id,
+                            "title": item_title,
+                            "label": label,
                             "phase": row.phase,
                             "attempts": row.attempts,
                             "next_retry_at": row.next_retry_at.isoformat(),
                         },
                         action_path="/incidents",
+                        severity="warning",
                     )
                 await _checkpoint(session, row, lease)
                 logger.warning("Playback repair deferred id=%s phase=%s reason=%s", row.id, row.phase, row.error)

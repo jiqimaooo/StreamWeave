@@ -110,6 +110,7 @@ _EXTRA_META_ALLOWLIST = {
     "metadata_hydrated",
     "metadata_schema_version",
     "publishable",
+    "allow_partial_publish",
     "anime_directory_v1",
     "anime_collection",
 }
@@ -387,6 +388,9 @@ async def collect_environment_secrets(session: AsyncSession) -> list[tuple[str, 
                                 "telegram_bot_token",
                                 "telegram_chat_id",
                                 "feishu_webhook",
+                                "feishu_app_id",
+                                "feishu_app_secret",
+                                "feishu_receive_id",
                                 "wecom_webhook",
                             }:
                                 _add_url_parts(f"db_notif_{pk}", pv.strip()) if "url" in pk or "webhook" in pk else _add(f"db_notif_{pk}", pv.strip())
@@ -902,6 +906,19 @@ async def import_catalog_snapshot(
         ).all()
     }
     existing_episodes = set((await session.scalars(select(MediaEpisode.id))).all())
+    existing_episode_keys: dict[tuple[str, int, int], str] = {
+        (mid, int(sn), int(en)): eid
+        for eid, mid, sn, en in (
+            await session.execute(
+                select(
+                    MediaEpisode.id,
+                    MediaEpisode.media_item_id,
+                    MediaEpisode.season_number,
+                    MediaEpisode.episode_number,
+                )
+            )
+        ).all()
+    }
     existing_people = set((await session.scalars(select(MediaPerson.tmdb_id))).all())
     existing_credits = set((await session.scalars(select(MediaCredit.id))).all())
     existing_files = set((await session.scalars(select(MediaFile.id))).all())
@@ -919,6 +936,7 @@ async def import_catalog_snapshot(
     )
 
     item_id_remap: dict[str, str] = {}
+    episode_id_remap: dict[str, str] = {}
     pending_ops = 0
     pending_search_batch: list[SearchCandidate] = []
 
@@ -1005,14 +1023,23 @@ async def import_catalog_snapshot(
             elif rtype == "media_episode":
                 ep_id = str(data["id"])
                 mapped_item = item_id_remap.get(str(data["media_item_id"]))
-                if not mapped_item or ep_id in existing_episodes:
+                if not mapped_item:
+                    continue
+                season_num = int(data["season_number"])
+                episode_num = int(data["episode_number"])
+                if ep_id in existing_episodes:
+                    episode_id_remap[ep_id] = ep_id
+                    continue
+                ep_key = (mapped_item, season_num, episode_num)
+                if ep_key in existing_episode_keys:
+                    episode_id_remap[ep_id] = existing_episode_keys[ep_key]
                     continue
                 session.add(
                     MediaEpisode(
                         id=ep_id,
                         media_item_id=mapped_item,
-                        season_number=int(data["season_number"]),
-                        episode_number=int(data["episode_number"]),
+                        season_number=season_num,
+                        episode_number=episode_num,
                         title=data.get("title"),
                         overview=data.get("overview"),
                         air_date=_parse_date(data.get("air_date")),
@@ -1024,6 +1051,8 @@ async def import_catalog_snapshot(
                     )
                 )
                 existing_episodes.add(ep_id)
+                existing_episode_keys[ep_key] = ep_id
+                episode_id_remap[ep_id] = ep_id
                 counts["media_episode"] += 1
                 await _maybe_flush()
 
@@ -1050,11 +1079,17 @@ async def import_catalog_snapshot(
                 if not mapped_item or cid in existing_credits or pid not in existing_people:
                     continue
                 ep_id = data.get("episode_id")
+                mapped_ep = (
+                    episode_id_remap.get(str(ep_id))
+                    or (str(ep_id) if str(ep_id) in existing_episodes else None)
+                    if ep_id
+                    else None
+                )
                 session.add(
                     MediaCredit(
                         id=cid,
                         media_item_id=mapped_item,
-                        episode_id=ep_id if ep_id in existing_episodes else None,
+                        episode_id=mapped_ep,
                         person_id=pid,
                         credit_type=data["credit_type"],
                         role_name=data.get("role_name"),
@@ -1071,11 +1106,17 @@ async def import_catalog_snapshot(
                 if not mapped_item or fid in existing_files:
                     continue
                 ep_id = data.get("episode_id")
+                mapped_ep = (
+                    episode_id_remap.get(str(ep_id))
+                    or (str(ep_id) if str(ep_id) in existing_episodes else None)
+                    if ep_id
+                    else None
+                )
                 session.add(
                     MediaFile(
                         id=fid,
                         media_item_id=mapped_item,
-                        episode_id=ep_id if ep_id in existing_episodes else None,
+                        episode_id=mapped_ep,
                         filename=data["filename"],
                         file_size=data.get("file_size"),
                         resolution=data.get("resolution"),

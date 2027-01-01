@@ -106,6 +106,7 @@ async def test_public_api_exposes_three_workflows_and_protects_internal_schedule
     assert [row["key"] for row in response.json()] == [
         "resource_availability",
         "tmdb_sync",
+        "douban_wish_sync",
         "quality_upgrade",
         "quark_cache_cleanup",
     ]

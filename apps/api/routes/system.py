@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 
@@ -28,13 +29,21 @@ async def system_status(db: DbSession, admin: CurrentAdmin):
     emby = await EmbyClient(settings).test_connection()
     lib = Path(settings.media_library_path)
     mount = Path(settings.webdav_mount_path)
+    async def _safe_exists(path: Path) -> bool:
+        try:
+            async with asyncio.timeout(2.0):
+                return await asyncio.to_thread(path.exists)
+        except Exception:  # noqa: BLE001
+            return False
+
     from internal.worker_health import worker_status
+    mount_exists, lib_exists = await asyncio.gather(_safe_exists(mount), _safe_exists(lib))
     return {
         "worker": await worker_status(),
         "openlist": {"ok": openlist.ok, "message": openlist.message},
         "emby": {"ok": emby.ok, "message": emby.message},
-        "rclone_mount": {"path": str(mount), "exists": mount.exists()},
-        "media_library": {"path": str(lib), "exists": lib.exists()},
+        "rclone_mount": {"path": str(mount), "exists": mount_exists},
+        "media_library": {"path": str(lib), "exists": lib_exists},
     }
 
 

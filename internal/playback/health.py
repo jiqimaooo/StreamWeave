@@ -54,6 +54,20 @@ def assess_emby_media_info(info: dict[str, Any] | None) -> dict[str, Any]:
         }
 
     streams = info.get("MediaStreams") or info.get("media_streams") or []
+    if not streams:
+        for source in info.get("MediaSources") or info.get("media_sources") or []:
+            streams = source.get("MediaStreams") or source.get("media_streams") or []
+            if streams:
+                break
+    if not streams:
+        # STRM entries are only probed by Emby after server-side playback; an
+        # empty stream list means "not probed yet", not "video track missing".
+        return {
+            "status": "unknown",
+            "summary": "Emby 尚未探测该文件的媒体流（STRM 未经服务端播放时属正常现象）",
+            "reasons": [],
+            "source": "emby",
+        }
     video = next(
         (row for row in streams if str(row.get("Type") or row.get("type")).lower() == "video"),
         None,
@@ -154,6 +168,21 @@ async def refresh_passive_health(
         logical_path, title,
     )
     detail = assess_emby_media_info(info)
+    if detail.get("status") == "unknown" and media_file.health_status in {
+        "healthy",
+        "warning",
+        "error",
+        "unhealthy",
+    }:
+        try:
+            existing_detail = json.loads(media_file.health_detail or "{}")
+        except (TypeError, ValueError):
+            existing_detail = {}
+        if isinstance(existing_detail, dict) and existing_detail.get("source") in {
+            "bounded_ffprobe",
+            "interval_ffmpeg",
+        }:
+            return existing_detail
     media_file.health_status = str(detail["status"])
     media_file.health_detail = json.dumps(
         detail, ensure_ascii=False, separators=(",", ":")

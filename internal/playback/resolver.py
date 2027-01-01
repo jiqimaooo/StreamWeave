@@ -91,12 +91,23 @@ class PlaybackResolver:
         self.adapter = get_quark_adapter(self.settings)
         self.playback_cache = playback_cache
 
-    def invalidate_playback_cache(self, media_file_id: str) -> None:
+    def invalidate_playback_cache(
+        self,
+        media_file_id: str,
+        *,
+        reset_auth: bool = False,
+    ) -> None:
         if self.playback_cache is not None:
             self.playback_cache.pop(media_file_id, None)
         invalidate_session = getattr(self.adapter, "invalidate_download_session", None)
         if callable(invalidate_session):
-            invalidate_session()
+            try:
+                invalidate_session(media_file_id, reset_auth=reset_auth)
+            except TypeError:
+                try:
+                    invalidate_session(media_file_id)
+                except TypeError:
+                    invalidate_session()
 
     async def _touch_ready_copy(
         self,
@@ -299,10 +310,11 @@ class PlaybackResolver:
         await self.session.flush()
 
         ttl_seconds = max(1, int(self.settings.play_url_cache_ttl or 1))
+        effective_ttl = min(ttl_seconds, max(play.expires_in - 30, 1))
         if self.redis is not None and effective_mode == "redirect":
             try:
                 await self.redis.setex(
-                    cache_key, ttl_seconds,
+                    cache_key, effective_ttl,
                     json.dumps({
                         "url": play.url,
                         "copy_version": _copy_version(copy),
@@ -312,10 +324,7 @@ class PlaybackResolver:
             except Exception:  # noqa: BLE001
                 pass
         elif self.playback_cache is not None and effective_mode == "proxy":
-            cache_ttl = min(
-                ttl_seconds,
-                max(play.expires_in - 30, 1),
-            )
+            cache_ttl = effective_ttl
             self.playback_cache[media_file_id] = _CachedPlaybackSession(
                 location=play.url,
                 headers=dict(play.headers),

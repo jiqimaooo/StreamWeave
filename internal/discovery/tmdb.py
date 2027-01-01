@@ -31,12 +31,27 @@ def _key(value: str) -> str:
     return normalize_resource_text(value)
 
 
-def tmdb_media_type(value: MediaType | str) -> str:
+def tmdb_media_type(value: MediaType | str, extra_meta: dict | str | None = None) -> str:
     """Map StreamWeave media categories to the two TMDB detail endpoints."""
     raw = value.value if isinstance(value, MediaType) else str(value)
     if raw in {MediaType.tv.value, MediaType.anime.value}:
         return "tv"
-    if raw in {MediaType.movie.value, MediaType.documentary.value}:
+    if raw == MediaType.documentary.value:
+        meta: dict = {}
+        if isinstance(extra_meta, dict):
+            meta = extra_meta
+        elif isinstance(extra_meta, str) and extra_meta.strip():
+            try:
+                parsed = json.loads(extra_meta)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (TypeError, ValueError):
+                meta = {}
+        kind = str(meta.get("tmdb_kind") or "").strip().lower()
+        if kind in {"movie", "tv"}:
+            return kind
+        return "movie"
+    if raw == MediaType.movie.value:
         return "movie"
     raise ValueError(f"Unsupported media type: {raw}")
 
@@ -125,26 +140,44 @@ def aired_episode_limits(details: dict) -> dict[int, int]:
     current_season = int(last.get("season_number") or 0)
     current_episode = int(last.get("episode_number") or 0)
     if current_season <= 0:
-        # When the latest aired item is an S00 special, fall back to regular
-        # seasons whose air_date is already in the past (or non-future).
+        # When the latest aired item is missing or an S00 special, fall back to
+        # regular seasons whose air_date is already in the past (or non-future).
         today_str = date.today().isoformat()
-        aired_regular = {
-            int(season.get("season_number") or 0): int(season.get("episode_count") or 0)
+        raw_regular = [
+            season
             for season in (details.get("seasons") or [])
             if int(season.get("season_number") or 0) > 0
             and int(season.get("episode_count") or 0) > 0
-            and (
-                not season.get("air_date")
-                or str(season.get("air_date")) <= today_str
-            )
+        ]
+        aired_regular = {
+            int(season.get("season_number") or 0): int(season.get("episode_count") or 0)
+            for season in raw_regular
+            if season.get("air_date") and str(season.get("air_date")) <= today_str
         }
         if aired_regular:
             return aired_regular
+        if status in {"planned", "in production"}:
+            return {}
+        # Only fall back to seasons without air_date if none of the known seasons
+        # are explicitly scheduled in the future.
+        has_future_only = bool(raw_regular) and all(
+            bool(season.get("air_date")) and str(season.get("air_date")) > today_str
+            for season in raw_regular
+        )
+        if has_future_only:
+            return {}
+        undated_regular = {
+            int(season.get("season_number") or 0): int(season.get("episode_count") or 0)
+            for season in raw_regular
+            if not season.get("air_date")
+        }
+        if undated_regular:
+            return undated_regular
         total = int(details.get("number_of_episodes") or 0)
         return {1: total} if total > 0 and seasons else {}
     if current_episode <= 0:
         return {}
-    return {
+    limits = {
         season_number: (
             current_episode
             if season_number == current_season
@@ -152,7 +185,9 @@ def aired_episode_limits(details: dict) -> dict[int, int]:
         )
         for season_number, episode_count in seasons.items()
         if season_number <= current_season
-    } or {current_season: current_episode}
+    }
+    limits[current_season] = current_episode
+    return limits
 
 
 def aired_episode_count(details: dict) -> int:
@@ -641,7 +676,14 @@ async def clear_tmdb_metadata(session: AsyncSession, item: MediaItem) -> None:
         "expected_episode_count",
         "season_episode_counts",
         "series_status",
+        "series_complete",
+        "aired_episode_count",
         "episode_metadata_schema_version",
+        "aliases",
+        "seasons",
+        "first_air_date",
+        "release_date",
+        "tmdb_kind",
     ):
         metadata.pop(key, None)
     item.extra_meta = json.dumps(
@@ -987,7 +1029,7 @@ async def persist_existing_episode_metadata(
             if details is None:
                 observed_missing.add(code)
                 if code not in previously_missing:
-                    errors.append(f"{code}: TMDB metadata unavailable")
+                    errors.append(f"{code}: TMDB 暂未收录该集信息（多为新集尚未更新，已保留本地文件）")
                 continue
             await persist_episode_metadata(session, episode, details)
 

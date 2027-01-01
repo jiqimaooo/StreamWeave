@@ -257,25 +257,30 @@ async def test_local_first_poster_endpoint_and_signature_guard(client, auth_head
     await session.commit()
 
     # 在本地 STRM 影片目录放置 poster.jpg，验证接口优先读本地不走外网
+    import shutil
+
     folder = CatalogGenerator(session, settings)._artwork_folder(item)
     folder.mkdir(parents=True, exist_ok=True)
     tiny_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
-    (folder / "poster.jpg").write_bytes(tiny_jpeg)
+    try:
+        (folder / "poster.jpg").write_bytes(tiny_jpeg)
 
-    listing = await client.get("/api/v1/media/items?query=本地海报测试电影", headers=auth_headers)
-    assert listing.status_code == 200
-    poster_url = listing.json()["items"][0]["poster_url"]
-    assert poster_url and poster_url.startswith("/api/v1/media/items/item-local-poster-1/poster?")
+        listing = await client.get("/api/v1/media/items?query=本地海报测试电影", headers=auth_headers)
+        assert listing.status_code == 200
+        poster_url = listing.json()["items"][0]["poster_url"]
+        assert poster_url and poster_url.startswith("/api/v1/media/items/item-local-poster-1/poster?")
 
-    # 无签名且无鉴权头时拒绝访问
-    unauth = await client.get(f"/api/v1/media/items/{item.id}/poster")
-    assert unauth.status_code == 401
+        # 无签名且无鉴权头时拒绝访问
+        unauth = await client.get(f"/api/v1/media/items/{item.id}/poster")
+        assert unauth.status_code == 401
 
-    # 凭列表返回的签名 URL 直接命中本地 STRM poster.jpg
-    served = await client.get(poster_url)
-    assert served.status_code == 200
-    assert served.headers.get("x-poster-source") == "local-strm"
-    assert served.content == tiny_jpeg
+        # 凭列表返回的签名 URL 直接命中本地 STRM poster.jpg
+        served = await client.get(poster_url)
+        assert served.status_code == 200
+        assert served.headers.get("x-poster-source") == "local-strm"
+        assert served.content == tiny_jpeg
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.mark.asyncio

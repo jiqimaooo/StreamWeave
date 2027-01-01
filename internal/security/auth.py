@@ -123,11 +123,14 @@ async def revoke_token_jti(jti: str | None, exp: Any) -> None:
     if not jti:
         return
     now = time.time()
+    settings = get_settings()
+    min_sliding_ttl = max(60, int(settings.access_token_expire_minutes) * 60 + 60)
     try:
         exp_ts = float(exp)
     except (TypeError, ValueError):
-        exp_ts = now + 86400
-    ttl = max(60, int(exp_ts - now) + 60)
+        exp_ts = now + min_sliding_ttl
+    # Sliding token renewal reuses the same jti, so revocation must cover the full sliding lifetime.
+    ttl = max(min_sliding_ttl, int(exp_ts - now) + 60)
     client = await get_redis_client()
     if client is not None:
         try:

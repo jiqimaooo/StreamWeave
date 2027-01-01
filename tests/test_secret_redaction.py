@@ -172,23 +172,23 @@ def test_failure_markers_redact_nested_details_and_reason(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed", [False, True])
 async def test_probe_diagnostics_redact_upstream_data_and_errors(monkeypatch, failed):
-    from adapters.quark import factory
     from adapters.quark.direct import DirectQuarkAdapter
     from apps.api.routes.directed_search import probe_result
+    from internal.config.settings import get_settings
 
     result = SimpleNamespace(job_id="job-1", share_url="https://example.invalid/share",
                              share_file_id="file-1", share_parent_id=None,
                              filename="example.mkv", parsed_specs="{}")
-    adapter = object.__new__(DirectQuarkAdapter)
     probe = AsyncMock(return_value={"width": 1920, "height": 1080,
                                     "headers": {"Cookie": "sid=synthetic-cookie"},
                                     "message": "token=synthetic-token"})
     if failed:
         probe.side_effect = RuntimeError("Authorization: Bearer synthetic-error")
-    monkeypatch.setattr(adapter, "probe_share_video", probe)
-    monkeypatch.setattr(factory, "get_quark_adapter", lambda settings: adapter)
+    monkeypatch.setattr(DirectQuarkAdapter, "probe_share_video", probe)
+    monkeypatch.setattr(DirectQuarkAdapter, "aclose", AsyncMock())
+    settings = get_settings().model_copy(update={"quark_adapter_mode": "direct"})
     response = await probe_result("job-1", "result-1", SimpleNamespace(get=AsyncMock(return_value=result)),
-                                  None, None)
+                                  settings, None)
     assert "synthetic-" not in result.probe_data
     assert "synthetic-" not in json.dumps(response)
     assert response["probe_status"] == ("failed" if failed else "verified")

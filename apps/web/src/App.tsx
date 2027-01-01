@@ -58,6 +58,8 @@ function AppRoutes() {
     case "/media":
     case "/directed-search":
     case "/watchlist":
+    case "/douban-wish":
+    case "/douban-collections":
       page = <MediaHubPage />;
       break;
     case "/automation":

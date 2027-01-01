@@ -186,6 +186,14 @@ class TransferService:
                     await self.session.commit()
                 except IntegrityError:
                     await self.session.rollback()
+                    if self._active_job_id:
+                        interrupted = await self.session.get(TransferJob, self._active_job_id)
+                        if interrupted and interrupted.status == JobStatus.running:
+                            interrupted.status = JobStatus.failed
+                            interrupted.error_code = "concurrent_copy_exists"
+                            interrupted.error_message = "Ready copy already committed concurrently"
+                            interrupted.completed_at = datetime.now(timezone.utc)
+                            await self.session.commit()
                     existing = await self.get_ready_copy(
                         media_file_id,
                         verify=verify_existing,
@@ -221,6 +229,20 @@ class TransferService:
                     interrupted.completed_at = datetime.now(timezone.utc)
                     await self.session.commit()
             return None, None, "coordination_unavailable"
+        except BaseException as exc:
+            with suppress(Exception):
+                await self.session.rollback()
+                if self._active_job_id:
+                    interrupted = await self.session.get(TransferJob, self._active_job_id)
+                    if interrupted and interrupted.status == JobStatus.running:
+                        interrupted.status = JobStatus.failed
+                        interrupted.error_code = (
+                            "cancelled" if isinstance(exc, asyncio.CancelledError) else "interrupted"
+                        )
+                        interrupted.error_message = redact_text(str(exc) or type(exc).__name__)[:500]
+                        interrupted.completed_at = datetime.now(timezone.utc)
+                        await self.session.commit()
+            raise
         finally:
             with suppress(LeaseUnavailable):
                 await self.lock.release(media_file_id)
@@ -320,8 +342,10 @@ class TransferService:
                         if err:
                             last_error = err
                             confirmed_invalid = await self._invalidate_source_if_confirmed(source, src, err)
+                            is_poll_timeout = "timeout" in str(err).lower() or "timed out" in str(err).lower()
                             if (
-                                not confirmed_invalid
+                                not is_poll_timeout
+                                and not confirmed_invalid
                                 and not is_permanent_source_error(err)
                                 and attempt + 1 < max_attempts
                             ):

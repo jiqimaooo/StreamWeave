@@ -81,6 +81,17 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
             if detail
             else None,
         }
+    douban_wish = None
+    if row.key == "douban_wish_sync":
+        douban_wish = {
+            "result": {
+                key: value
+                for key, value in detail.items()
+                if not str(key).startswith("_")
+            }
+            if detail
+            else None,
+        }
     workflow = detail.get("_workflow") if isinstance(detail.get("_workflow"), dict) else {}
     workflow_stages = workflow.get("stages") if isinstance(workflow.get("stages"), dict) else {}
     stages = [{"key": key, **{field: stage[field] for field in (
@@ -118,6 +129,7 @@ def _serialize(row: TaskState, catalog: dict | None = None) -> dict:
         "cache_cleanup": cache_cleanup,
         "resource_check": resource_check,
         "quality_upgrade": quality_upgrade,
+        "douban_wish": douban_wish,
         "stages": stages,
         "catalog_update": {"auto_catalog": bool(task_config.get("auto_catalog"))} if row.key == "tmdb_sync" else None,
     }

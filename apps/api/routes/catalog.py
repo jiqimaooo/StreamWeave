@@ -93,12 +93,16 @@ async def tmdb_trending(
     media_type: str = "movie",
     pages: int = 1,
 ):
+    if media_type not in {"movie", "tv"}:
+        raise HTTPException(status_code=422, detail="media_type 仅支持 movie 或 tv")
     client = TMDBClient(settings)
     if not client.configured:
         raise HTTPException(status_code=400, detail="TMDB credentials are not configured")
-    return {
-        "items": await client.trending(media_type, pages=max(1, min(pages, 10)))
-    }
+    try:
+        items = await client.trending(media_type, pages=max(1, min(pages, 10)))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="TMDB 热门榜单请求失败，请稍后重试") from exc
+    return {"items": items}
 
 
 @router.post("/discover/tmdb/match")
@@ -265,6 +269,11 @@ async def check_file_health(
     if media_file is None:
         raise HTTPException(status_code=404, detail="媒体文件不存在")
 
+    previous_health = (
+        media_file.health_status,
+        media_file.health_detail,
+        media_file.health_checked_at,
+    )
     try:
         passive = await refresh_passive_health(db, settings, media_file_id)
     except ValueError as exc:
@@ -294,7 +303,9 @@ async def check_file_health(
         if not await lease.acquire():
             raise HTTPException(status_code=409, detail="已有视频检查正在运行，请稍后重试")
         async with lease.keepalive(), media_read_activity(media_file_id, settings):
-            return await _deep_health(db, settings, media_file, passive, interval=interval)
+            return await _deep_health(
+                db, settings, media_file, passive, interval=interval, previous_health=previous_health
+            )
     except LeaseUnavailable as exc:
         raise HTTPException(status_code=409, detail="媒体资源正在维护，请稍后重试深入探测") from exc
     finally:
@@ -302,7 +313,7 @@ async def check_file_health(
             await lease.release()
 
 
-async def _deep_health(db, settings, media_file, passive, *, interval=None):
+async def _deep_health(db, settings, media_file, passive, *, interval=None, previous_health=None):
     media_file_id = media_file.id
     adapter = get_quark_adapter(settings)
     service = TransferService(db, adapter=adapter, settings=settings)
@@ -348,8 +359,17 @@ async def _deep_health(db, settings, media_file, passive, *, interval=None):
     }
     if material_reasons and not deep_result.get("reasons"):
         combined["summary"] = passive.get("summary") or deep_result.get("summary")
+    prev_status, prev_detail, prev_checked_at = (
+        previous_health
+        if previous_health is not None
+        else (media_file.health_status, media_file.health_detail, media_file.health_checked_at)
+    )
     # Do not erase a previously observed warning when an interval check timed out or hit the byte cap.
-    if not (interval and final_status == "unknown" and media_file.health_status == "warning"):
+    if interval and final_status == "unknown" and prev_status == "warning":
+        media_file.health_status = prev_status
+        media_file.health_detail = prev_detail
+        media_file.health_checked_at = prev_checked_at
+    else:
         media_file.health_status = str(combined["status"])
         media_file.health_detail = json.dumps(
             combined, ensure_ascii=False, separators=(",", ":")

@@ -1,7 +1,7 @@
 import type React from "react";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, getToken } from "../lib/api";
+import { api, getToken, setToken } from "../lib/api";
 import { formatShortTime } from "../lib/format";
 import {
   Alert,
@@ -19,6 +19,7 @@ import {
   Switch,
 } from "../components/ui";
 import {
+  BookmarkIcon,
   CloudIcon,
   DatabaseIcon,
   DownloadIcon,
@@ -39,11 +40,15 @@ import {
 } from "../components/icons";
 import { ChangePasswordModal } from "../components/ChangePasswordModal";
 import {
+  FeishuSetupGuide,
   notificationChannelLabels,
+  NotificationTypeSwitches,
   type ChannelType,
   type NotificationSettings,
+  type NotificationTypeFlags,
 } from "../components/NotificationSettingsModal";
 import { reopenOnboardingWizard } from "../components/OnboardingWizard";
+import { DoubanQrLoginModal } from "../components/DoubanQrLoginModal";
 import { QuarkQrLoginModal } from "../components/QuarkQrLoginModal";
 import { useToast } from "../components/Toast";
 import { navigate } from "../lib/router";
@@ -64,7 +69,7 @@ type SecretValuesResponse = { values: Record<string, string> };
 type FieldDef = {
   key: string;
   label: string;
-  type?: "number" | "password" | "select";
+  type?: "number" | "password" | "select" | "boolean" | "emby_user";
   help?: string;
   options?: string[];
   optionLabels?: Record<string, string>;
@@ -78,6 +83,7 @@ type SectionKey =
   | "quark"
   | "emby"
   | "tmdb"
+  | "douban_wish"
   | "notifications"
   | "openlist"
   | "playback"
@@ -136,6 +142,61 @@ const configSections: Record<ConfigSection["key"], ConfigSection> = {
       { key: "tmdb_read_access_token", label: "TMDB 读访问令牌（Read Access Token）", type: "password", wide: true },
       { key: "tmdb_api_key", label: "TMDB API Key", type: "password", help: "读访问令牌与 API Key 填任意一种即可" },
       { key: "tmdb_movie_release_delay_days", label: "院线电影上映后等待天数", type: "number", min: 0, max: 3650 },
+    ],
+  },
+  douban_wish: {
+    key: "douban_wish",
+    title: "豆瓣想看同步",
+    desc: "接入个人豆瓣账号「想看」，未入库自动加入追更搜源，已入库影片同步至 Emby 原生合集（电影与整部剧集混排）。",
+    test: true,
+    readyKeys: ["douban_user_id"],
+    fields: [
+      {
+        key: "douban_user_id",
+        label: "豆瓣用户 ID（或个人主页链接）",
+        wide: true,
+        help: "支持数字 ID、个性域名，或直接粘贴 https://www.douban.com/people/你的ID/",
+      },
+      {
+        key: "douban_cookie",
+        label: "豆瓣 Cookie（可选，推荐防风控）",
+        type: "password",
+        wide: true,
+        help: "公开主页可留空；若主页私密、历史想看较多或遇风控限流，可登录 douban.com 复制 Cookie 填入",
+      },
+      {
+        key: "douban_wish_collection_name",
+        label: "Emby 合集名称",
+        help: "在 Emby 与 SenPlayer「合集」分类下显示的名称，默认「豆瓣想看」",
+      },
+      {
+        key: "douban_wish_emby_user_id",
+        label: "Emby 目标用户",
+        type: "emby_user",
+        help: "用于查找媒体库条目与合集上下文，默认自动选择首个管理员用户",
+      },
+      {
+        key: "douban_wish_max_items",
+        label: "单次全量同步上限",
+        type: "number",
+        min: 10,
+        max: 2000,
+        help: "按豆瓣标记想看时间倒序拉取，范围 10–2000",
+      },
+      {
+        key: "douban_wish_auto_subscribe",
+        label: "未入库影片自动加入追更并搜源",
+        type: "boolean",
+        wide: true,
+        help: "开启后，媒体库里暂无片源的豆瓣想看会自动进入追更清单并唤醒补库，上架后自动加入 Emby 合集",
+      },
+      {
+        key: "douban_wish_sync_removals",
+        label: "取消想看 / 标为看过后自动移出合集",
+        type: "boolean",
+        wide: true,
+        help: "仅移出 Emby 合集及本功能自动创建的待搜索追更项，绝不删除主库已入库影片",
+      },
     ],
   },
   openlist: {
@@ -208,6 +269,7 @@ const navGroups: Array<{
       { key: "quark", label: "夸克网盘", icon: <CloudIcon className="size-4" /> },
       { key: "emby", label: "Emby 服务", icon: <ServerIcon className="size-4" /> },
       { key: "tmdb", label: "榜单与 TMDB", icon: <FilmIcon className="size-4" /> },
+      { key: "douban_wish", label: "豆瓣想看", icon: <BookmarkIcon className="size-4" /> },
       { key: "notifications", label: "消息通知", icon: <InboxIcon className="size-4" /> },
       { key: "openlist", label: "OpenList（可选）", icon: <FolderIcon className="size-4" /> },
     ],
@@ -223,8 +285,29 @@ const navGroups: Array<{
   },
 ];
 
+const VALID_SECTION_KEYS = new Set<SectionKey>([
+  "quark",
+  "emby",
+  "tmdb",
+  "douban_wish",
+  "notifications",
+  "openlist",
+  "playback",
+  "tasks",
+  "snapshots",
+  "system",
+]);
+
 export default function SettingsPage() {
-  const [activeKey, setActiveKey] = useState<SectionKey>("quark");
+  const [activeKey, setActiveKey] = useState<SectionKey>(() => {
+    try {
+      const section = new URLSearchParams(window.location.search).get("section") as SectionKey | null;
+      if (section && VALID_SECTION_KEYS.has(section)) return section;
+    } catch {
+      /* ignore */
+    }
+    return "quark";
+  });
   const query = useQuery({
     queryKey: ["settings"],
     queryFn: () => api<SettingsResponse>("/api/v1/settings"),
@@ -301,6 +384,21 @@ export default function SettingsPage() {
           {activeKey === "notifications" ? (
             notifQuery.data ? (
               <InlineNotificationPanel initial={notifQuery.data} />
+            ) : notifQuery.error ? (
+              <Alert tone="danger">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span>{(notifQuery.error as Error)?.message || "通知配置加载失败"}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => notifQuery.refetch()}
+                    loading={notifQuery.isFetching}
+                  >
+                    重新加载
+                  </Button>
+                </div>
+              </Alert>
             ) : (
               <LoadingState label="正在读取通知配置…" />
             )
@@ -334,6 +432,7 @@ function InlineSettingsForm({
   const client = useQueryClient();
   const toast = useToast();
   const [qrOpen, setQrOpen] = useState(false);
+  const [doubanQrOpen, setDoubanQrOpen] = useState(false);
   const [original, setOriginal] = useState(() => sectionDraft(section, group));
   const [values, setValues] = useState(() => sectionDraft(section, group));
   const [dirty, setDirty] = useState<Set<string>>(new Set());
@@ -341,8 +440,28 @@ function InlineSettingsForm({
   const [visibleSecrets, setVisibleSecrets] = useState<Set<string>>(new Set());
   const [revealedLoaded, setRevealedLoaded] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const hasEmbyUserField = section.fields.some((field) => field.type === "emby_user");
+  const embyUsersQuery = useQuery({
+    queryKey: ["settings-emby-users"],
+    enabled: hasEmbyUserField,
+    queryFn: () =>
+      api<{
+        enabled: boolean;
+        users: Array<{ id: string; name: string; is_admin: boolean; disabled: boolean }>;
+        message?: string;
+      }>("/api/v1/settings/emby/users"),
+    staleTime: 60_000,
+  });
+  const hasDraftRef = useRef(false);
+  hasDraftRef.current = dirty.size > 0 || clearedSecrets.size > 0 || revealedLoaded;
+  const lastSectionKeyRef = useRef(section.key);
 
   useEffect(() => {
+    const sectionChanged = lastSectionKeyRef.current !== section.key;
+    lastSectionKeyRef.current = section.key;
+    if (!sectionChanged && hasDraftRef.current) {
+      return;
+    }
     const fresh = sectionDraft(section, group);
     setOriginal(fresh);
     setValues(fresh);
@@ -385,6 +504,7 @@ function InlineSettingsForm({
 
   const change = (key: string, value: string) => {
     const isSecret = Boolean(group[key]?.secret);
+    const isConfiguredSecret = Boolean(isSecret && group[key]?.configured);
     setValues((current) => ({ ...current, [key]: value }));
     if (isSecret && value) {
       setClearedSecrets((current) => {
@@ -393,12 +513,21 @@ function InlineSettingsForm({
         next.delete(key);
         return next;
       });
+    } else if (isConfiguredSecret && revealedLoaded && value === "") {
+      setClearedSecrets((current) => {
+        if (current.has(key)) return current;
+        const next = new Set(current);
+        next.add(key);
+        return next;
+      });
     }
     setDirty((current) => {
       const next = new Set(current);
       if (isSecret && !revealedLoaded) {
         if (value === "") next.delete(key);
         else next.add(key);
+      } else if (isConfiguredSecret && revealedLoaded && value === "") {
+        next.delete(key);
       } else if (value === original[key]) {
         next.delete(key);
       } else {
@@ -428,6 +557,16 @@ function InlineSettingsForm({
     setTestResult(null);
   };
 
+  const fieldByKey = Object.fromEntries(section.fields.map((field) => [field.key, field])) as Record<
+    string,
+    FieldDef
+  >;
+  const serializeFieldValue = (key: string, raw: string) => {
+    const def = fieldByKey[key];
+    if (def?.type === "boolean") return raw === "true";
+    return raw;
+  };
+
   const save = useMutation({
     mutationFn: () =>
       api<SettingsResponse>("/api/v1/settings", {
@@ -436,14 +575,21 @@ function InlineSettingsForm({
           values: Object.fromEntries(
             savableDirty
               .filter((key) => !savableClearKeys.includes(key))
-              .map((key) => [key, values[key]]),
+              .map((key) => [key, serializeFieldValue(key, values[key])]),
           ),
           ...(savableClearKeys.length ? { clear_keys: savableClearKeys } : {}),
         }),
       }),
     onSuccess: async () => {
+      hasDraftRef.current = false;
+      setDirty(new Set());
+      setClearedSecrets(new Set());
+      setVisibleSecrets(new Set());
+      setRevealedLoaded(false);
       await Promise.all([
         client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: ["douban-wish-summary"] }),
+        client.invalidateQueries({ queryKey: ["douban-wish-items"] }),
         client.invalidateQueries({ queryKey: ["dashboard"] }),
         client.invalidateQueries({ queryKey: ["dashboard-onboarding"] }),
         client.invalidateQueries({ queryKey: ["global-summary"] }),
@@ -460,7 +606,9 @@ function InlineSettingsForm({
         body: JSON.stringify({
           target: section.key,
           values: Object.fromEntries(
-            Object.entries(values).filter(([key, val]) => !savableClearKeys.includes(key) && val !== ""),
+            Object.entries(values)
+              .filter(([key, val]) => !savableClearKeys.includes(key) && val !== "")
+              .map(([key, val]) => [key, serializeFieldValue(key, val)]),
           ),
           ...(savableClearKeys.length ? { clear_keys: savableClearKeys } : {}),
         }),
@@ -499,6 +647,57 @@ function InlineSettingsForm({
             </div>
           </div>
           <Button onClick={() => setQrOpen(true)}>立即扫码登录</Button>
+        </div>
+      )}
+
+      {/* 豆瓣精选榜单合集直通卡片 */}
+      {section.key === "tmdb" && (
+        <div className="sw-card flex flex-wrap items-center justify-between gap-4 border-accent-line bg-accent-soft/30 p-4 sm:p-5">
+          <div className="flex min-w-0 items-start gap-3">
+            <IconChip tone="accent">
+              <SparkleIcon className="size-5" />
+            </IconChip>
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-ink">Emby 豆瓣精选榜单合集</h2>
+              <p className="mt-1 text-xs leading-5 text-ink-soft">
+                可在「影视中心 → 豆瓣合集」中按需开启或关闭 Top250、一周口碑、高分恐怖/悬疑/科幻电影及经典高分剧集等 28 个豆瓣榜单。
+              </p>
+            </div>
+          </div>
+          <Button size="sm" variant="secondary" onClick={() => navigate("/douban-collections")}>
+            管理合集榜单
+          </Button>
+        </div>
+      )}
+
+      {/* 豆瓣扫码直通主卡片 */}
+      {section.key === "douban_wish" && (
+        <div className="sw-card flex flex-wrap items-center justify-between gap-4 border-accent-line bg-accent-soft/35 p-4 sm:p-5">
+          <div className="flex min-w-0 items-start gap-3">
+            <IconChip tone={group.douban_cookie?.configured ? "success" : "accent"}>
+              <BookmarkIcon className="size-5" />
+            </IconChip>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-ink">豆瓣 App 一键扫码登录（推荐）</h2>
+                <Badge tone={group.douban_user_id?.configured ? "success" : "warning"} dot>
+                  {group.douban_user_id?.configured ? "账号已配置" : "待配置账号"}
+                </Badge>
+                <Badge tone={group.douban_cookie?.configured ? "success" : "default"} dot>
+                  {group.douban_cookie?.configured ? "Cookie 已保存" : "Cookie 未配置"}
+                </Badge>
+              </div>
+              <p className="mt-1 text-xs leading-5 text-ink-soft">
+                打开手机豆瓣 App 扫一扫即自动提取账号 ID 并加密保存 Cookie，免去手动抓包；完成后可直接同步至 Emby 合集。
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <Button size="sm" variant="secondary" onClick={() => navigate("/douban-wish")}>
+              查看想看清单
+            </Button>
+            <Button onClick={() => setDoubanQrOpen(true)}>立即扫码登录</Button>
+          </div>
         </div>
       )}
 
@@ -608,7 +807,45 @@ function InlineSettingsForm({
                       ) : undefined
                     }
                   >
-                    {field.type === "select" ? (
+                    {field.type === "boolean" ? (
+                      <div className="flex items-center justify-between gap-3 rounded-field border border-line bg-surface px-3.5 py-2.5">
+                        <span className="text-xs text-ink-soft">
+                          {values[field.key] === "true" ? "已启用" : "已关闭"}
+                        </span>
+                        <Switch
+                          checked={values[field.key] === "true"}
+                          label={field.label}
+                          onChange={() =>
+                            change(field.key, values[field.key] === "true" ? "false" : "true")
+                          }
+                        />
+                      </div>
+                    ) : field.type === "emby_user" ? (
+                      <div className="space-y-1.5">
+                        <select
+                          id={inputId}
+                          value={values[field.key] || ""}
+                          onChange={(event) => change(field.key, event.target.value)}
+                          className={fieldClassLg}
+                        >
+                          <option value="">自动选择（首个管理员用户）</option>
+                          {(embyUsersQuery.data?.users || []).map((user) => (
+                            <option key={user.id} value={user.id}>
+                              {user.name}
+                              {user.is_admin ? "（管理员）" : ""}
+                              {user.disabled ? "（已禁用）" : ""}
+                            </option>
+                          ))}
+                          {values[field.key] &&
+                            !(embyUsersQuery.data?.users || []).some((u) => u.id === values[field.key]) && (
+                              <option value={values[field.key]}>已配置用户（{values[field.key]}）</option>
+                            )}
+                        </select>
+                        {embyUsersQuery.data?.message && (
+                          <p className="text-2xs text-ink-faint">{embyUsersQuery.data.message}</p>
+                        )}
+                      </div>
+                    ) : field.type === "select" ? (
                       <select
                         id={inputId}
                         value={values[field.key] || ""}
@@ -697,6 +934,13 @@ function InlineSettingsForm({
           onSuccess={(msg) => toast.success("夸克凭据已更新", msg)}
         />
       )}
+
+      {doubanQrOpen && (
+        <DoubanQrLoginModal
+          onClose={() => setDoubanQrOpen(false)}
+          onSuccess={(msg) => toast.success("豆瓣账号已接入", msg)}
+        />
+      )}
     </div>
   );
 }
@@ -714,13 +958,88 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
   const [tgApiBase, setTgApiBase] = useState(
     initial.telegram_api_base || "https://api.telegram.org",
   );
-  const [notifyOnIngest, setNotifyOnIngest] = useState(Boolean(initial.notify_on_ingest));
+  const [fsAppId, setFsAppId] = useState(initial.feishu_app_id || "");
+  const [fsAppSecret, setFsAppSecret] = useState("");
+  const [fsReceiveId, setFsReceiveId] = useState(initial.feishu_receive_id || "");
+  const [fsReceiveIdTouched, setFsReceiveIdTouched] = useState(false);
+  const [fsAllowedOpenIds, setFsAllowedOpenIds] = useState(initial.feishu_allowed_open_ids || "");
+  const [fsAllowedTouched, setFsAllowedTouched] = useState(false);
+  const [fsSearchOnlyOpenIds, setFsSearchOnlyOpenIds] = useState(
+    initial.feishu_search_only_open_ids || "",
+  );
+  const [fsSearchOnlyTouched, setFsSearchOnlyTouched] = useState(false);
+  const [fsApiBase, setFsApiBase] = useState(initial.feishu_api_base || "https://open.feishu.cn");
+  const [issuedBindCode, setIssuedBindCode] = useState<{ code: string; expires_at: string } | null>(null);
+  const [issuedMemberInvite, setIssuedMemberInvite] = useState<{
+    code: string;
+    expires_at: string;
+  } | null>(null);
+  const [typeFlags, setTypeFlags] = useState<NotificationTypeFlags>({
+    notify_on_playback_error: initial.notify_on_playback_error ?? true,
+    notify_on_repair_result: initial.notify_on_repair_result ?? true,
+    notify_on_playback_start: initial.notify_on_playback_start ?? false,
+    notify_on_system_error: initial.notify_on_system_error ?? true,
+    notify_on_ingest: Boolean(initial.notify_on_ingest),
+  });
+  const toggleFlag = (key: keyof NotificationTypeFlags) =>
+    setTypeFlags((prev) => ({ ...prev, [key]: !prev[key] }));
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!fsReceiveIdTouched && initial.feishu_receive_id) {
+      setFsReceiveId(initial.feishu_receive_id);
+    }
+  }, [initial.feishu_receive_id, fsReceiveIdTouched]);
+
+  useEffect(() => {
+    if (!fsAllowedTouched && initial.feishu_allowed_open_ids) {
+      setFsAllowedOpenIds(initial.feishu_allowed_open_ids);
+    }
+  }, [initial.feishu_allowed_open_ids, fsAllowedTouched]);
+
+  useEffect(() => {
+    if (!fsSearchOnlyTouched && initial.feishu_search_only_open_ids !== undefined) {
+      setFsSearchOnlyOpenIds(initial.feishu_search_only_open_ids || "");
+    }
+  }, [initial.feishu_search_only_open_ids, fsSearchOnlyTouched]);
+
+  const issueBindCode = useMutation({
+    mutationFn: () =>
+      api<{ code: string; expires_at: string; ttl_seconds: number }>(
+        "/api/v1/incidents/notifications/feishu-bind-code",
+        { method: "POST" },
+      ),
+    onSuccess: (res) => {
+      setIssuedBindCode({ code: res.code, expires_at: res.expires_at });
+      client.invalidateQueries({ queryKey: ["incident-notifications"] });
+      toast.success("已生成管理员首次绑定口令", `请在 5 分钟内向飞书机器人发送「绑定 ${res.code}」。`);
+    },
+    onError: (err: Error) => toast.error("生成绑定口令失败", err.message),
+  });
+
+  const issueMemberInvite = useMutation({
+    mutationFn: () =>
+      api<{ code: string; expires_at: string; ttl_seconds: number }>(
+        "/api/v1/incidents/notifications/feishu-member-invite-code",
+        { method: "POST" },
+      ),
+    onSuccess: (res) => {
+      setIssuedMemberInvite({ code: res.code, expires_at: res.expires_at });
+      client.invalidateQueries({ queryKey: ["incident-notifications"] });
+      toast.success(
+        "已生成普通用户邀请口令",
+        `请让对方在 30 分钟内向飞书机器人发送「加入 ${res.code}」。`,
+      );
+    },
+    onError: (err: Error) => toast.error("生成普通用户邀请口令失败", err.message),
+  });
 
   const canTestDraft =
     channelType === "telegram"
       ? Boolean((tgToken.trim() || initial.telegram_configured) && tgChatId.trim())
-      : Boolean(webhookUrl.trim() || initial.url_configured);
+      : channelType === "feishu_app"
+        ? Boolean(fsAppId.trim() && (fsAppSecret.trim() || initial.feishu_app_configured))
+        : Boolean(webhookUrl.trim() || initial.url_configured);
 
   const save = useMutation({
     mutationFn: () =>
@@ -729,7 +1048,7 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
         body: JSON.stringify({
           enabled: notifEnabled,
           channel_type: channelType,
-          notify_on_ingest: notifyOnIngest,
+          ...typeFlags,
           ...(webhookUrl.trim() ? { webhook_url: webhookUrl.trim() } : {}),
           ...(tgToken.trim() ? { telegram_bot_token: tgToken.trim() } : {}),
           ...(channelType === "telegram"
@@ -738,11 +1057,31 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
                 telegram_api_base: tgApiBase.trim() || "https://api.telegram.org",
               }
             : {}),
+          ...(channelType === "feishu_app"
+            ? {
+                feishu_app_id: fsAppId.trim(),
+                ...(fsAppSecret.trim() ? { feishu_app_secret: fsAppSecret.trim() } : {}),
+                ...(fsReceiveIdTouched || fsReceiveId.trim()
+                  ? { feishu_receive_id: fsReceiveId.trim() }
+                  : {}),
+                ...(fsAllowedTouched || fsAllowedOpenIds.trim()
+                  ? { feishu_allowed_open_ids: fsAllowedOpenIds.trim() }
+                  : {}),
+                ...(fsSearchOnlyTouched || fsSearchOnlyOpenIds.trim()
+                  ? { feishu_search_only_open_ids: fsSearchOnlyOpenIds.trim() }
+                  : {}),
+                feishu_api_base: fsApiBase.trim() || "https://open.feishu.cn",
+              }
+            : {}),
         }),
       }),
     onSuccess: () => {
       setWebhookUrl("");
       setTgToken("");
+      setFsAppSecret("");
+      setFsReceiveIdTouched(false);
+      setFsAllowedTouched(false);
+      setFsSearchOnlyTouched(false);
       client.invalidateQueries({ queryKey: ["incident-notifications"] });
       toast.success(
         notifEnabled
@@ -765,6 +1104,14 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
             ? {
                 telegram_chat_id: tgChatId.trim(),
                 telegram_api_base: tgApiBase.trim() || "https://api.telegram.org",
+              }
+            : {}),
+          ...(channelType === "feishu_app"
+            ? {
+                feishu_app_id: fsAppId.trim(),
+                ...(fsAppSecret.trim() ? { feishu_app_secret: fsAppSecret.trim() } : {}),
+                feishu_receive_id: fsReceiveId.trim(),
+                feishu_api_base: fsApiBase.trim() || "https://open.feishu.cn",
               }
             : {}),
         }),
@@ -823,15 +1170,170 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
                 setTestResult(null);
               }}
               options={[
-                { value: "webhook", label: "Webhook" },
+                { value: "feishu_app", label: "飞书机器人" },
+                { value: "feishu", label: "飞书 Webhook" },
                 { value: "telegram", label: "Telegram" },
-                { value: "feishu", label: "飞书" },
                 { value: "wecom", label: "企业微信" },
+                { value: "webhook", label: "Webhook" },
               ]}
             />
           </div>
 
-          {channelType === "telegram" ? (
+          {channelType === "feishu_app" ? (
+            <div className="space-y-4">
+              {initial.feishu_bot_status && (
+                <Alert tone={initial.feishu_bot_status.connected ? "success" : "warning"}>
+                  {initial.feishu_bot_status.connected
+                    ? "飞书长连接机器人已在线：支持 Card 2.0 单卡片控制面板、海报图文通知、底部快捷菜单与表单搜片。"
+                    : `飞书长连接未就绪${initial.feishu_bot_status.last_error ? `：${initial.feishu_bot_status.last_error}` : "（保存启用后约 15 秒内自动建连）"}`}
+                </Alert>
+              )}
+              <FeishuSetupGuide />
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field
+                  label="App ID"
+                  htmlFor="s-fs-appid"
+                  hint="飞书开放平台自建应用的 App ID（cli_ 开头）。"
+                >
+                  <input
+                    id="s-fs-appid"
+                    className={`${fieldClassLg} sw-field-mono`}
+                    value={fsAppId}
+                    onChange={(e) => {
+                      setFsAppId(e.target.value);
+                      setTestResult(null);
+                    }}
+                    placeholder="cli_a1b2c3d4e5f6..."
+                    required={notifEnabled}
+                  />
+                </Field>
+                <Field
+                  label={initial.feishu_app_configured ? "更新 App Secret" : "App Secret"}
+                  htmlFor="s-fs-secret"
+                  hint={initial.feishu_app_configured ? "已加密保存，留空保留原 Secret。" : "飞书自建应用凭证。"}
+                >
+                  <input
+                    id="s-fs-secret"
+                    type="password"
+                    className={`${fieldClassLg} sw-field-mono`}
+                    value={fsAppSecret}
+                    onChange={(e) => {
+                      setFsAppSecret(e.target.value);
+                      setTestResult(null);
+                    }}
+                    placeholder={initial.feishu_app_configured ? "已配置，留空不变" : "请输入 App Secret"}
+                    required={notifEnabled && !initial.feishu_app_configured}
+                  />
+                </Field>
+                <Field
+                  label="通知接收者 ID（选填，支持一次性口令绑定）"
+                  htmlFor="s-fs-receive"
+                  className="sm:col-span-2"
+                  hint="支持个人 open_id（ou_开头）或群 chat_id（oc_开头）；未手动修改留空不会覆盖后台已绑定的接收者。"
+                  aside={
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={issueBindCode.isPending}
+                      loading={issueBindCode.isPending}
+                      onClick={() => issueBindCode.mutate()}
+                    >
+                      生成管理员首次绑定口令
+                    </Button>
+                  }
+                >
+                  <input
+                    id="s-fs-receive"
+                    className={`${fieldClassLg} sw-field-mono`}
+                    value={fsReceiveId}
+                    onChange={(e) => {
+                      setFsReceiveIdTouched(true);
+                      setFsReceiveId(e.target.value);
+                      setTestResult(null);
+                    }}
+                    placeholder="ou_xxx 或 oc_xxx（未修改留空将保留已绑定目标）"
+                  />
+                </Field>
+                {issuedBindCode && (
+                  <div className="sm:col-span-2">
+                    <Alert tone="info">
+                      请在 5 分钟内（有效期至 {formatShortTime(issuedBindCode.expires_at)}）向飞书机器人私聊发送{" "}
+                      <code className="rounded bg-surface px-1.5 py-0.5 font-mono font-semibold text-ink">
+                        绑定 {issuedBindCode.code}
+                      </code>{" "}
+                      完成管理员首次绑定与通知目标设置（仅当管理员白名单为空时生效；单次有效，用完即失效）。
+                    </Alert>
+                  </div>
+                )}
+                <Field
+                  label="管理员 Open ID 白名单（全权控制）"
+                  htmlFor="s-fs-allowed"
+                  hint="多个用逗号分隔；拥有全部控制台、告警、修复与任务权限。已有管理员后，他人无法通过绑定口令提权为管理员。"
+                >
+                  <input
+                    id="s-fs-allowed"
+                    className={`${fieldClassLg} sw-field-mono`}
+                    value={fsAllowedOpenIds}
+                    onChange={(e) => {
+                      setFsAllowedTouched(true);
+                      setFsAllowedOpenIds(e.target.value);
+                    }}
+                    placeholder="ou_xxx,ou_yyy"
+                  />
+                </Field>
+                <Field label="飞书 API Base（默认国内版）" htmlFor="s-fs-base">
+                  <input
+                    id="s-fs-base"
+                    className={`${fieldClassLg} sw-field-mono`}
+                    value={fsApiBase}
+                    onChange={(e) => setFsApiBase(e.target.value)}
+                    placeholder="https://open.feishu.cn"
+                  />
+                </Field>
+                <Field
+                  label="普通用户 Open ID 白名单（仅搜片入库）"
+                  htmlFor="s-fs-search-only"
+                  className="sm:col-span-2"
+                  hint="多个用逗号分隔；仅允许发片名搜索新片并入库，自动禁止访问控制台、告警、想看、修复或替换已有片源。可随时删掉对应 Open ID 收回权限。"
+                  aside={
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={issueMemberInvite.isPending}
+                      loading={issueMemberInvite.isPending}
+                      onClick={() => issueMemberInvite.mutate()}
+                    >
+                      生成普通用户邀请口令
+                    </Button>
+                  }
+                >
+                  <input
+                    id="s-fs-search-only"
+                    className={`${fieldClassLg} sw-field-mono`}
+                    value={fsSearchOnlyOpenIds}
+                    onChange={(e) => {
+                      setFsSearchOnlyTouched(true);
+                      setFsSearchOnlyOpenIds(e.target.value);
+                    }}
+                    placeholder="ou_guest_1,ou_guest_2（也可生成邀请口令让对方发「加入 口令」自动登记）"
+                  />
+                </Field>
+                {issuedMemberInvite && (
+                  <div className="sm:col-span-2">
+                    <Alert tone="info">
+                      请将以下指令发给家人/朋友，在 30 分钟内（有效期至 {formatShortTime(issuedMemberInvite.expires_at)}）向飞书机器人私聊发送{" "}
+                      <code className="rounded bg-surface px-1.5 py-0.5 font-mono font-semibold text-ink">
+                        加入 {issuedMemberInvite.code}
+                      </code>{" "}
+                      即可自动登记为普通用户（仅搜片入库权限，单次有效，绝不会获得管理员权限）。
+                    </Alert>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : channelType === "telegram" ? (
             <div className="grid gap-4 sm:grid-cols-2">
               <Field
                 label={initial.telegram_configured ? "更新 Bot Token" : "Bot Token"}
@@ -903,17 +1405,7 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
             </Field>
           )}
 
-          <div className="flex items-center justify-between gap-4 rounded-card border border-line p-3.5">
-            <div>
-              <p className="text-sm font-medium text-ink">新入库作品摘要推送</p>
-              <p className="mt-1 text-xs text-ink-faint">每轮自动补库有新电影/剧集/综艺上架时推送汇总。</p>
-            </div>
-            <Switch
-              label="新入库作品摘要推送"
-              checked={notifyOnIngest}
-              onChange={() => setNotifyOnIngest((v) => !v)}
-            />
-          </div>
+          <NotificationTypeSwitches flags={typeFlags} onToggle={toggleFlag} />
 
           {initial.last_delivery_at && (
             <p className="text-xs text-ink-faint">
@@ -966,6 +1458,7 @@ function CatalogSnapshotPanel() {
   const toast = useToast();
   const [exportScope, setExportScope] = useState<"curated" | "full">("curated");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [importSearchIndex, setImportSearchIndex] = useState(true);
   const [publishAfterImport, setPublishAfterImport] = useState(true);
   const [downloadingName, setDownloadingName] = useState<string | null>(null);
@@ -1021,6 +1514,9 @@ function CatalogSnapshotPanel() {
         text: `快照 ${res.source} 导入完成：新增作品 ${addedItems} 部、资源源 ${addedSources} 条（已幂等跳过重复项）${extra}`,
       });
       setSelectedFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
       toast.success("目录快照导入成功");
       client.invalidateQueries({ queryKey: ["catalog-snapshots"] });
     },
@@ -1049,6 +1545,11 @@ function CatalogSnapshotPanel() {
       const res = await fetch(`/api/v1/catalog/snapshots/${encodeURIComponent(filename)}/download`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
+      if (res.status === 401) {
+        setToken(null);
+        navigate("/login");
+        throw new Error("登录状态已过期，请重新登录");
+      }
       if (!res.ok) {
         throw new Error(`下载失败（HTTP ${res.status}）`);
       }
@@ -1111,6 +1612,7 @@ function CatalogSnapshotPanel() {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
             <input
+              ref={fileInputRef}
               type="file"
               accept=".gz,.swsnap.gz"
               onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
@@ -1326,7 +1828,16 @@ function sectionDraft(section: ConfigSection, group: Record<string, SettingValue
   return Object.fromEntries(
     section.fields.map((field) => {
       const item = group[field.key];
-      return [field.key, item?.secret ? "" : String(item?.value ?? "")];
+      if (item?.secret) return [field.key, ""];
+      if (field.type === "boolean") {
+        const raw = item?.value;
+        const boolVal =
+          typeof raw === "boolean"
+            ? raw
+            : String(raw ?? "").trim().toLowerCase() === "true";
+        return [field.key, boolVal ? "true" : "false"];
+      }
+      return [field.key, String(item?.value ?? "")];
     }),
   );
 }

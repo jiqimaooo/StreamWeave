@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import asyncio
+import time
 from itertools import combinations
 from itertools import zip_longest
 from urllib.parse import urlsplit
@@ -45,18 +46,95 @@ from internal.db.models import (
 )
 from internal.catalog.quark_expand import episode_numbers
 from internal.discovery.resource_matching import (
+    candidate_has_excluded_content,
+    candidate_is_non_video_noise,
+    is_collection_post,
+    is_companion_video_path,
     series_video_matches,
     match_movie_video,
+    normalize_resource_text,
     select_movie_videos,
     tmdb_title_aliases,
 )
-from internal.discovery.search_index import SearchCandidate, search_local_candidates
+from internal.discovery.search_index import (
+    SearchCandidate,
+    known_invalid_share_urls,
+    mark_index_invalid,
+    search_local_candidates,
+)
 from internal.discovery.search_sources import enabled_search_channels
+from internal.discovery.source_health import is_permanent_source_error
 from internal.discovery.supplement import IndependentSearchClient, _candidate_matches_aliases
-from internal.discovery.tmdb import TMDBClient, aired_episode_limits
+from internal.discovery.tmdb import TMDBClient, aired_episode_limits, tmdb_media_type
 from internal.discovery.media_quality import parse_specs, video_quality_rank, is_uhd_original
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".webm"}
+_CANDIDATE_YEAR_RE = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
+_SERIES_CANDIDATE_HINT_RE = re.compile(
+    r"(?:剧版|美剧|英剧|日剧|韩剧|国剧|国产剧|台剧|港剧|泰剧|番剧|动漫|#剧集|"
+    r"S\d{1,2}E\d{1,3}|S\d{1,2}(?!\d)|(?:更|更新|全)\s*\d+\s*(?:集|话|期)|第\s*\d+\s*(?:季|集)|首播)",
+    re.I,
+)
+_MOVIE_OR_BUNDLE_NOISE_RE = re.compile(
+    r"(?:全\s*[2-9]\d*\s*部|1\s*[-~～至到]\s*[2-9]\d*\s*部|(?:两|三|四|五|六|七|八|九|十)部(?:合集|曲)|"
+    r"系列(?:超全)?合集|电影(?:大)?合集|学习资料|跟.+学英语)",
+    re.I,
+)
+_QUERYABLE_ALIAS_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9\s:：·\-—'’!?！？&.+()（）]+$")
+_SINGLE_CANDIDATE_TIMEOUT_SECONDS = 40.0
+_SEARCH_SOFT_BUDGET_SECONDS = 145.0
+
+
+def _candidate_priority_key(
+    candidate: SearchCandidate,
+    *,
+    media_type: MediaType,
+    year: int | None,
+) -> tuple[int, int, tuple[int, int, int, int, int]]:
+    """Rank candidates by year & media-type relevance before raw video quality.
+
+    Without this, multi-movie BluRay REMUX bundles (e.g. Harry Potter 1-8
+    movies) outrank a 2026 streaming TV remake and exhaust the search budget.
+    """
+    title = str(candidate.title or "")
+    years = {int(match) for match in _CANDIDATE_YEAR_RE.findall(title)}
+    if year is not None and years:
+        if year in years:
+            year_score = 2
+        elif any(abs(found - year) <= 1 for found in years):
+            year_score = 1
+        elif media_type == MediaType.movie and is_collection_post(title) and any(
+            found >= year for found in years
+        ):
+            year_score = 0
+        else:
+            year_score = -2
+    else:
+        year_score = 0
+
+    has_series_hint = bool(_SERIES_CANDIDATE_HINT_RE.search(title))
+    has_bundle_noise = bool(_MOVIE_OR_BUNDLE_NOISE_RE.search(title))
+    if media_type != MediaType.movie:
+        if has_bundle_noise and not has_series_hint:
+            kind_score = -3
+        elif has_series_hint:
+            kind_score = 2
+        else:
+            kind_score = 0
+    else:
+        if has_series_hint and not has_bundle_noise:
+            kind_score = -2
+        elif has_bundle_noise and title.count("合集") >= 2:
+            kind_score = -2
+        else:
+            kind_score = 0
+
+    return (year_score, kind_score, video_quality_rank({"file_name": title}))
+
+
+def _is_queryable_alias(alias: str) -> bool:
+    text = str(alias or "").strip()
+    return bool(text) and bool(_QUERYABLE_ALIAS_RE.match(text))
 logger = get_logger("directed_search")
 def _json_object(value: str | None) -> dict[str, Any]:
     try:
@@ -441,19 +519,48 @@ async def _auto_type_matches(client: TMDBClient, settings: Settings, job: Direct
 
 
 async def _metadata(job: DirectedSearchJob, settings: Settings, session: AsyncSession) -> dict[str, Any] | None:
-    if job.tmdb_id:
-        client = TMDBClient(settings)
-        return await client.details("movie" if job.media_type == MediaType.movie else "tv", job.tmdb_id)
     client = TMDBClient(settings)
-    if not client.configured:
+    if not getattr(client, "configured", True):
         job.status = DirectedSearchJobStatus.failed
         job.phase = "媒体信息解析失败"
         job.error = "未配置 TMDB 凭据，无法安全匹配媒体条目"
         return None
+    if job.tmdb_id:
+        if job.media_type == MediaType.documentary:
+            extra_meta = None
+            if job.media_item_id:
+                existing = await session.get(MediaItem, job.media_item_id)
+                extra_meta = existing.extra_meta if existing else None
+            primary_kind = tmdb_media_type(MediaType.documentary, extra_meta)
+            try:
+                details = await client.details(primary_kind, job.tmdb_id)
+                details.setdefault("tmdb_kind", primary_kind)
+                return details
+            except Exception:
+                fallback_kind = "tv" if primary_kind == "movie" else "movie"
+                details = await client.details(fallback_kind, job.tmdb_id)
+                details.setdefault("tmdb_kind", fallback_kind)
+                return details
+        return await client.details("movie" if job.media_type == MediaType.movie else "tv", job.tmdb_id)
     if job.media_type is None:
         matches = await _auto_type_matches(client, settings, job)
     elif job.media_type == MediaType.anime:
         matches = await _anime_matches(client, settings, job.title)
+    elif job.media_type == MediaType.documentary:
+        movie_rows, tv_rows = await asyncio.gather(
+            client.search("movie", job.title, job.year),
+            client.search("tv", job.title, job.year),
+        )
+        matches = [
+            {**row, "media_type": MediaType.documentary.value, "tmdb_kind": kind}
+            for pair in zip_longest(
+                [(r, "movie") for r in movie_rows],
+                [(r, "tv") for r in tv_rows],
+            )
+            for item in pair
+            if item is not None
+            for row, kind in (item,)
+        ]
     else:
         tmdb_type = "movie" if job.media_type == MediaType.movie else "tv"
         matches = [
@@ -511,46 +618,196 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
         job.completed = 0
         job.total = 0
         await commit_search(session, job)
-        local = await search_local_candidates(session, job.title, job.year, limit=16)
-        candidates = list(local)
-        if len(candidates) < 4:
+        job_started_at = time.monotonic()
+        local_queries: list[str] = [job.title]
+        seen_local_keys = {normalize_resource_text(job.title)}
+        original_local = details.get("original_title") or details.get("original_name")
+        if original_local and _is_queryable_alias(str(original_local)):
+            orig_key = normalize_resource_text(original_local)
+            if orig_key and orig_key not in seen_local_keys:
+                seen_local_keys.add(orig_key)
+                local_queries.append(str(original_local))
+        alt_rows = (
+            (details.get("alternative_titles") or {}).get("results")
+            or (details.get("alternative_titles") or {}).get("titles")
+            or []
+        )
+        for alt_row in alt_rows:
+            if len(local_queries) >= 4:
+                break
+            alt_title = str((alt_row or {}).get("title") or "").strip()
+            if not alt_title or not _is_queryable_alias(alt_title):
+                continue
+            # Prioritize Chinese/localized aliases for local index recall.
+            if not re.search(r"[\u4e00-\u9fff]", alt_title):
+                continue
+            alt_key = normalize_resource_text(alt_title)
+            if alt_key and len(alt_key) >= 2 and alt_key not in seen_local_keys:
+                seen_local_keys.add(alt_key)
+                local_queries.append(alt_title)
+
+        seen_urls: set[str] = set()
+        raw_candidates: list[SearchCandidate] = []
+        for idx, local_title in enumerate(local_queries):
+            local_batch = await search_local_candidates(
+                session,
+                local_title,
+                job.year,
+                limit=32 if idx == 0 else 16,
+                allow_later_years=job.media_type in {MediaType.tv, MediaType.anime},
+            )
+            for row in local_batch:
+                norm_url = str(row.share_url or "").strip()
+                if norm_url and norm_url not in seen_urls:
+                    seen_urls.add(norm_url)
+                    raw_candidates.append(row)
+
+        if len(raw_candidates) < 4:
             job.phase = "正在查询搜索频道"
             await commit_search(session, job)
-            channels = await enabled_search_channels(session)
+            channels = await enabled_search_channels(session, media_only=True)
             await commit_search(session, job)
-            remote = await IndependentSearchClient(settings, channels=channels).search_remote(job.title, job.year) if channels else []
-            seen = {row.share_url for row in candidates}
-            candidates.extend(row for row in remote if row.share_url not in seen)
+            remote = (
+                await IndependentSearchClient(settings, channels=channels).search_remote(
+                    job.title, job.year
+                )
+                if channels
+                else []
+            )
+            for row in remote:
+                norm_url = str(row.share_url or "").strip()
+                if norm_url and norm_url not in seen_urls:
+                    seen_urls.add(norm_url)
+                    raw_candidates.append(row)
+
         rejection_types = (
             [MediaType.tv, MediaType.anime]
             if job.media_type in {MediaType.tv, MediaType.anime}
             else [job.media_type]
         )
-        rejected_urls = set((await session.scalars(select(ResourceRejection.share_url).where(
-            ResourceRejection.media_type.in_(rejection_types),
-            ResourceRejection.tmdb_id == job.tmdb_id,
-        ))).all())
-        aliases = set(tmdb_title_aliases(details, fallback_title=job.title))
-        candidates = sorted([candidate for candidate in candidates
-                      if candidate.share_url not in rejected_urls
-                      and _candidate_matches_aliases(candidate, aliases)],
-                      key=lambda row: video_quality_rank({"file_name": row.title}), reverse=True)[:16]
+        rejected_urls = set(
+            (
+                await session.scalars(
+                    select(ResourceRejection.share_url).where(
+                        ResourceRejection.media_type.in_(rejection_types),
+                        ResourceRejection.tmdb_id == job.tmdb_id,
+                    )
+                )
+            ).all()
+        )
+        aliases = tmdb_title_aliases(details, fallback_title=job.title)
+        alias_set = set(aliases)
+
+        dead_redis = None
+        try:
+            from internal.common.redis import get_redis_client
+
+            dead_redis = await get_redis_client()
+        except Exception:  # noqa: BLE001 - cache is optional
+            dead_redis = None
+
+        def _dead_key(share_url: str) -> str:
+            return f"quark:share:dead:{_share_id(share_url) or share_url}"
+
+        async def _dead_share_urls(share_urls: list[str]) -> set[str]:
+            if dead_redis is None or not share_urls:
+                return set()
+            try:
+                values = await dead_redis.mget([_dead_key(url) for url in share_urls])
+                return {url for url, val in zip(share_urls, values) if val}
+            except Exception:  # noqa: BLE001
+                return set()
+
+        async def _is_dead_share(share_url: str) -> bool:
+            if dead_redis is None:
+                return False
+            try:
+                return bool(await dead_redis.get(_dead_key(share_url)))
+            except Exception:  # noqa: BLE001
+                return False
+
+        async def _mark_dead_share(share_url: str) -> None:
+            if dead_redis is None:
+                return
+            try:
+                await dead_redis.set(_dead_key(share_url), "1", ex=7 * 24 * 3600)
+            except Exception:  # noqa: BLE001
+                pass
+
+        async def _filter_and_rank_candidates(
+            pool: list[SearchCandidate],
+            *,
+            limit: int,
+            exclude_urls: set[str],
+        ) -> list[SearchCandidate]:
+            deduped: dict[str, SearchCandidate] = {}
+            for candidate in pool:
+                url = str(candidate.share_url or "").strip()
+                if (
+                    not url
+                    or url in deduped
+                    or url in exclude_urls
+                    or url in rejected_urls
+                ):
+                    continue
+                if candidate_has_excluded_content(candidate.title, allowed_aliases=aliases):
+                    continue
+                if candidate_is_non_video_noise(candidate.title, allowed_aliases=aliases):
+                    continue
+                if not _candidate_matches_aliases(candidate, alias_set):
+                    continue
+                deduped[url] = candidate
+            if not deduped:
+                return []
+            candidate_urls = list(deduped.keys())
+            known_dead = await _dead_share_urls(candidate_urls)
+            known_invalid = await known_invalid_share_urls(session, candidate_urls)
+            blocked = known_dead | known_invalid
+            alive = [cand for url, cand in deduped.items() if url not in blocked]
+            return sorted(
+                alive,
+                key=lambda row: _candidate_priority_key(
+                    row, media_type=job.media_type, year=job.year
+                ),
+                reverse=True,
+            )[:limit]
+
+        candidates = await _filter_and_rank_candidates(
+            raw_candidates,
+            limit=16,
+            exclude_urls=set(),
+        )
         job.total = len(candidates)
         await commit_search(session, job)
         # Public share enumeration does not need the user's Cookie.  Keep the
         # authenticated adapter exclusively for explicit probe/apply actions.
         adapter = DirectQuarkAdapter(settings, authenticated=False)
         try:
-            aliases = tmdb_title_aliases(details, fallback_title=job.title)
             expected = aired_episode_limits(details) if job.media_type != MediaType.movie else {}
             job.phase = "正在并行验证夸克分享"
             await commit_search(session, job)
-            verify_semaphore = asyncio.Semaphore(4)
+            # Match share_guard's concurrency (2) so candidates do not burn their
+            # per-candidate timeout waiting in a queue behind other shares.
+            verify_semaphore = asyncio.Semaphore(2)
+            dead_urls_found: set[str] = set()
 
             async def inspect_candidate(candidate: SearchCandidate) -> tuple[list[dict[str, Any]], str | None]:
+                from adapters.quark.share_guard import (
+                    QuarkSharePermanentError,
+                    QuarkShareThrottled,
+                    is_share_circuit_open,
+                )
+
+                if await _is_dead_share(candidate.share_url):
+                    return [], None
+                if is_share_circuit_open():
+                    return [], "夸克分享接口触发风控限流(403/429)，已熔断冷却"
                 async with verify_semaphore:
+                    if is_share_circuit_open():
+                        return [], "夸克分享接口触发风控限流(403/429)，已熔断冷却"
                     try:
-                        videos = await adapter.list_share_video_files(Source(share_url=candidate.share_url), max_files=1000)
+                        async with asyncio.timeout(_SINGLE_CANDIDATE_TIMEOUT_SECONDS):
+                            videos = await adapter.list_share_video_files(Source(share_url=candidate.share_url), max_files=1000)
                         rows: list[dict[str, Any]] = []
                         context = candidate.title
                         if job.media_type == MediaType.movie:
@@ -567,11 +824,22 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                                 )
                                 rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(video.get("file_name"), 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": match.score, "coverage_status": "complete", "status": DirectedSearchResultStatus.verified})
                         else:
-                            safe_videos = [video for video in videos if series_video_matches(
-                                details, fallback_title=job.title, fallback_year=job.year,
-                                candidate_context=context, video=video,
-                                season=episode_numbers(video.get("relative_path") or video.get("file_name") or "", 0)[0],
-                            )]
+                            safe_videos = [
+                                video
+                                for video in videos
+                                if not is_companion_video_path(
+                                    video.get("file_name") or video.get("name"),
+                                    video.get("relative_path"),
+                                )
+                                and series_video_matches(
+                                    details,
+                                    fallback_title=job.title,
+                                    fallback_year=job.year,
+                                    candidate_context=context,
+                                    video=video,
+                                    season=episode_numbers(video.get("relative_path") or video.get("file_name") or "", 0)[0],
+                                )
+                            ]
                             episodes, duplicates, unrecognized = _episode_inventory(safe_videos)
                             if target_key:
                                 target_video = episodes.get(target_key)
@@ -626,8 +894,43 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                                 rows.append({"share_url": candidate.share_url, "share_id": _bounded(_share_id(candidate.share_url), 256), "source_channel": _bounded(candidate.source_channel, 256), "candidate_title": _bounded(candidate.title, 512) or job.title, "share_file_id": _bounded(video.get("fid"), 256) or "", "share_parent_id": _bounded(video.get("parent_id"), 256), "filename": _bounded(filename, 512) or "未知文件", "relative_path": _bounded(video.get("relative_path"), 2048), "file_size": video.get("size"), "parsed_specs": json.dumps(specs, ensure_ascii=False), "semantic_score": float(len(aliases)), "episode_map": json.dumps(episodes, ensure_ascii=False), "coverage_status": "complete" if complete else "partial" if coverage["expected_total"] else "unknown", "coverage_detail": json.dumps(coverage, ensure_ascii=False), "status": DirectedSearchResultStatus.verified if complete else DirectedSearchResultStatus.unconfirmed})
                         return rows, None
                     except Exception as exc:  # one bad share must not abort other candidates
+                        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                        if (
+                            isinstance(exc, QuarkSharePermanentError)
+                            or is_permanent_source_error(exc)
+                            or status_code == 404
+                        ):
+                            # Deleted/cancelled/banned/locked share: permanent, skip it for a week
+                            # and mark it invalid in the local search index.
+                            await _mark_dead_share(candidate.share_url)
+                            dead_urls_found.add(candidate.share_url)
+                            logger.info(
+                                "directed search skipped dead/locked share url=%s reason=%s",
+                                candidate.share_url,
+                                exc,
+                            )
+                            return [], None
+                        if isinstance(exc, QuarkShareThrottled):
+                            logger.warning(
+                                "directed search throttled url=%s error=%s",
+                                candidate.share_url,
+                                exc,
+                            )
+                            return [], str(exc)
                         logger.warning("directed search candidate failed url=%s error=%s", candidate.share_url, exc)
                         return [], "候选验证失败"
+
+            def _row_videos(row: dict[str, Any]) -> list[dict[str, Any]]:
+                ep_map = _json_object(row.get("episode_map"))
+                if ep_map:
+                    return list(ep_map.values())
+                return [
+                    {
+                        "filename": row["filename"],
+                        "relative_path": row.get("relative_path"),
+                        "size": row.get("file_size"),
+                    }
+                ]
 
             def _has_complete_uhd_original(results_batch) -> bool:
                 return any(
@@ -641,54 +944,185 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                             if job.media_type == MediaType.movie
                             else video
                         )
-                        for video in (
-                            _json_object(row.get("episode_map")).values()
-                            or [
-                                {
-                                    "filename": row["filename"],
-                                    "relative_path": row.get("relative_path"),
-                                    "size": row.get("file_size"),
-                                }
-                            ]
-                        )
+                        for video in _row_videos(row)
                     )
                     for rows, _ in results_batch
                     for row in rows
                 )
 
-            outcomes = await asyncio.gather(*(inspect_candidate(candidate) for candidate in candidates))
-            if not _has_complete_uhd_original(outcomes):
-                # A local 1080p/encode hit must not suppress a search for UHD REMUX.
-                channels = await enabled_search_channels(session)
+            def _has_satisfactory_complete_result(results_batch) -> bool:
+                if _has_complete_uhd_original(results_batch):
+                    return True
+                complete_rows = [
+                    row
+                    for rows, _ in results_batch
+                    for row in rows
+                    if row.get("coverage_status") == "complete"
+                ]
+                if not complete_rows:
+                    return False
+                # Repair mode prioritizes fast playback recovery once any complete verified replacement exists.
+                if job.mode == "repair":
+                    return True
+                # Streaming TV/anime/documentary titles rarely have BluRay REMUX discs;
+                # a complete 4K WEB-DL / UHD encode already satisfies the quality ceiling.
+                if job.media_type != MediaType.movie:
+                    return any(
+                        all(video_quality_rank(video)[0] >= 5 for video in _row_videos(row))
+                        for row in complete_rows
+                    )
+                return False
+
+            from internal.common.error_messages import humanize_error_message
+
+            existing_keys = set(
+                (await session.execute(
+                    select(DirectedSearchResult.share_url, DirectedSearchResult.share_file_id).where(
+                        DirectedSearchResult.job_id == job.id
+                    )
+                )).all()
+            )
+            persisted_count = 0
+
+            async def _persist_outcomes(batch: list[tuple[list[dict[str, Any]], str | None]]) -> bool:
+                nonlocal persisted_count
+                for rows, error in batch:
+                    persisted_count += 1
+                    await session.refresh(job)
+                    if job.status == DirectedSearchJobStatus.cancelled:
+                        await commit_search(session, job)
+                        return False
+                    for row in rows:
+                        dedup_key = (row.get("share_url"), row.get("share_file_id"))
+                        if dedup_key in existing_keys:
+                            continue
+                        existing_keys.add(dedup_key)
+                        session.add(DirectedSearchResult(job_id=job.id, **row))
+                    job.phase = "正在并行验证夸克分享"
+                    job.completed = persisted_count
+                    if error:
+                        job.error = humanize_error_message(error, max_length=300)
+                    await commit_search(session, job)
+                return True
+
+            async def _inspect_batch_with_budget(
+                batch_candidates: list[SearchCandidate],
+            ) -> list[tuple[list[dict[str, Any]], str | None]]:
+                if not batch_candidates:
+                    return []
+                remaining = _SEARCH_SOFT_BUDGET_SECONDS - (time.monotonic() - job_started_at)
+                if remaining <= 5:
+                    return []
+                tasks = [asyncio.create_task(inspect_candidate(candidate)) for candidate in batch_candidates]
+                done, pending = await asyncio.wait(tasks, timeout=remaining)
+                for pending_task in pending:
+                    pending_task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    logger.info(
+                        "directed search stopped remaining %d slow candidates after budget",
+                        len(pending),
+                    )
+                batch_outcomes: list[tuple[list[dict[str, Any]], str | None]] = []
+                for task in tasks:
+                    if task in done and not task.cancelled():
+                        try:
+                            batch_outcomes.append(task.result())
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("directed search task failed error=%s", exc)
+                            batch_outcomes.append(([], "候选验证失败"))
+                return batch_outcomes
+
+            async def _flush_dead_urls() -> None:
+                if not dead_urls_found:
+                    return
+                to_invalidate = set(dead_urls_found)
+                dead_urls_found.clear()
+                try:
+                    await mark_index_invalid(session, to_invalidate, "夸克分享已失效或受限")
+                    await commit_search(session, job)
+                except Exception as exc:  # noqa: BLE001 - best-effort index hygiene
+                    logger.warning("directed search failed to mark dead urls invalid: %s", exc)
+
+            outcomes = await _inspect_batch_with_budget(candidates)
+            await _flush_dead_urls()
+            if not await _persist_outcomes(outcomes):
+                return
+
+            remaining_before_remote = _SEARCH_SOFT_BUDGET_SECONDS - (time.monotonic() - job_started_at)
+            if not _has_satisfactory_complete_result(outcomes) and remaining_before_remote > 20:
+                # A local 1080p/encode hit must not suppress a search for higher quality.
+                job.phase = "正在查询搜索频道"
+                channels = await enabled_search_channels(session, media_only=True)
                 await commit_search(session, job)
                 search = IndependentSearchClient(settings, channels=channels)
-                queries = [job.title]
                 original = details.get("original_title") or details.get("original_name")
-                if original:
-                    queries.append(str(original))
                 alternatives = (details.get("alternative_titles") or {}).get("results") or (details.get("alternative_titles") or {}).get("titles") or []
-                queries.extend(str(row["title"]) for row in alternatives[:2] if row.get("title"))
+                query_pairs: list[tuple[str, int | None]] = []
+                if job.year:
+                    query_pairs.append((job.title, job.year))
+                    if original and _is_queryable_alias(str(original)):
+                        query_pairs.append((str(original), job.year))
+                fallback_titles = [job.title]
+                if original and _is_queryable_alias(str(original)):
+                    fallback_titles.append(str(original))
+                fallback_titles.extend(
+                    str(row["title"])
+                    for row in alternatives
+                    if row.get("title") and _is_queryable_alias(str(row["title"]))
+                )
+                fallback_titles = list(dict.fromkeys(fallback_titles))[:4]
                 remote = []
-                for title in dict.fromkeys(queries):
-                    if channels:
+                seen = {candidate.share_url for candidate in candidates}
+                if channels:
+                    for q_title, q_year in dict.fromkeys(query_pairs):
+                        if (_SEARCH_SOFT_BUDGET_SECONDS - (time.monotonic() - job_started_at)) <= 10:
+                            break
                         try:
-                            remote.extend(await search.search_remote(title, None))
+                            remote.extend(await search.search_remote(q_title, q_year))
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(
-                                "directed search remote upgrade query failed title=%s error=%s",
-                                title,
+                                "directed search remote upgrade query failed title=%s year=%s error=%s",
+                                q_title,
+                                q_year,
                                 exc,
                             )
-                seen = {candidate.share_url for candidate in candidates}
-                remote = sorted({candidate.share_url: candidate for candidate in remote
-                               if candidate.share_url not in seen
-                               and candidate.share_url not in rejected_urls
-                               and _candidate_matches_aliases(candidate, set(aliases))}.values(),
-                               key=lambda row: video_quality_rank({"file_name": row.title}), reverse=True)[:32]
-                candidates.extend(remote)
-                job.total = len(candidates)
-                await commit_search(session, job)
-                outcomes.extend(await asyncio.gather(*(inspect_candidate(candidate) for candidate in remote)))
+                    matched_so_far = {
+                        candidate.share_url
+                        for candidate in remote
+                        if candidate.share_url not in seen
+                        and candidate.share_url not in rejected_urls
+                        and not candidate_is_non_video_noise(candidate.title, allowed_aliases=aliases)
+                        and _candidate_matches_aliases(candidate, alias_set)
+                    }
+                    # Only broaden to un-yeared queries if year-scoped search yielded too few hits.
+                    if len(matched_so_far) < 8:
+                        for title in fallback_titles:
+                            if (_SEARCH_SOFT_BUDGET_SECONDS - (time.monotonic() - job_started_at)) <= 10:
+                                break
+                            try:
+                                remote.extend(await search.search_remote(title, None))
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "directed search remote upgrade query failed title=%s error=%s",
+                                    title,
+                                    exc,
+                                )
+                remote_limit = 16 if job.mode == "repair" else 24
+                remote = await _filter_and_rank_candidates(
+                    remote,
+                    limit=remote_limit,
+                    exclude_urls=seen,
+                )
+                if remote:
+                    candidates.extend(remote)
+                    job.total = len(candidates)
+                    await commit_search(session, job)
+                    remote_outcomes = await _inspect_batch_with_budget(remote)
+                    await _flush_dead_urls()
+                    outcomes.extend(remote_outcomes)
+                    if not await _persist_outcomes(remote_outcomes):
+                        return
 
                 # If a movie still has no 4K disc/REMUX after plain-title queries,
                 # follow up with explicit quality keywords so 4K/BluRay posts
@@ -696,10 +1130,13 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                 if (
                     job.media_type == MediaType.movie
                     and channels
-                    and not _has_complete_uhd_original(outcomes)
+                    and not _has_satisfactory_complete_result(outcomes)
+                    and (_SEARCH_SOFT_BUDGET_SECONDS - (time.monotonic() - job_started_at)) > 20
                 ):
                     quality_remote = []
                     for quality_query in (f"{job.title} 4K", f"{job.title} 蓝光"):
+                        if (_SEARCH_SOFT_BUDGET_SECONDS - (time.monotonic() - job_started_at)) <= 10:
+                            break
                         try:
                             quality_remote.extend(await search.search_remote(quality_query, None))
                         except Exception as exc:  # noqa: BLE001
@@ -709,45 +1146,28 @@ async def _run_directed_search_job(job_id: str, settings: Settings) -> None:
                                 exc,
                             )
                     seen = {candidate.share_url for candidate in candidates}
-                    quality_remote = sorted(
-                        {
-                            candidate.share_url: candidate
-                            for candidate in quality_remote
-                            if candidate.share_url not in seen
-                            and candidate.share_url not in rejected_urls
-                            and _candidate_matches_aliases(candidate, set(aliases))
-                        }.values(),
-                        key=lambda row: video_quality_rank({"file_name": row.title}),
-                        reverse=True,
-                    )[:16]
+                    quality_remote = await _filter_and_rank_candidates(
+                        quality_remote,
+                        limit=16,
+                        exclude_urls=seen,
+                    )
                     if quality_remote:
                         candidates.extend(quality_remote)
                         job.total = len(candidates)
                         await commit_search(session, job)
-                        outcomes.extend(
-                            await asyncio.gather(
-                                *(inspect_candidate(candidate) for candidate in quality_remote)
-                            )
-                        )
-            for index, (rows, error) in enumerate(outcomes, 1):
-                await session.refresh(job)
-                if job.status == DirectedSearchJobStatus.cancelled:
-                    await commit_search(session, job)
-                    return
-                for row in rows:
-                    session.add(DirectedSearchResult(job_id=job.id, **row))
-                job.phase = "正在并行验证夸克分享"
-                job.completed = index
-                if error:
-                    job.error = error
-                await commit_search(session, job)
+                        quality_outcomes = await _inspect_batch_with_budget(quality_remote)
+                        await _flush_dead_urls()
+                        outcomes.extend(quality_outcomes)
+                        if not await _persist_outcomes(quality_outcomes):
+                            return
+
             job.completed = len(candidates)
             failures = sum(error is not None for _, error in outcomes)
             successes = sum(error is None for _, error in outcomes)
-            job.status = (DirectedSearchJobStatus.partial if failures and successes else
-                          DirectedSearchJobStatus.failed if failures else DirectedSearchJobStatus.success)
-            job.phase = "部分候选验证失败" if failures and successes else "候选验证失败" if failures else "已完成"
             result_count = len((await session.execute(select(DirectedSearchResult.id).where(DirectedSearchResult.job_id == job.id))).scalars().all())
+            job.status = (DirectedSearchJobStatus.partial if failures and successes else
+                          DirectedSearchJobStatus.failed if failures and not result_count else DirectedSearchJobStatus.success)
+            job.phase = "部分候选验证失败" if failures and successes else "候选验证失败" if (failures and not result_count) else "已完成"
             if result_count and not failures:
                 job.error = None
             await commit_search(session, job)
@@ -774,9 +1194,14 @@ async def expire_directed_jobs(session: AsyncSession) -> int:
 
 
 async def apply_directed_search(
-    job_id: str, result_ids: str | list[str], token: str, settings: Settings,
+    job_id: str,
+    result_ids: str | list[str],
+    token: str,
+    settings: Settings,
+    *,
+    allow_partial: bool = False,
 ) -> dict[str, Any]:
     """Durably queue confirmed work; publication is processed by the worker."""
     from internal.discovery.directed_application import enqueue_application
 
-    return await enqueue_application(job_id, result_ids, token, settings)
+    return await enqueue_application(job_id, result_ids, token, settings, allow_partial=allow_partial)

@@ -44,6 +44,12 @@ class ApplicationDeferred(RuntimeError):
     """A safe, retryable pause, including active playback or pending publication."""
 
 
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def application_payload(row: DirectedSearchApplication) -> dict[str, Any]:
     return {
         "id": row.id, "job_id": row.job_id, "status": row.status, "phase": row.phase,
@@ -128,7 +134,7 @@ async def _results(session: AsyncSession, job_id: str, ids: list[str]):
     return [by_id[value] for value in ids]
 
 
-def _validate_coverage(job, results):
+def _validate_coverage(job, results, *, allow_partial: bool = False):
     if any(row.status == DirectedSearchResultStatus.invalid for row in results):
         raise ValueError("候选中包含已失效资源")
     if job.scope == "episode" and len(results) != 1:
@@ -140,15 +146,33 @@ def _validate_coverage(job, results):
         {"file_name": results[0].filename, "relative_path": results[0].relative_path},
     ):
         raise ValueError("电影候选包含短剧或分集文件，请重新搜索电影正片")
+    can_partial = (
+        bool(allow_partial)
+        and job.scope == "item"
+        and job.media_type in {MediaType.tv, MediaType.anime}
+    )
     if len(results) == 1:
-        if (results[0].coverage_status != "complete" or results[0].status not in {
-            DirectedSearchResultStatus.verified, DirectedSearchResultStatus.applied,
-        }):
-            raise ValueError("该候选尚未通过完整性验证")
+        is_complete = (
+            results[0].coverage_status == "complete"
+            and results[0].status in {
+                DirectedSearchResultStatus.verified, DirectedSearchResultStatus.applied,
+            }
+        )
+        if not is_complete:
+            if not can_partial:
+                raise ValueError("该候选尚未通过完整性验证")
+            ep_map = discovery._json_object(results[0].episode_map)
+            if not ep_map:
+                raise ValueError("该候选未识别出任何有效剧集，无法入库")
     else:
         coverage, _ = discovery.combine_result_coverage(results)
-        if not coverage.get("expected_total") or coverage.get("missing_total"):
-            raise ValueError("候选组合后仍有缺集")
+        if not coverage.get("expected_total"):
+            raise ValueError("元数据缺少可靠的已播集数信息")
+        if coverage.get("missing_total"):
+            if not can_partial:
+                raise ValueError("候选组合后仍有缺集")
+            if not coverage.get("found_total"):
+                raise ValueError("候选组合未识别出任何有效剧集，无法入库")
 
 
 async def _validate_rejections(session, job, results):
@@ -166,7 +190,7 @@ async def _validate_rejections(session, job, results):
         raise ValueError("候选分享已被人工确认为此作品的错误资源，请重新搜索")
 
 
-async def enqueue_application(job_id, result_ids, token, settings: Settings):
+async def enqueue_application(job_id, result_ids, token, settings: Settings, *, allow_partial: bool = False):
     ids = list(dict.fromkeys([result_ids] if isinstance(result_ids, str) else result_ids))
     digest = hashlib.sha256(f"{job_id}:{token}".encode()).hexdigest()
     async with get_session_factory()() as session:
@@ -193,14 +217,14 @@ async def enqueue_application(job_id, result_ids, token, settings: Settings):
             return application_payload(existing)
         if job.status not in {DirectedSearchJobStatus.success, DirectedSearchJobStatus.partial}:
             raise ValueError("只有已完成且未取消的搜索可以应用")
-        if job.expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+        if _as_utc(job.expires_at) <= datetime.now(timezone.utc):
             raise ValueError("搜索结果已经过期，请重新搜索")
         if not token or not secrets.compare_digest(job.confirmation_token or "", token):
             raise ValueError("确认凭证无效或已过期")
         if json.loads(job.selected_result_ids or "[]") != ids:
             raise ValueError("搜索结果与预览确认内容不一致")
         results = await _results(session, job_id, ids)
-        _validate_coverage(job, results)
+        _validate_coverage(job, results, allow_partial=allow_partial)
         await _validate_rejections(session, job, results)
         if settings.quark_adapter_mode != "direct":
             raise ValueError("当前夸克适配器不支持入库")
@@ -235,7 +259,8 @@ async def enqueue_application(job_id, result_ids, token, settings: Settings):
             raise ValueError("确认凭证已消费或任务状态已改变")
         row = DirectedSearchApplication(
             job_id=job.id, confirmation_hash=digest, target_key=identity, active_key=identity,
-            result_ids=json.dumps(ids), status="queued", phase="prepare", state="{}",
+            result_ids=json.dumps(ids), status="queued", phase="prepare",
+            state=json.dumps({"allow_partial": bool(allow_partial)}),
         )
         session.add(row)
         try:
@@ -603,7 +628,8 @@ async def run_application(application_id: str, settings: Settings):
                     if not isinstance(adapter, discovery.DirectQuarkAdapter):
                         raise ValueError("当前夸克适配器不支持入库")
                     if row.phase == "prepare":
-                        _validate_coverage(job, results)
+                        app_allow_partial = bool(discovery._json_object(row.state).get("allow_partial"))
+                        _validate_coverage(job, results, allow_partial=app_allow_partial)
                         if job.scope == "episode":
                             async with _catalog_phase(session, row):
                                 await _stage_episode(session, row, job, results[0])
@@ -635,12 +661,29 @@ async def run_application(application_id: str, settings: Settings):
                     row = await session.get(DirectedSearchApplication, application_id)
                     if row.status == "success":
                         return application_payload(row)
-                    retryable = isinstance(
-                        exc,
-                        (ApplicationDeferred, LeaseUnavailable, httpx.HTTPError, TimeoutError, OSError),
-                    ) or row.phase in {
-                        "generate", "refresh", "cleanup",
-                    }
+                    is_non_retryable_http = (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response is not None
+                        and 400 <= exc.response.status_code < 500
+                        and exc.response.status_code not in {408, 429}
+                    )
+                    max_attempts_reached = (
+                        int(row.attempts or 0) >= 5
+                        and row.phase in {"prepare", "transfer", "catalog"}
+                    )
+                    retryable = (
+                        not is_non_retryable_http
+                        and not max_attempts_reached
+                        and (
+                            isinstance(
+                                exc,
+                                (ApplicationDeferred, LeaseUnavailable, httpx.HTTPError, TimeoutError, OSError),
+                            )
+                            or row.phase in {
+                                "generate", "refresh", "cleanup",
+                            }
+                        )
+                    )
                     if row.run_owner != lease.token:
                         raise LeaseLost("应用任务已经由其他执行器接管") from exc
                     row.status = "partial" if retryable else "failed"
@@ -669,7 +712,7 @@ async def recover_pending_directed_applications(settings: Settings, limit: int =
 
 
 async def _refresh_publishable_state(
-    session: AsyncSession, item: MediaItem
+    session: AsyncSession, item: MediaItem, *, allow_partial: bool = False
 ) -> None:
     """Re-evaluate series completeness after a directed-search replacement."""
     metadata = discovery._json_object(item.extra_meta)
@@ -691,7 +734,40 @@ async def _refresh_publishable_state(
                 MediaSource.share_file_id.is_not(None),
             )
         )
-        metadata["publishable"] = expected <= 0 or int(available or 0) >= expected
+        avail_cnt = int(available or 0)
+        partial_allowed = bool(allow_partial or metadata.get("allow_partial_publish"))
+        if allow_partial:
+            metadata["allow_partial_publish"] = True
+        metadata["available_episode_count"] = avail_cnt
+        metadata["series_complete"] = expected <= 0 or avail_cnt >= expected
+        metadata["publishable"] = (expected <= 0 or avail_cnt >= expected) or (
+            partial_allowed and avail_cnt > 0
+        )
+        if partial_allowed and expected > 0 and avail_cnt < expected and item.tmdb_id:
+            from internal.db.models import CatalogTarget, CatalogTargetStatus
+            existing_target = await session.scalar(
+                select(CatalogTarget).where(
+                    CatalogTarget.media_type == item.media_type,
+                    CatalogTarget.tmdb_id == item.tmdb_id,
+                )
+            )
+            if existing_target is None:
+                session.add(
+                    CatalogTarget(
+                        source="directed_partial",
+                        media_type=item.media_type,
+                        title=item.title,
+                        year=item.year,
+                        tmdb_id=item.tmdb_id,
+                        matched_media_item_id=item.id,
+                        status=CatalogTargetStatus.pending,
+                        next_search_at=datetime.now(timezone.utc) + timedelta(hours=6),
+                    )
+                )
+            elif existing_target.status in {CatalogTargetStatus.matched, CatalogTargetStatus.not_found}:
+                existing_target.status = CatalogTargetStatus.pending
+                existing_target.matched_media_item_id = item.id
+                existing_target.next_search_at = datetime.now(timezone.utc) + timedelta(hours=6)
     else:
         metadata["publishable"] = True
     item.extra_meta = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
@@ -716,11 +792,29 @@ async def _prepare_item_metadata(session, row, job, results, settings):
         raise ValueError("媒体条目尚未选择")
     client = TMDBClient(settings)
     snapshot = {}
-    if client.configured and job.media_type != MediaType.movie:
+    is_tv_like = (
+        job.media_type != MediaType.movie
+        and (job.media_type != MediaType.documentary or bool(details.get("seasons")))
+    )
+    if client.configured and is_tv_like:
         for season in sorted(seasons):
             if season > 0:
-                snapshot[str(season)] = await client.season_details(job.tmdb_id, season)
-    row.state = json.dumps({"metadata": details, "seasons": snapshot}, ensure_ascii=False)
+                try:
+                    snapshot[str(season)] = await client.season_details(job.tmdb_id, season)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response is not None and exc.response.status_code == 404:
+                        snapshot[str(season)] = {"episodes": []}
+                    else:
+                        raise
+    prev_state = discovery._json_object(row.state)
+    row.state = json.dumps(
+        {
+            "metadata": details,
+            "seasons": snapshot,
+            "allow_partial": bool(prev_state.get("allow_partial")),
+        },
+        ensure_ascii=False,
+    )
     row.phase = "catalog"
     await _checkpoint(session, row)
 
@@ -758,7 +852,13 @@ async def _apply_item_catalog(session, row, job, results, settings, adapter, red
                 raise ApplicationDeferred("该作品已有另一条进行中的应用，稍后自动重试")
             row.active_key = target_active_key
         apply_tmdb_details(item, details)
-        replacing = job.mode == "upgrade" and job.media_item_id == item.id
+        allow_partial_app = bool(snapshot.get("allow_partial"))
+        # 缺集先入库更新已有剧集时不得清空未重叠的既有正常分集，改为降低旧源优先级后交由物化去重按集融合。
+        replacing = (
+            job.mode == "upgrade"
+            and job.media_item_id == item.id
+            and not (allow_partial_app and job.media_type in {MediaType.tv, MediaType.anime})
+        )
         replaced_files = list((await session.scalars(select(MediaFile).where(
             MediaFile.media_item_id == item.id
         ))).all()) if replacing else []
@@ -875,14 +975,19 @@ async def _apply_item_catalog(session, row, job, results, settings, adapter, red
             async def season_details(self, tmdb_id, season):
                 data = snapshot.get("seasons", {}).get(str(season))
                 if data is None:
-                    raise ValueError("该季元数据尚未获取")
+                    return {"episodes": []}
                 return data
 
         await hydrate_tmdb_metadata(session, SnapshotClient(), item, details=details)
-        await _refresh_publishable_state(session, item)
+        await _refresh_publishable_state(
+            session, item, allow_partial=bool(snapshot.get("allow_partial"))
+        )
         job.media_item_id = item.id
         row.state = json.dumps({
-            "media_item_id": item.id, "scope": "item", "old_file_ids": replaced_file_ids,
+            "media_item_id": item.id,
+            "scope": "item",
+            "old_file_ids": replaced_file_ids,
+            "allow_partial": bool(snapshot.get("allow_partial")),
         })
         row.phase = "generate"
         for lease in leases:

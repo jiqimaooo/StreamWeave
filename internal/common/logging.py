@@ -26,6 +26,8 @@ _BARE_SECRET = re.compile(
     re.I,
 )
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]+:)[^@\s/]+(@)")
+_TELEGRAM_BOT_TOKEN = re.compile(r"(/bot)([^/\s?&#]+)(/)", re.I)
+_QUARK_QUERY_SECRET = re.compile(r"([?&](?:st|stoken|kps|sign|vcode)=)[^&\s\"'\]}]+", re.I)
 _RECORD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__)
 
 
@@ -39,6 +41,8 @@ def redact_text(text: str) -> str:
     result = _HEADER_SECRET.sub(lambda match: match[1] + REDACTED, result)
     result = _BARE_SECRET.sub(lambda match: match[1] + REDACTED, result)
     result = _URL_PASSWORD.sub(lambda match: match[1] + REDACTED + match[2], result)
+    result = _TELEGRAM_BOT_TOKEN.sub(lambda match: match[1] + REDACTED + match[3], result)
+    result = _QUARK_QUERY_SECRET.sub(lambda match: match[1] + REDACTED, result)
     return result
 
 

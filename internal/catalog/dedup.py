@@ -15,6 +15,7 @@ from internal.db.models import (
     MediaItem,
     MediaType,
     PlaybackLog,
+    PlaybackRepairJob,
     SourceStatus,
     TransferJob,
 )
@@ -52,10 +53,10 @@ class MediaDedupGroup:
 
 
 def media_content_key(media_file: MediaFile, item: MediaItem) -> str:
-    if item.media_type in {MediaType.movie, MediaType.documentary}:
-        return "movie"
     if media_file.episode is not None:
         return f"S{media_file.episode.season_number:02d}E{media_file.episode.episode_number:03d}"
+    if item.media_type in {MediaType.movie, MediaType.documentary}:
+        return "movie"
     return f"unassigned:{(media_file.filename or '').casefold()}"
 
 
@@ -166,6 +167,15 @@ async def _referenced_file_ids(
             await session.execute(
                 select(TransferJob.media_file_id).where(
                     TransferJob.media_file_id.in_(file_ids)
+                )
+            )
+        ).scalars()
+    )
+    referenced_ids.update(
+        (
+            await session.execute(
+                select(PlaybackRepairJob.media_file_id).where(
+                    PlaybackRepairJob.media_file_id.in_(file_ids)
                 )
             )
         ).scalars()

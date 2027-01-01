@@ -23,12 +23,17 @@ async def publication_lease(settings):
             try:
                 # A stopped process cannot renew Redis. Keep its filesystem writes
                 # exclusive until it resumes or exits, even after its TTL expires.
-                while True:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        await asyncio.sleep(0.1)
+                spins = 0
+                async with asyncio.timeout(120):
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            spins += 1
+                            if spins % 10 == 0:
+                                await lease.assert_owned()
+                            await asyncio.sleep(0.1)
                 await lease.assert_owned()
                 yield
                 await lease.assert_owned()

@@ -58,12 +58,14 @@ class SelectMedia(BaseModel):
 class ResultRequest(BaseModel):
     result_id: str | None = None
     result_ids: list[str] = Field(default_factory=list, max_length=16)
+    allow_partial: bool = False
 
 
 class ApplyRequest(BaseModel):
     result_id: str | None = None
     result_ids: list[str] = Field(default_factory=list, max_length=16)
     confirmation_token: str
+    allow_partial: bool = False
 
 
 def _json(value: str | None, fallback):
@@ -381,6 +383,9 @@ async def select_media(job_id: str, payload: SelectMedia, db: DbSession, admin: 
 async def probe_result(job_id: str, result_id: str, db: DbSession, settings: AppSettings, admin: CurrentAdmin):
     from adapters.quark.base import Source
     from adapters.quark.direct import DirectQuarkAdapter
+    from internal.config.settings import get_settings
+    if settings is None:
+        settings = get_settings()
     result = await db.get(DirectedSearchResult, result_id)
     if not result or result.job_id != job_id:
         raise HTTPException(status_code=404, detail="搜索结果不存在")
@@ -473,7 +478,16 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
             )
             for result in results
         }
-    if not complete:
+    can_allow_partial = (
+        bool(payload.allow_partial)
+        and job.scope == "item"
+        and job.media_type in {MediaType.tv, MediaType.anime}
+        and (
+            int(coverage.get("found_total") or 0) > 0
+            or sum(contributions.values()) > 0
+        )
+    )
+    if not complete and not can_allow_partial:
         raise HTTPException(
             status_code=409,
             detail="候选组合后仍有缺集，未通过完整性校验",
@@ -515,7 +529,8 @@ async def apply_preview(job_id: str, payload: ResultRequest, db: DbSession, admi
         "old_resources_replaced": replacing,
         "personal_copy_removed": replacing,
         "emby_refresh": "仅刷新受影响条目",
-        "coverage_status": "complete",
+        "coverage_status": "complete" if complete else "partial",
+        "allow_partial": bool(not complete and can_allow_partial),
         "coverage_detail": coverage,
         "scope": job.scope,
         "target_episode_id": job.target_episode_id,
@@ -528,7 +543,13 @@ async def apply_result(job_id: str, payload: ApplyRequest, db: DbSession, settin
     result_ids = _selection_ids(payload)
     await db.commit()
     try:
-        return await apply_directed_search(job_id, result_ids, payload.confirmation_token, settings)
+        return await apply_directed_search(
+            job_id,
+            result_ids,
+            payload.confirmation_token,
+            settings,
+            allow_partial=payload.allow_partial,
+        )
     except (ValueError, ApplicationDeferred) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

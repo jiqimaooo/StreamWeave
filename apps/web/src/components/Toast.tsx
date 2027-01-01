@@ -149,16 +149,14 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                       <p className="mt-0.5 break-words text-xs leading-5 text-ink-soft">{item.detail}</p>
                     )}
                   </div>
-                  {item.tone !== "loading" && (
-                    <button
-                      type="button"
-                      aria-label="关闭通知"
-                      onClick={() => dismiss(item.id)}
-                      className="sw-focus -mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-field text-ink-faint hover:bg-fill hover:text-ink"
-                    >
-                      <CloseIcon className="size-3.5" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    aria-label="关闭通知"
+                    onClick={() => dismiss(item.id)}
+                    className="sw-focus -mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-field text-ink-faint hover:bg-fill hover:text-ink"
+                  >
+                    <CloseIcon className="size-3.5" />
+                  </button>
                 </div>
               );
             })}

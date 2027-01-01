@@ -85,7 +85,7 @@ export async function api<T = unknown>(
 
   if (res.status === 401) {
     setToken(null);
-    if (!path.includes("/auth/login")) {
+    if (!path.includes("/auth/login") && !window.location.pathname.startsWith("/login")) {
       const current = `${window.location.pathname}${window.location.search}`;
       const target =
         current && current !== "/login" && current !== "/"

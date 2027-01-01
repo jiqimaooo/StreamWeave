@@ -186,7 +186,58 @@ async def sync_pansou_if_due(
     return True
 
 
-async def enabled_search_channels(session: AsyncSession) -> list[dict[str, str]]:
+_NON_MEDIA_CHANNEL_IDS: frozenset[str] = frozenset(
+    {
+        "booksrealm",
+        "rjyxfx",
+        "d_wusun",
+        "xuexiziliaobaibaoku",
+        "dzsgx",
+        "zhoulanziyuan",
+        "jdbigdiscount",
+        "xxzlzn",
+        "xxziliao",
+        "yoyokuakeduanju",
+        "kduanju",
+        "cbduanju",
+        "duanjushare",
+    }
+)
+_NON_MEDIA_CHANNEL_RE = re.compile(
+    r"(?:duanju|短剧|微剧|电子书|书籍|kindle|学习资料|考公|考研|网课|教程|"
+    r"无损音乐|无损|wusun|软件分享|破解软件|安卓软件|游戏软件|优惠券|羊毛|线报|壁纸|wallpaper)",
+    re.I,
+)
+_MEDIA_CHANNEL_HINT_RE = re.compile(
+    r"(?:影视|电影|剧集|美剧|日剧|韩剧|动漫|番剧|纪录片|综艺|4k|蓝光|原盘)",
+    re.I,
+)
+
+
+def is_non_media_or_non_quark_channel(
+    channel_id: str,
+    name: str,
+    *,
+    fetch_count: int = 0,
+    quark_links_found: int = 0,
+) -> bool:
+    """Filter out zero-Quark-yield channels and pure non-video/short-drama channels."""
+    if fetch_count >= 3 and quark_links_found <= 0:
+        return True
+    cid = str(channel_id or "").strip().lower()
+    if cid in _NON_MEDIA_CHANNEL_IDS:
+        return True
+    combined = f"{cid} {str(name or '').strip()}"
+    if _NON_MEDIA_CHANNEL_RE.search(combined) and not _MEDIA_CHANNEL_HINT_RE.search(combined):
+        return True
+    return False
+
+
+async def enabled_search_channels(
+    session: AsyncSession,
+    *,
+    media_only: bool = False,
+) -> list[dict[str, str]]:
     config = await get_search_source_config(session)
     rows = (
         await session.execute(
@@ -201,7 +252,17 @@ async def enabled_search_channels(session: AsyncSession) -> list[dict[str, str]]
             )
         )
     ).scalars()
-    return [{"name": row.name, "channel_id": row.channel_id} for row in rows]
+    result: list[dict[str, str]] = []
+    for row in rows:
+        if media_only and is_non_media_or_non_quark_channel(
+            row.channel_id,
+            row.name,
+            fetch_count=int(row.fetch_count or 0),
+            quark_links_found=int(row.quark_links_found or 0),
+        ):
+            continue
+        result.append({"name": row.name, "channel_id": row.channel_id})
+    return result
 
 
 def _health_score(channel: SearchSourceChannel) -> int:
@@ -264,10 +325,23 @@ async def record_channel_probes(
             row.quark_links_found += max(0, int(probe.link_count))
             row.last_success_at = now
             row.last_error = None
-            if probe.last_post_at and (
-                row.last_post_at is None or probe.last_post_at > row.last_post_at
-            ):
-                row.last_post_at = probe.last_post_at
+            if probe.last_post_at:
+                probe_post = (
+                    probe.last_post_at.replace(tzinfo=timezone.utc)
+                    if probe.last_post_at.tzinfo is None
+                    else probe.last_post_at.astimezone(timezone.utc)
+                )
+                row_post = (
+                    None
+                    if row.last_post_at is None
+                    else (
+                        row.last_post_at.replace(tzinfo=timezone.utc)
+                        if row.last_post_at.tzinfo is None
+                        else row.last_post_at.astimezone(timezone.utc)
+                    )
+                )
+                if row_post is None or probe_post > row_post:
+                    row.last_post_at = probe_post
             probe_message_id = getattr(probe, "last_message_id", None)
             if probe_message_id is not None and (
                 row.last_message_id is None

@@ -92,12 +92,21 @@ TASK_DEFINITIONS = {
             default_cron_expression="0 * * * *",
             default_paused=True,
         ),
+        TaskDefinition(
+            key="douban_wish_sync",
+            label="豆瓣想看同步",
+            description="同步个人豆瓣「想看」清单，未入库自动加入追更搜源，并将已入库影视同步至 Emby 合集。",
+            schedule_type="cron",
+            default_cron_expression="*/30 * * * *",
+            default_paused=True,
+        ),
     )
 }
 
 SCHEDULED_TASK_KEYS = (
     "resource_availability",
     "tmdb_sync",
+    "douban_wish_sync",
     "quality_upgrade",
     "quark_cache_cleanup",
 )
@@ -158,11 +167,80 @@ def _default_schedule_start_at(
     ).astimezone(timezone.utc)
 
 
+_UNIX_DOW_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+_INT4_MAX = 2_147_483_647
+
+
+def _clamp_int4(value: int) -> int:
+    return max(0, min(int(value), _INT4_MAX))
+
+
+def _unix_cron_dow_to_apscheduler(field: str) -> str:
+    """Translate standard 5-field Unix day-of-week (0/7=Sun..6=Sat) to APScheduler names."""
+    raw = (field or "").strip()
+    if not raw or raw == "*":
+        return raw
+    tokens = [part.strip() for part in raw.split(",")]
+    out_parts: list[str] = []
+    numeric_days: list[int] = []
+    only_numeric = True
+    for part in tokens:
+        if not part:
+            return raw
+        step_str = None
+        base = part
+        if "/" in part:
+            base, step_str = part.split("/", 1)
+            if not step_str.isdigit() or int(step_str) <= 0:
+                return raw
+        step = int(step_str) if step_str is not None else 1
+        if base == "*":
+            if step == 1:
+                return "*"
+            numeric_days.extend(i % 7 for i in range(0, 7, step))
+            continue
+        if "-" in base:
+            start_s, end_s = base.split("-", 1)
+            if start_s.isdigit() and end_s.isdigit():
+                start_i, end_i = int(start_s), int(end_s)
+                if 0 <= start_i <= 7 and 0 <= end_i <= 7 and start_i <= end_i:
+                    numeric_days.extend(i % 7 for i in range(start_i, end_i + 1, step))
+                    continue
+            only_numeric = False
+            out_parts.append(part)
+            continue
+        if base.isdigit():
+            val = int(base)
+            if 0 <= val <= 7:
+                if step_str is not None:
+                    numeric_days.extend(i % 7 for i in range(val, 7, step))
+                else:
+                    numeric_days.append(val % 7)
+                continue
+        only_numeric = False
+        out_parts.append(part)
+
+    if only_numeric:
+        unique_days = sorted(set(numeric_days))
+        if len(unique_days) == 7:
+            return "*"
+        # Order in APScheduler week order (mon..sun) for deterministic readability
+        ap_order = (1, 2, 3, 4, 5, 6, 0)
+        return ",".join(_UNIX_DOW_NAMES[d] for d in ap_order if d in unique_days)
+
+    if numeric_days:
+        ap_order = (1, 2, 3, 4, 5, 6, 0)
+        unique_days = set(numeric_days)
+        out_parts.extend(_UNIX_DOW_NAMES[d] for d in ap_order if d in unique_days)
+    return ",".join(out_parts)
+
+
 def _cron_fields(expression: str | None) -> tuple[str, str, str, str, str]:
     fields = tuple((expression or "").split())
     if len(fields) != 5:
         raise ValueError("Cron 表达式必须包含 5 个字段")
-    return fields  # type: ignore[return-value]
+    minute, hour, day, month, day_of_week = fields
+    return (minute, hour, day, month, _unix_cron_dow_to_apscheduler(day_of_week))
 
 
 def apply_task_defaults(state: TaskState, definition: TaskDefinition) -> None:
@@ -378,7 +456,12 @@ async def request_task_run(
     retry: bool = False,
 ) -> TaskState:
     """Queue one run without changing the task's saved schedule switch."""
-    state = await get_task_state(session, key)
+    await get_task_state(session, key)
+    state = (
+        await session.execute(
+            select(TaskState).where(TaskState.key == key).with_for_update()
+        )
+    ).scalar_one()
     state.cancel_requested = False
     state.run_requested = True
     if state.status != "running":
@@ -449,15 +532,15 @@ async def update_task_progress(
     if status is not None:
         state.status = status
     if phase is not None:
-        state.phase = redact_text(phase)
+        state.phase = redact_text(phase)[:256]
     if completed is not None:
-        state.completed = completed
+        state.completed = _clamp_int4(completed)
     if total is not None:
-        state.total = total
+        state.total = _clamp_int4(total)
     if success_count is not None:
-        state.success_count = success_count
+        state.success_count = _clamp_int4(success_count)
     if failure_count is not None:
-        state.failure_count = failure_count
+        state.failure_count = _clamp_int4(failure_count)
     if last_error is not None:
         state.last_error = redact_text(last_error)
     if next_run_at is not None:
@@ -465,20 +548,24 @@ async def update_task_progress(
     if status == "running" and state.last_started_at is None:
         state.last_started_at = datetime.now(timezone.utc)
     if duration_seconds and completed:
-        rate = int(completed * 3600 / max(duration_seconds, 0.001))
+        rate = _clamp_int4(int(completed * 3600 / max(duration_seconds, 0.001)))
         samples = json.loads(state.rate_samples or "[]")[-4:] + [rate]
         state.rate_samples = json.dumps(samples)
-        state.rate_per_hour = int(sum(samples) / len(samples))
+        state.rate_per_hour = _clamp_int4(int(sum(samples) / len(samples)))
         remaining = max(0, state.total - state.completed)
-        state.eta_seconds = int(remaining * 3600 / state.rate_per_hour) if state.rate_per_hour and remaining > 0 else 0
+        state.eta_seconds = (
+            _clamp_int4(int(remaining * 3600 / state.rate_per_hour))
+            if state.rate_per_hour and remaining > 0
+            else 0
+        )
     elif completed and not finished and state.last_started_at is not None:
         elapsed = (datetime.now(timezone.utc) - _aware_utc(state.last_started_at)).total_seconds()
         if elapsed >= 1.0:
-            rate = int(completed * 3600 / elapsed)
+            rate = _clamp_int4(int(completed * 3600 / elapsed))
             if rate > 0:
                 state.rate_per_hour = rate
                 remaining = max(0, state.total - state.completed)
-                state.eta_seconds = int(remaining * 3600 / rate) if remaining > 0 else 0
+                state.eta_seconds = _clamp_int4(int(remaining * 3600 / rate)) if remaining > 0 else 0
     if finished:
         state.last_finished_at = datetime.now(timezone.utc)
         state.eta_seconds = 0

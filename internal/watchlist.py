@@ -78,7 +78,9 @@ async def subscribe(
     if entry is None:
         entry = WatchlistEntry(target_id=target.id, paused=False)
         session.add(entry)
-        if target.status == CatalogTargetStatus.skipped:
+        if target.status == CatalogTargetStatus.skipped or (
+            target.source == "watchlist" and target.status == CatalogTargetStatus.not_found
+        ):
             target.status = CatalogTargetStatus.pending
             target.next_search_at = datetime.now(timezone.utc)
         await session.flush()
@@ -96,11 +98,13 @@ async def has_playable_resource(session: AsyncSession, item_id: str) -> bool:
 
 async def request_search(session: AsyncSession, entry: WatchlistEntry, target: CatalogTarget) -> None:
     if target.status == CatalogTargetStatus.matched and target.matched_media_item_id:
-        raise ValueError("已找到资源，请在媒体详情中使用资源替换")
+        if await has_playable_resource(session, target.matched_media_item_id):
+            raise ValueError("已找到资源，请在媒体详情中使用资源替换")
+        entry.last_notified_item_id = None
     from internal.monitoring import ensure_task_states
     from internal.incidents import resolve_incident
 
-    await resolve_incident(session, f"catalog_failure:{target.id}")
+    await resolve_incident(session, f"catalog_failure:{target.id}", reset_fingerprint=True)
     await ensure_task_states(session)
     task = await session.get(TaskState, "catalog_supplement")
     assert task is not None

@@ -27,7 +27,8 @@ import {
   UploadIcon,
 } from "../components/icons";
 import { useToast } from "../components/Toast";
-import { api, getToken } from "../lib/api";
+import { api, getToken, setToken } from "../lib/api";
+import { navigate } from "../lib/router";
 import { formatShortTime } from "../lib/format";
 
 type Provider = "pansou" | "custom";
@@ -232,6 +233,11 @@ export default function SearchSourcesPage({ embedded = false }: { embedded?: boo
       const res = await fetch(`/api/v1/search-sources/export?provider=${provider}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
+      if (res.status === 401) {
+        setToken(null);
+        navigate("/login", true);
+        throw new Error("登录状态已失效，请重新登录");
+      }
       if (!res.ok) throw new Error(`导出失败（HTTP ${res.status}）`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);

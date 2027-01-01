@@ -11,15 +11,18 @@ async def media_read_activity(media_file_id, settings):
     if not await lock.acquire(media_file_id):
         raise LeaseUnavailable("Media is busy; retry the health probe later")
     activity = None
+    acquired = False
     try:
-        activity = ActivityLease(await lock.backend(), f"playback:active:{media_file_id}",
-                                 allow_local=lock.allow_local)
-        await activity.acquire()
-    finally:
-        await lock.release(media_file_id)
-    try:
+        try:
+            activity = ActivityLease(await lock.backend(), f"playback:active:{media_file_id}",
+                                     allow_local=lock.allow_local)
+            await activity.acquire()
+            acquired = True
+        finally:
+            await lock.release(media_file_id)
         async with activity.keepalive():
             yield
     finally:
-        with suppress(LeaseUnavailable):
-            await activity.release()
+        if acquired and activity is not None:
+            with suppress(LeaseUnavailable):
+                await activity.release()

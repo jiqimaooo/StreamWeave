@@ -68,10 +68,10 @@ const navItems: NavItem[] = [
   },
   {
     to: "/media",
-    matchPaths: ["/media", "/directed-search", "/watchlist"],
+    matchPaths: ["/media", "/directed-search", "/watchlist", "/douban-wish", "/douban-collections"],
     label: "影视中心",
     shortLabel: "影视",
-    hint: "片库、搜片换源与追更",
+    hint: "片库、搜片换源、追更与豆瓣合集",
     icon: FilmIcon,
   },
   {
@@ -105,6 +105,8 @@ const routeBreadcrumbs: Record<string, { section: string; sub?: string }> = {
   "/media": { section: "影视中心", sub: "我的片库" },
   "/directed-search": { section: "影视中心", sub: "搜片与换源" },
   "/watchlist": { section: "影视中心", sub: "追更清单" },
+  "/douban-wish": { section: "影视中心", sub: "豆瓣想看" },
+  "/douban-collections": { section: "影视中心", sub: "豆瓣合集" },
   "/automation": { section: "任务与源", sub: "计划任务" },
   "/search-sources": { section: "任务与源", sub: "搜索来源" },
   "/incidents": { section: "消息与日志", sub: "待处理异常" },

@@ -265,7 +265,7 @@ async def test_emby_sync_variety_library_paths_creates_missing_libraries(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_top250_mirror_prefixes_strm_and_writes_ranked_nfo(
+async def test_top250_stays_in_primary_library_without_legacy_mirror(
     session, tmp_path: Path
 ):
     import xml.etree.ElementTree as ET
@@ -312,21 +312,20 @@ async def test_top250_mirror_prefixes_strm_and_writes_ranked_nfo(
     session.add_all([item, mf, src, target])
     await session.commit()
 
+    # Pre-seed a legacy Top250 mirror entry to verify it is cleaned up automatically.
+    legacy_folder = tmp_path / "library" / "STRM" / "豆瓣电影Top250" / "001. 肖申克的救赎 (1994)"
+    legacy_folder.mkdir(parents=True, exist_ok=True)
+    (legacy_folder / "movie.nfo").write_text(
+        "<movie><title>Top 1. 肖申克的救赎</title><uniqueid type=\"streamweave\">mi_top_1</uniqueid></movie>",
+        encoding="utf-8",
+    )
+
     await CatalogGenerator(session, settings).generate_all(fetch_episode_metadata=False)
 
     top_dir = tmp_path / "library" / "STRM" / "豆瓣电影Top250"
-    strms = list(top_dir.rglob("*.strm"))
-    assert len(strms) == 1
-    assert strms[0].is_symlink()
-    assert strms[0].name.startswith("Top 001. ")
+    assert not top_dir.exists()
 
-    top_nfo = strms[0].parent / "movie.nfo"
-    assert top_nfo.is_file() and not top_nfo.is_symlink()
-    root = ET.parse(top_nfo).getroot()
-    assert root.findtext("title") == "Top 1. 肖申克的救赎"
-    assert root.findtext("sorttitle") == "Top 001"
-
-    # Regular library keeps clean title without Top prefix
+    # Regular library keeps clean title without Top prefix (Emby BoxSet + proxy handles ranking).
     reg_nfo = next((tmp_path / "library" / "STRM" / "电影").rglob("movie.nfo"))
     reg_root = ET.parse(reg_nfo).getroot()
     assert reg_root.findtext("title") == "肖申克的救赎"

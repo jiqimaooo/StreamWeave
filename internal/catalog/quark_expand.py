@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -68,6 +68,11 @@ SEASON_NUMBER_RE = re.compile(
 CHINESE_SEASON_RE = re.compile(
     r"(?:第\s*)?([0-9]{1,2}|[〇零一二两三四五六七八九十百]+)\s*季"
 )
+_SEASON_RANGE_RE = re.compile(
+    r"(?:第\s*)?(?:[0-9]{1,2}|[〇零一二两三四五六七八九十]+)\s*[-~～—至到]\s*(?:第\s*)?(?:[0-9]{1,2}|[〇零一二两三四五六七八九十]+)\s*季"
+    r"|(?<![a-z0-9])s0*\d{1,2}\s*[-~～—至]\s*s?0*\d{1,2}(?![a-z0-9])",
+    re.I,
+)
 _NON_EPISODE_NUMBERS = {480, 720, 1080, 1440, 2160, 4320}
 _CHINESE_DIGITS = {
     "〇": 0,
@@ -119,21 +124,23 @@ def _is_plausible_episode_number(number: int) -> bool:
 
 def _season_from_path(path: str) -> int:
     # Search from the leaf filename outward so a child folder like "S02" wins
-    # over a parent collection folder like "Show S01-S02".
+    # over a parent collection folder like "Show S01-S02" or "第1~6季".
     parts = [part for part in PurePosixPath(path.replace("\\", "/")).parts if part]
     for segment in reversed(parts or [path]):
-        matches = list(SEASON_NUMBER_RE.finditer(segment))
+        cleaned_segment = _SEASON_RANGE_RE.sub(" ", segment)
+        matches = list(SEASON_NUMBER_RE.finditer(cleaned_segment))
         if len(matches) == 1:
             return int(matches[0].group(1))
-        ch_matches = list(CHINESE_SEASON_RE.finditer(segment))
+        ch_matches = list(CHINESE_SEASON_RE.finditer(cleaned_segment))
         if len(ch_matches) == 1:
             parsed = _chinese_number(ch_matches[0].group(1))
             if parsed is not None:
                 return parsed
-    match = SEASON_NUMBER_RE.search(path)
+    cleaned_path = _SEASON_RANGE_RE.sub(" ", path)
+    match = SEASON_NUMBER_RE.search(cleaned_path)
     if match:
         return int(match.group(1))
-    match = CHINESE_SEASON_RE.search(path)
+    match = CHINESE_SEASON_RE.search(cleaned_path)
     if match:
         return _chinese_number(match.group(1)) or 1
     return 1
@@ -264,7 +271,7 @@ async def _find_or_create_episode(
             media_item_id=item.id,
             season_number=season,
             episode_number=episode,
-            title=filename.rsplit(".", 1)[0],
+            title=filename.rsplit(".", 1)[0][:512],
         )
         session.add(existing)
         await session.flush()
@@ -471,10 +478,13 @@ async def materialize_verified_share(
     existing_sources = list((await session.scalars(
         select(MediaSource).join(MediaFile).where(
             MediaFile.media_item_id == item.id,
-            MediaFile.status != ItemStatus.invalid,
             MediaSource.provider == source.provider,
             MediaSource.share_url == source.share_url,
-        ).order_by(MediaSource.priority, MediaSource.id)
+        ).order_by(
+            case((MediaFile.status == ItemStatus.invalid, 1), else_=0),
+            MediaSource.priority,
+            MediaSource.id,
+        )
     )).all())
     sources_by_fid = {}
     for existing in existing_sources:
@@ -599,7 +609,8 @@ async def materialize_verified_share(
     session.expire(item, ["files"])
     for existing_source in existing_sources:
         existing_file = await session.get(MediaFile, existing_source.media_file_id)
-        session.expire(existing_file, ["sources", "episode", "copies"])
+        if existing_file is not None:
+            session.expire(existing_file, ["sources", "episode", "copies"])
     await deduplicate_media_item_files(session, item.id)
     return result
 

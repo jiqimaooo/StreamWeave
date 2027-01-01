@@ -921,3 +921,146 @@ async def test_episode_apply_stages_new_copy_and_keeps_other_episodes_unchanged(
         )
         assert len(sources) == 1
         assert sources[0].share_file_id == "new-26"
+
+
+def test_series_priority_outranks_same_title_movie_remux_bundles():
+    from internal.discovery.directed_search import _candidate_priority_key, _is_queryable_alias
+
+    tv_2026 = SearchCandidate(
+        "哈利波特 (2026) S01E01-E02 4K DV&HDR 内封简繁英字幕 更新02集",
+        "https://pan.quark.cn/s/tv2026",
+        "local",
+    )
+    movie_remux = SearchCandidate(
+        "【标题】：哈利波特 全8部 4K原盘REMUX 国粤英三音 特效字幕",
+        "https://pan.quark.cn/s/movie8",
+        "local",
+    )
+    mega_bundle = SearchCandidate(
+        "昆汀电影合集 4K 谍中谍1-8合集4K蓝光原盘 哈利波特系列超全合集",
+        "https://pan.quark.cn/s/mega",
+        "remote",
+    )
+    ordered = sorted(
+        [mega_bundle, movie_remux, tv_2026],
+        key=lambda row: _candidate_priority_key(row, media_type=MediaType.tv, year=2026),
+        reverse=True,
+    )
+    assert ordered[0].share_url == tv_2026.share_url
+    assert _is_queryable_alias("Harry Potter") is True
+    assert _is_queryable_alias("哈利·波特与魔法石") is True
+    assert _is_queryable_alias("Хари Потър и Философският камък") is False
+
+
+@pytest.mark.asyncio
+async def test_directed_search_series_local_4k_skips_remote_movie_bundle_storm(
+    session, monkeypatch: pytest.MonkeyPatch
+):
+    from datetime import datetime, timedelta, timezone
+    from adapters.quark.direct import DirectQuarkAdapter
+    from internal.config.settings import get_settings
+    from internal.discovery import directed_search
+
+    item = MediaItem(
+        id="hp-2026-item",
+        media_type=MediaType.tv,
+        title="哈利·波特",
+        year=2026,
+        tmdb_id="224377",
+    )
+    ep1 = MediaEpisode(
+        id="hp-2026-ep1",
+        media_item_id=item.id,
+        season_number=1,
+        episode_number=1,
+        title="大难不死的男孩",
+    )
+    job = DirectedSearchJob(
+        title="哈利·波特",
+        media_type=MediaType.tv,
+        year=2026,
+        media_item_id=item.id,
+        tmdb_id="224377",
+        mode="repair",
+        scope="episode",
+        target_episode_id=ep1.id,
+        status=DirectedSearchJobStatus.queued,
+        phase="排队等待",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    session.add_all([item, ep1, job])
+    await session.commit()
+
+    class FakeTMDB:
+        def __init__(self, settings):
+            pass
+
+        async def details(self, media_type: str, tmdb_id: str):
+            return {
+                "id": 224377,
+                "name": "哈利·波特",
+                "original_name": "Harry Potter",
+                "first_air_date": "2026-12-25",
+                "status": "Returning Series",
+                "seasons": [{"season_number": 1, "episode_count": 2, "air_date": "2026-12-25"}],
+                "alternative_titles": {"results": [{"title": "Хари Потър"}]},
+            }
+
+    class FakeQuark(DirectQuarkAdapter):
+        def __init__(self, *args, **kwargs):
+            super().__init__(get_settings(), authenticated=False)
+
+        async def list_share_video_files(self, source, *, max_files=None):
+            if source.share_url.endswith("/tv2026"):
+                return [
+                    {
+                        "fid": "ep1-4k",
+                        "parent_id": "0",
+                        "file_name": "Harry.Potter.2026.S01E01.2160p.HMAX.WEB-DL.DV.HDR.mkv",
+                        "relative_path": "Harry.Potter.2026.S01E01.2160p.HMAX.WEB-DL.DV.HDR.mkv",
+                        "size": 8 * 1024**3,
+                    }
+                ]
+            return [
+                {
+                    "fid": "movie-2001",
+                    "parent_id": "0",
+                    "file_name": "Harry.Potter.2001.2160p.REMUX.mkv",
+                    "relative_path": "Harry.Potter.2001.2160p.REMUX.mkv",
+                    "size": 65 * 1024**3,
+                }
+            ]
+
+    remote_called = False
+
+    class ForbiddenRemote:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def search_remote(self, title, year):
+            nonlocal remote_called
+            remote_called = True
+            raise AssertionError("complete local 4K TV hit in repair mode must not query remote")
+
+    async def local(*args, **kwargs):
+        return [
+            SearchCandidate("【标题】：哈利波特 全8部 4K原盘REMUX", f"https://pan.quark.cn/s/movie{i}", "local")
+            for i in range(4)
+        ] + [
+            SearchCandidate("哈利波特 (2026) S01E01-E02 4K DV&HDR 更新02集", "https://pan.quark.cn/s/tv2026", "local"),
+        ]
+
+    monkeypatch.setattr(directed_search, "TMDBClient", FakeTMDB)
+    monkeypatch.setattr(directed_search, "DirectQuarkAdapter", FakeQuark)
+    monkeypatch.setattr(directed_search, "search_local_candidates", local)
+    monkeypatch.setattr(directed_search, "IndependentSearchClient", ForbiddenRemote)
+
+    await directed_search.run_directed_search_job(job.id, get_settings())
+    await session.refresh(job)
+    rows = (
+        await session.execute(select(DirectedSearchResult).where(DirectedSearchResult.job_id == job.id))
+    ).scalars().all()
+    assert job.status == DirectedSearchJobStatus.success
+    assert len(rows) == 1
+    assert rows[0].share_url == "https://pan.quark.cn/s/tv2026"
+    assert remote_called is False

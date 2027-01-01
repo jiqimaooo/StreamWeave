@@ -144,7 +144,12 @@ async def list_items(
             )
         )
     elif health == "pending_pub":
-        conditions.append(MediaItem.extra_meta.like('%"publication_pending": true%'))
+        conditions.append(
+            or_(
+                MediaItem.extra_meta.like('%"publication_pending": true%'),
+                MediaItem.extra_meta.like('%"publication_pending":true%'),
+            )
+        )
 
     order_map = {
         "updated_desc": (MediaItem.updated_at.desc(), MediaItem.id),

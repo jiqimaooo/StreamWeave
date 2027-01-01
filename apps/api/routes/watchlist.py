@@ -129,7 +129,7 @@ async def resume_watchlist(entry_id: str, db: DbSession, admin: CurrentAdmin):
         entry.paused = False
         if target.status != CatalogTargetStatus.matched:
             from internal.incidents import resolve_incident
-            await resolve_incident(db, f"catalog_failure:{target.id}")
+            await resolve_incident(db, f"catalog_failure:{target.id}", reset_fingerprint=True)
             target.status = CatalogTargetStatus.pending
             target.next_search_at = datetime.now(timezone.utc)
         return watchlist_payload(entry, target)

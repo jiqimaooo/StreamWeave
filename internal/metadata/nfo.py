@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -70,16 +71,26 @@ def _json_object(value: str | None) -> dict[str, object]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+_INVALID_XML_10_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _xml_safe(value: object) -> str:
+    return _INVALID_XML_10_RE.sub("", str(value))
+
+
 def _add_text(root: ET.Element, tag: str, value: object | None) -> None:
-    if value is None or str(value).strip() == "":
+    if value is None:
         return
-    ET.SubElement(root, tag).text = str(value)
+    cleaned = _xml_safe(value)
+    if cleaned.strip() == "":
+        return
+    ET.SubElement(root, tag).text = cleaned
 
 
 def _add_unique_ids(root: ET.Element, item: MediaItem) -> None:
     if item.tmdb_id:
         _add_text(root, "tmdbid", item.tmdb_id)
-        ET.SubElement(root, "uniqueid", type="tmdb", default="true").text = str(
+        ET.SubElement(root, "uniqueid", type="tmdb", default="true").text = _xml_safe(
             item.tmdb_id
         )
     for raw_key, raw_value in sorted(_json_object(item.external_ids).items()):
@@ -89,7 +100,7 @@ def _add_unique_ids(root: ET.Element, item: MediaItem) -> None:
         provider = key[:-3] if key.endswith("_id") else key
         if provider in {"tmdb", "id"}:
             continue
-        ET.SubElement(root, "uniqueid", type=provider, default="false").text = str(
+        ET.SubElement(root, "uniqueid", type=provider, default="false").text = _xml_safe(
             raw_value
         )
     ET.SubElement(
@@ -97,7 +108,7 @@ def _add_unique_ids(root: ET.Element, item: MediaItem) -> None:
         "uniqueid",
         type="streamweave",
         default="false" if item.tmdb_id else "true",
-    ).text = item.id
+    ).text = _xml_safe(item.id)
 
 
 def _add_credits(root: ET.Element, credits: list[CreditView]) -> None:

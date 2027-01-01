@@ -25,6 +25,7 @@ import {
 import {
   AlertTriangleIcon,
   BoltIcon,
+  BookmarkIcon,
   CalendarIcon,
   ChevronDownIcon,
   ClockIcon,
@@ -172,6 +173,25 @@ type Task = {
     libraries_meta?: QualityUpgradeLibraryMeta[];
     result?: QualityUpgradeResult | null;
   } | null;
+  douban_wish?: {
+    result?: {
+      channel?: string;
+      is_complete_snapshot?: boolean;
+      fetched?: number;
+      active_total?: number;
+      in_library?: number;
+      in_emby_collection?: number;
+      watching?: number;
+      unmatched?: number;
+      subscribed_new?: number;
+      removed?: number;
+      emby_added?: number;
+      emby_removed?: number;
+      collection_name?: string;
+      emby_user_name?: string | null;
+      finished_at?: string;
+    } | null;
+  } | null;
 };
 
 type ResourceMatchFinding = {
@@ -219,6 +239,7 @@ type ResourceMatchAudit = {
 const taskVisuals: Record<string, { icon: React.ComponentType<{ className?: string }>; tone: Tone }> = {
   tmdb_sync: { icon: FlameIcon, tone: "info" },
   resource_availability: { icon: WrenchIcon, tone: "info" },
+  douban_wish_sync: { icon: BookmarkIcon, tone: "success" },
   quality_upgrade: { icon: BoltIcon, tone: "success" },
   quark_cache_cleanup: { icon: HardDriveIcon, tone: "warning" },
 };
@@ -1380,6 +1401,55 @@ function TaskCard({ task }: { task: Task }) {
                   ))}
                 </ul>
               )}
+            </div>
+          </details>
+        )}
+
+        {task.douban_wish?.result && (
+          <details className="mt-3 rounded-field border border-line px-3 py-2 text-xs">
+            <summary className="sw-focus cursor-pointer py-1 text-ink-soft">
+              上次豆瓣想看同步（想看 {task.douban_wish.result.active_total ?? 0} 部 · 已入合集{" "}
+              {task.douban_wish.result.in_emby_collection ?? 0} 部）
+            </summary>
+            <div className="mt-2 space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                <MetricPill label="当前想看" value={task.douban_wish.result.active_total ?? 0} />
+                <MetricPill
+                  label="已入合集"
+                  value={task.douban_wish.result.in_emby_collection ?? 0}
+                  tone="success"
+                />
+                <MetricPill
+                  label="追更中"
+                  value={task.douban_wish.result.watching ?? 0}
+                  tone="info"
+                />
+                {(task.douban_wish.result.unmatched ?? 0) > 0 && (
+                  <MetricPill
+                    label="待匹配"
+                    value={task.douban_wish.result.unmatched ?? 0}
+                    tone="warning"
+                  />
+                )}
+                {(task.douban_wish.result.emby_removed ?? 0) > 0 && (
+                  <MetricPill label="移出合集" value={task.douban_wish.result.emby_removed ?? 0} />
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-ink-faint">
+                <span>
+                  合集「{task.douban_wish.result.collection_name || "豆瓣想看"}」
+                  {task.douban_wish.result.emby_user_name
+                    ? ` · 用户 ${task.douban_wish.result.emby_user_name}`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate("/douban-wish")}
+                  className="font-medium text-accent-ink underline underline-offset-2"
+                >
+                  打开想看清单
+                </button>
+              </div>
             </div>
           </details>
         )}

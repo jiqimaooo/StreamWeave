@@ -199,6 +199,88 @@ class WatchlistEntry(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class DoubanWishItem(Base):
+    """Synced Douban personal 'wish' entry with cached TMDB and Emby collection state."""
+
+    __tablename__ = "douban_wish_items"
+    __table_args__ = (
+        UniqueConstraint("douban_user_id", "douban_id", name="uq_douban_wish_user_subject"),
+        Index("ix_douban_wish_user_status", "douban_user_id", "status"),
+        Index("ix_douban_wish_tmdb", "media_type", "tmdb_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    douban_user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    douban_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    original_title: Mapped[Optional[str]] = mapped_column(String(512))
+    year: Mapped[Optional[int]] = mapped_column(Integer)
+    douban_type: Mapped[str] = mapped_column(String(16), default="unknown")
+    douban_url: Mapped[Optional[str]] = mapped_column(String(1024))
+    poster_url: Mapped[Optional[str]] = mapped_column(String(1024))
+    wish_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16), default="active", index=True)
+
+    tmdb_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    media_type: Mapped[Optional[MediaType]] = mapped_column(Enum(MediaType))
+    match_status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    match_error: Mapped[Optional[str]] = mapped_column(Text)
+    match_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_match_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    media_item_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("media_items.id", ondelete="SET NULL"), index=True
+    )
+    watchlist_entry_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("watchlist_entries.id", ondelete="SET NULL"), index=True
+    )
+    managed_watchlist: Mapped[bool] = mapped_column(Boolean, default=False)
+    emby_item_id: Mapped[Optional[str]] = mapped_column(String(64))
+    in_emby_collection: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    emby_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    removed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class DoubanChartEntry(Base):
+    """Cached Douban curated chart/genre ranking item and TMDB/library mapping."""
+
+    __tablename__ = "douban_chart_entries"
+    __table_args__ = (
+        UniqueConstraint("chart_key", "douban_id", name="uq_douban_chart_entry_subject"),
+        Index("ix_douban_chart_key_rank", "chart_key", "rank"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    chart_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    douban_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    year: Mapped[Optional[int]] = mapped_column(Integer)
+    rating: Mapped[Optional[float]] = mapped_column(Float)
+    media_type: Mapped[MediaType] = mapped_column(Enum(MediaType), nullable=False)
+    tmdb_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    media_item_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("media_items.id", ondelete="SET NULL"), index=True
+    )
+    poster_url: Mapped[Optional[str]] = mapped_column(String(1024))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class ResourceRejection(Base):
     """A title-specific rejection; it does not invalidate the share globally."""
 

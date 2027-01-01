@@ -7,6 +7,7 @@ import { useDebouncedValue } from "../lib/hooks";
 import { navigate } from "../lib/router";
 import { useTheme } from "../lib/theme";
 import {
+  BookmarkIcon,
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
@@ -22,6 +23,7 @@ import {
   SearchIcon,
   ServerIcon,
   SlidersIcon,
+  SparkleIcon,
   SunIcon,
 } from "./icons";
 import { useToast } from "./Toast";
@@ -94,6 +96,8 @@ export function CommandPalette({
     { label: "影视中心 · 我的片库", hint: "浏览海报墙、查看来源与纠错", to: "/media", icon: FilmIcon },
     { label: "影视中心 · 搜片与换源", hint: "定向搜索新片、升级画质或替换单集", to: "/directed-search", icon: CrosshairIcon },
     { label: "影视中心 · 追更清单", hint: "按片名关注缺失影片，自动持续查找", to: "/watchlist", icon: ClockIcon },
+    { label: "影视中心 · 豆瓣想看", hint: "豆瓣个人想看同步状态与 Emby 合集联动", to: "/douban-wish", icon: BookmarkIcon },
+    { label: "影视中心 · 豆瓣合集", hint: "自由开关 Emby 合集中的豆瓣经典与题材高分榜单", to: "/douban-collections", icon: SparkleIcon },
     { label: "任务与源 · 计划任务", hint: "调度全库维护、榜单更新与缓存清理", to: "/automation", icon: RefreshIcon },
     { label: "任务与源 · 搜索来源", hint: "盘搜频道、自定义源与健康度管理", to: "/search-sources", icon: RadarIcon },
     { label: "消息与日志 · 待处理异常", hint: "批量跟进异常与通知推送", to: "/incidents", icon: InboxIcon },

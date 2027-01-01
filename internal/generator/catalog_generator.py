@@ -363,8 +363,9 @@ class CatalogGenerator:
             return f"{name} [tmdb-{sanitize_name(str(item.tmdb_id))}-{sanitize_name(item.id[-8:])}]"
         return name
 
-    def _artwork_folder(self, item: MediaItem) -> Path:
-        root_name = (
+    @staticmethod
+    def _category_root_name(item: MediaItem) -> str:
+        return (
             "电影"
             if item.media_type == MediaType.movie
             else media_type_root(
@@ -373,6 +374,9 @@ class CatalogGenerator:
                 else ("short_drama" if is_short_drama(item) else item.media_type.value)
             )
         )
+
+    def _artwork_folder(self, item: MediaItem) -> Path:
+        root_name = self._category_root_name(item)
         parent = Path("STRM") / root_name
         anime_section = self._anime_section(item)
         parent /= anime_section or media_region(item)
@@ -469,7 +473,6 @@ class CatalogGenerator:
             DOUBAN_HOT_TV_ROOT,
             DOUBAN_HOT_MOVIE_ROOT,
             DOUBAN_HOT_VARIETY_ROOT,
-            DOUBAN_TOP250_ROOT,
             "电影",
             "电视剧",
             "综艺",
@@ -514,29 +517,6 @@ class CatalogGenerator:
                 )
             ).all()
         }
-        douban_top250_items = {}
-        top250_targets = (
-            await self.session.execute(
-                select(CatalogTarget).where(
-                    CatalogTarget.collection_ranks.contains('"douban_top250":'),
-                    CatalogTarget.status == CatalogTargetStatus.matched,
-                    CatalogTarget.matched_media_item_id.is_not(None),
-                    *(
-                        [CatalogTarget.matched_media_item_id.in_(item_ids)]
-                        if item_ids is not None
-                        else []
-                    ),
-                )
-            )
-        ).scalars()
-        for target in top250_targets:
-            try:
-                ranks = json.loads(target.collection_ranks or "{}")
-                rank = int(ranks.get("douban_top250") or 0)
-            except (TypeError, ValueError):
-                continue
-            if rank > 0 and target.matched_media_item_id:
-                douban_top250_items[target.matched_media_item_id] = rank
         douban_variety_items: dict[str, int] = {}
         variety_targets = (
             await self.session.execute(
@@ -561,6 +541,8 @@ class CatalogGenerator:
         cleanup_items: dict[str, SimpleNamespace] = {}
         unpublishable_item_ids: set[str] = set()
         expected_files_by_item: dict[str, set[Path]] = {}
+        failed_item_ids: set[str] = set()
+        failed_file_ids: set[str] = set()
         preserve_set = set(preserve_item_ids or set())
         if preserve_set:
             preserve_list = list(preserve_set)
@@ -597,6 +579,8 @@ class CatalogGenerator:
         def _snapshot_processed(item: MediaItem, *, publishable: bool) -> None:
             cleanup_items[item.id] = SimpleNamespace(
                 id=item.id,
+                category_root=self._category_root_name(item),
+                folder_name=self._folder_name(item),
                 files=[
                     SimpleNamespace(id=row.id, logical_path=row.logical_path)
                     for row in item.files
@@ -707,19 +691,6 @@ class CatalogGenerator:
                                 expected_dirs.update(hot_dirs)
                                 expected_files.update(hot_files)
                                 item_files.update(hot_files)
-                            if item.id in douban_top250_items:
-                                top_rank = douban_top250_items[item.id]
-                                top_dirs, top_files = await publication_io(self._mirror_hot_paths,
-                                    files,
-                                    self.strm_root / "电影",
-                                    self.strm_root / DOUBAN_TOP250_ROOT,
-                                    top_rank,
-                                    prefix_strm=f"Top {top_rank:03d}. ",
-                                    title_prefix=f"Top {top_rank}. ",
-                                )
-                                expected_dirs.update(top_dirs)
-                                expected_files.update(top_files)
-                                item_files.update(top_files)
                             result.movies += 1
                         elif item.media_type in (
                             MediaType.tv,
@@ -730,7 +701,6 @@ class CatalogGenerator:
                                 "original"
                                 if (
                                     item.id in douban_hot_items
-                                    or item.id in douban_top250_items
                                     or item.id in douban_variety_items
                                 )
                                 else "w780"
@@ -781,13 +751,23 @@ class CatalogGenerator:
                         await resolve_incident(self.session, f"directory:{item.id}", reset_fingerprint=True)
                     except Exception as exc:  # noqa: BLE001
                         if isinstance(exc, PublishPathConflict):
-                            _snapshot_processed(item, publishable=True)
-                            expected_files_by_item[item.id] = set()
+                            has_existing_published = any(
+                                bool(row.logical_path) for row in item.files
+                            )
+                            if has_existing_published:
+                                failed_item_ids.add(item.id)
+                                failed_file_ids.update(row.id for row in item.files)
+                            else:
+                                _snapshot_processed(item, publishable=True)
+                                expected_files_by_item[item.id] = set()
                             await record_incident(
                                 self.session, kind="directory", dedup_key=f"directory:{item.id}",
                                 title=f"目录冲突：{item.title}", message=str(exc), fingerprint=str(exc),
                                 context={"media_item_id": item.id}, action_path=f"/media?item={item.id}",
                             )
+                        else:
+                            failed_item_ids.add(item.id)
+                            failed_file_ids.update(row.id for row in item.files)
                         logger.exception("Generate failed for %s", item.title)
                         result.errors.append(f"{item.title}: {exc}")
                         await publication_io(
@@ -830,7 +810,7 @@ class CatalogGenerator:
             if key in unpublishable_item_ids:
                 # Withdrawn media no longer competes for a publication directory.
                 await publication_io(self.failures.resolve, "generate", f"media_item:{key}")
-                await resolve_incident(self.session, f"directory:{key}")
+                await resolve_incident(self.session, f"directory:{key}", reset_fingerprint=True)
         result.removed += removed
         seen_result_paths = set(result.paths)
         for path in sorted(changed_paths):
@@ -839,12 +819,21 @@ class CatalogGenerator:
                 seen_result_paths.add(relative)
                 result.paths.append(relative)
 
-        if cleanup_hot and not result.errors:
+        if cleanup_hot and not failed_item_ids:
             result.removed += await publication_io(self._remove_stale_hot_files, expected_files)
-        elif item_ids is None and not result.errors:
-            result.removed += await publication_io(self._remove_stale_published_files, expected_files)
+        elif item_ids is None:
+            result.removed += await publication_io(
+                self._remove_stale_published_files,
+                expected_files,
+                protected_file_ids=failed_file_ids,
+            )
             # Remove orphaned active-looking folders only under known roots (safe cleanup)
-            result.removed += await publication_io(self._cleanup_orphans, expected_dirs, preserve_artwork=preserve_artwork)
+            result.removed += await publication_io(
+                self._cleanup_orphans,
+                expected_dirs,
+                preserve_artwork=preserve_artwork,
+                protected_item_ids=failed_item_ids,
+            )
             await publication_io(self._prune_empty_dirs)
         return result
 
@@ -869,6 +858,8 @@ class CatalogGenerator:
                 )
 
         stale: dict[str, set[Path]] = {item_id: set() for item_id in items}
+        root_owners: dict[tuple[str, Path], bool] = {}
+        changed_paths: set[Path] = set()
         for item_id, old_paths in previous_logical_paths.items():
             if item_id not in items:
                 continue
@@ -886,6 +877,40 @@ class CatalogGenerator:
                     continue
                 if self._strm_belongs_to(old_path, media_file_id):
                     stale[item_id].add(old_path)
+
+        # Also detect obsolete duplicate directories for processed items across
+        # sibling region/collection buckets (e.g. anime migrated from 动漫/日本
+        # to 动漫/经典 when logical_path already pointed to the new location).
+        for item_id, item in items.items():
+            category_root = getattr(item, "category_root", None)
+            folder_name = getattr(item, "folder_name", None)
+            if not category_root or not folder_name:
+                continue
+            category_dir = self.strm_root / category_root
+            if not category_dir.is_dir():
+                continue
+            expected = expected_by_item.get(item_id, set())
+            expected_entry_roots = {
+                root
+                for path in expected
+                if (root := self._published_entry_root(path)) is not None
+            }
+            buckets = list(KNOWN_REGIONS)
+            if category_root == "动漫":
+                buckets.extend(("新番", "经典"))
+            candidates = [category_dir / bucket / folder_name for bucket in buckets]
+            candidates.append(category_dir / folder_name)
+            for candidate in candidates:
+                if candidate in expected_entry_roots or not candidate.is_dir():
+                    continue
+                if not self._entry_nfo_belongs_to(candidate, item_id):
+                    continue
+                root_owners[(item_id, candidate)] = True
+                changed_paths.add(candidate)
+                for path in candidate.rglob("*.strm"):
+                    file_id = self._strm_media_file_id(path)
+                    if file_id is not None and path not in expected:
+                        stale[item_id].add(path)
 
         for hot_name in (
             DOUBAN_HOT_TV_ROOT,
@@ -905,8 +930,6 @@ class CatalogGenerator:
                 if owner and path not in expected_by_item.get(owner[0], set()):
                     stale[owner[0]].add(path)
 
-        root_owners: dict[tuple[str, Path], bool] = {}
-        changed_paths: set[Path] = set()
         for item_id, paths in stale.items():
             for path in paths:
                 entry_root = self._published_entry_root(path)
@@ -921,25 +944,44 @@ class CatalogGenerator:
                     changed_paths.add(path.parent)
 
         removed = 0
-        for paths in stale.values():
+        for item_id, paths in stale.items():
+            # When an item relocated to a new directory (expected is non-empty),
+            # clean generated episode thumbs in the old location so Emby does not
+            # keep a 0-episode duplicate shell alongside the new directory.
+            keep_artwork = preserve_artwork and not bool(expected_by_item.get(item_id))
             for path in paths:
                 for generated in (
                     path,
                     path.with_suffix(".nfo"),
                     path.with_name(f"{path.stem}-thumb.jpg"),
                 ):
-                    if preserve_artwork and generated.suffix.lower() not in {".strm", ".nfo"}:
+                    if keep_artwork and generated.suffix.lower() not in {".strm", ".nfo"}:
                         continue
                     if generated.is_file() or generated.is_symlink():
                         generated.unlink(missing_ok=True)
                         removed += 1
 
+        category_roots = {
+            self.strm_root / name
+            for name in (
+                DOUBAN_HOT_TV_ROOT,
+                DOUBAN_HOT_MOVIE_ROOT,
+                DOUBAN_HOT_VARIETY_ROOT,
+                "电影",
+                "电视剧",
+                "综艺",
+                "短剧",
+                "动漫",
+                "纪录片",
+            )
+        }
         for (item_id, entry_root), owned in root_owners.items():
             if not owned or any(entry_root.rglob("*.strm")):
                 continue
             expected = expected_by_item.get(item_id, set())
             if any(path == entry_root or entry_root in path.parents for path in expected):
                 continue
+            keep_artwork = preserve_artwork and not bool(expected)
             generated_files = (
                 candidate
                 for candidate in entry_root.rglob("*")
@@ -953,7 +995,7 @@ class CatalogGenerator:
                 if (
                     path.suffix.lower() == ".nfo"
                     or path.is_symlink()
-                    or (not preserve_artwork and LOCAL_ARTWORK_RE.fullmatch(path.name))
+                    or (not keep_artwork and LOCAL_ARTWORK_RE.fullmatch(path.name))
                 ):
                     path.unlink(missing_ok=True)
                     removed += 1
@@ -970,6 +1012,13 @@ class CatalogGenerator:
                 entry_root.rmdir()
             except OSError:
                 pass
+            # Also prune empty region/collection bucket parent if nothing remains inside.
+            parent_bucket = entry_root.parent
+            if parent_bucket not in category_roots and parent_bucket != self.strm_root:
+                try:
+                    parent_bucket.rmdir()
+                except OSError:
+                    pass
 
         link_root_resolved = self.link_root.resolve()
         for item_id, item in items.items():
@@ -1349,11 +1398,12 @@ class CatalogGenerator:
         ] = []
         changed = False
 
+        from internal.catalog.dedup import _source_rank
         from internal.catalog.quark_expand import episode_numbers
 
         used_slots: set[tuple[int, int]] = set()
         fallback_ep = 1
-        ordered_files = sorted(item.files, key=lambda row: (row.filename or "", row.id))
+        ordered_files = sorted(item.files, key=_source_rank)
         for mf in ordered_files:
             await asyncio.sleep(0)
             if mf.status != ItemStatus.active:
@@ -1369,6 +1419,8 @@ class CatalogGenerator:
             if ep_obj:
                 season = ep_obj.season_number
                 ep_num = ep_obj.episode_number
+                if (season, ep_num) in used_slots:
+                    continue
             else:
                 parsed_s, parsed_e = episode_numbers(mf.filename or "", 0)
                 if parsed_e > 0 and (parsed_s, parsed_e) not in used_slots:
@@ -1594,8 +1646,13 @@ class CatalogGenerator:
             try:
                 response = await client.get(url)
                 response.raise_for_status()
+                content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if content_type and not content_type.startswith("image/") and content_type != "application/octet-stream":
+                    raise ValueError(f"unexpected artwork content-type: {content_type}")
                 if not response.content:
                     raise ValueError("empty artwork response")
+                if len(response.content) > 20 * 1024 * 1024:
+                    raise ValueError(f"artwork too large: {len(response.content)} bytes")
                 atomic_write_bytes(destination, response.content)
                 paths.append(destination)
                 result.images += 1
@@ -1608,20 +1665,27 @@ class CatalogGenerator:
             result.artwork_failures += 1
         return paths, complete
 
-    def _remove_stale_published_files(self, expected: set[Path]) -> int:
+    def _remove_stale_published_files(
+        self,
+        expected: set[Path],
+        *,
+        protected_file_ids: set[str] | None = None,
+    ) -> int:
         """Remove stale generated files while retaining imported local artwork."""
         if not self.strm_root.exists():
             return 0
+        protected = protected_file_ids or set()
         removed = 0
         for path in self.strm_root.rglob("*"):
             if (
                 (path.is_file() or path.is_symlink())
                 and path not in expected
                 and path.suffix.lower() == ".strm"
-                and self._strm_media_file_id(path) is not None
             ):
-                path.unlink(missing_ok=True)
-                removed += 1
+                file_id = self._strm_media_file_id(path)
+                if file_id is not None and file_id not in protected:
+                    path.unlink(missing_ok=True)
+                    removed += 1
         return removed
 
     def _prune_empty_dirs(self) -> None:
@@ -1631,7 +1695,6 @@ class CatalogGenerator:
                 DOUBAN_HOT_TV_ROOT,
                 DOUBAN_HOT_MOVIE_ROOT,
                 DOUBAN_HOT_VARIETY_ROOT,
-                DOUBAN_TOP250_ROOT,
                 "电影",
                 "电视剧",
                 "综艺",
@@ -1652,9 +1715,16 @@ class CatalogGenerator:
             except OSError:
                 pass
 
-    def _cleanup_orphans(self, expected: set[Path], *, preserve_artwork: bool = False) -> int:
+    def _cleanup_orphans(
+        self,
+        expected: set[Path],
+        *,
+        preserve_artwork: bool = False,
+        protected_item_ids: set[str] | None = None,
+    ) -> int:
         """Remove generated folders that are no longer expected."""
         removed = 0
+        protected = protected_item_ids or set()
         expected_resolved = {p.resolve() for p in expected}
         for category in (
             DOUBAN_HOT_TV_ROOT,
@@ -1687,7 +1757,10 @@ class CatalogGenerator:
                 child = nfo.parent
                 if child.resolve() in expected_resolved or any(child.rglob("*.strm")):
                     continue
-                if not is_hot and not self._entry_streamweave_id(child):
+                owner = self._entry_streamweave_id(child)
+                if owner and owner in protected:
+                    continue
+                if not is_hot and not owner:
                     continue
                 # Only generated sidecars are removable; imported files remain.
                 for path in child.rglob("*"):
@@ -1701,4 +1774,23 @@ class CatalogGenerator:
                     ):
                         path.unlink(missing_ok=True)
                         removed += 1
+            if not preserve_artwork and not is_hot:
+                # Clean leftover artwork-only empty shells under known region/collection
+                # buckets that have no .strm, no .nfo, and no user-imported files.
+                valid_buckets = set(KNOWN_REGIONS)
+                if category == "动漫":
+                    valid_buckets.update(("新番", "经典"))
+                for bucket in cat.iterdir():
+                    if not bucket.is_dir() or bucket.name not in valid_buckets:
+                        continue
+                    for entry in bucket.iterdir():
+                        if not entry.is_dir() or entry.resolve() in expected_resolved:
+                            continue
+                        files = [p for p in entry.rglob("*") if p.is_file() or p.is_symlink()]
+                        if not files:
+                            continue
+                        if all(LOCAL_ARTWORK_RE.fullmatch(p.name) for p in files):
+                            for p in files:
+                                p.unlink(missing_ok=True)
+                                removed += 1
         return removed

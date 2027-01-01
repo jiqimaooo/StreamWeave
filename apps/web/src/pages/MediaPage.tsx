@@ -199,12 +199,25 @@ export default function MediaPage({ embedded = false }: { embedded?: boolean } =
     const nextItem = params.get("item");
     const nextType = params.get("media_type");
     const nextHealth = params.get("health");
+    const nextStatus = params.get("status");
+    const nextQuery = params.get("query");
     setSelectedId(nextItem);
-    if (nextType && ["all", "movie", "tv", "anime", "documentary"].includes(nextType)) {
-      setMediaType(nextType);
-    }
-    if (nextHealth && ["all", "warning", "no_source", "pending_pub"].includes(nextHealth)) {
-      setHealthFilter(nextHealth);
+    setMediaType(
+      nextType && ["all", "movie", "tv", "anime", "documentary"].includes(nextType)
+        ? nextType
+        : "all",
+    );
+    setHealthFilter(
+      nextHealth && ["all", "warning", "no_source", "pending_pub"].includes(nextHealth)
+        ? nextHealth
+        : "all",
+    );
+    if (!locationSearch) {
+      setStatus("all");
+      setQuery("");
+    } else {
+      if (nextStatus !== null) setStatus(nextStatus || "all");
+      if (nextQuery !== null) setQuery(nextQuery);
     }
     setSelectedSources([]);
     setReason("");
@@ -401,7 +414,7 @@ export default function MediaPage({ embedded = false }: { embedded?: boolean } =
     for (const row of list) {
       if (!preset || preset === "recommended") {
         next[row.media_item_id] = row.recommended_action || "delete_conflict";
-      } else if (preset === "replace_owner" && !row.existing_owner_id) {
+      } else if ((preset === "replace_owner" || preset === "delete_both") && !row.existing_owner_id) {
         next[row.media_item_id] = "delete_conflict";
       } else {
         next[row.media_item_id] = preset;
@@ -417,7 +430,7 @@ export default function MediaPage({ embedded = false }: { embedded?: boolean } =
     for (const row of list) {
       if (preset === "recommended") {
         next[row.media_item_id] = row.recommended_action || "delete_conflict";
-      } else if (preset === "replace_owner" && !row.existing_owner_id) {
+      } else if ((preset === "replace_owner" || preset === "delete_both") && !row.existing_owner_id) {
         next[row.media_item_id] = "delete_conflict";
       } else {
         next[row.media_item_id] = preset;

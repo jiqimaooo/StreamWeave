@@ -67,7 +67,8 @@ class FailureRegistry:
         previous: dict = {}
         if existing:
             try:
-                previous = json.loads(existing.read_text(encoding="utf-8"))
+                loaded = json.loads(existing.read_text(encoding="utf-8"))
+                previous = loaded if isinstance(loaded, dict) else {}
             except (OSError, ValueError):
                 previous = {}
         now = datetime.now(timezone.utc).isoformat()

@@ -30,6 +30,8 @@ from apps.api.routes import (
     catalog,
     dashboard,
     directed_search,
+    douban_collections,
+    douban_wish,
     maintenance,
     media_management,
     watchlist,
@@ -111,10 +113,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_cors_origins = app_settings.cors_origin_list
+_cors_credentials = not (app_settings.app_env == "production" and "*" in _cors_origins)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=app_settings.cors_origin_list,
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[REFRESHED_TOKEN_HEADER],
@@ -126,6 +130,8 @@ app.include_router(directed_search.router, prefix="/api/v1")
 app.include_router(maintenance.router, prefix="/api/v1")
 app.include_router(media_management.router, prefix="/api/v1")
 app.include_router(watchlist.router, prefix="/api/v1")
+app.include_router(douban_wish.router, prefix="/api/v1")
+app.include_router(douban_collections.router, prefix="/api/v1")
 app.include_router(incidents.router, prefix="/api/v1")
 app.include_router(catalog.router, prefix="/api/v1")
 app.include_router(snapshot.router, prefix="/api/v1")

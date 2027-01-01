@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 from pathlib import Path
 
 # Characters illegal on most filesystems / media servers
 _ILLEGAL = re.compile(r'[/\\:*?"<>|]')
+_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _MULTI_SPACE = re.compile(r"\s+")
 _TITLE_PREFIX = re.compile(
     r"^(?:(?:\d+|名称|片名|剧名|电影|电视剧|动漫|综艺|称)\s*[：:]\s*)+",
@@ -96,7 +99,7 @@ def clean_short_drama_title(name: str) -> str:
 def sanitize_name(name: str, *, max_len: int = 180, max_bytes: int = 180) -> str:
     """Remove illegal path characters without destroying years or episode tags."""
     cleaned = _ILLEGAL.sub("", name)
-    cleaned = cleaned.replace("\x00", "")
+    cleaned = _CTRL_CHARS.sub("", cleaned)
     cleaned = _MULTI_SPACE.sub(" ", cleaned).strip(" .")
     if not cleaned:
         cleaned = "Unknown"
@@ -162,20 +165,44 @@ def ensure_within(base: Path, target: Path) -> Path:
     """Resolve target and ensure it stays under base (path traversal guard)."""
     base_r = base.resolve()
     target_r = (base_r / target).resolve() if not target.is_absolute() else target.resolve()
-    if not str(target_r).startswith(str(base_r)):
+    if not target_r.is_relative_to(base_r):
         raise ValueError(f"Path escapes media library root: {target}")
     return target_r
 
 
 def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding=encoding)
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(content)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_bytes(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(content)
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

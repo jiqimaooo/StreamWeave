@@ -43,6 +43,7 @@ from internal.db.models import (
 )
 from internal.discovery.retry_policy import MAX_RESOURCE_FAILURES, resource_retry_delay
 from internal.incidents import record_incident, resolve_incident
+from internal.common.error_messages import humanize_error_message
 from internal.discovery.tmdb import (
     TMDBClient,
     aired_episode_count,
@@ -63,7 +64,9 @@ from internal.discovery.search_index import (
 from internal.discovery.resource_matching import (
     contains_excluded_marker,
     candidate_has_excluded_content,
+    candidate_is_non_video_noise,
     extract_years,
+    is_collection_post,
     is_companion_video_path,
     match_movie_video,
     resource_text_contains_alias,
@@ -115,6 +118,17 @@ def _candidate_title_area(value: str) -> str:
             or normalized.startswith(f"{marker}：")
             for marker in _CANDIDATE_TITLE_STOP_MARKERS
         ):
+            break
+        inline_split = re.split(
+            r"(?:\||｜)\s*(?:描述|简介|剧情简介|内容简介|剧情介绍|内容介绍|资源描述|资源简介)\s*[:：]",
+            line,
+            maxsplit=1,
+            flags=re.I,
+        )
+        if len(inline_split) > 1:
+            head = inline_split[0].strip()
+            if head:
+                area.append(head)
             break
         area.append(line)
         # Roundup posts usually put the title in the first few lines. Keeping
@@ -202,6 +216,14 @@ class IndependentSearchClient:
             re.S,
         )
         raw = match.group(1) if match else block[:5000]
+        # Preserve hidden Quark share URLs embedded in anchor href attributes
+        # so multi-link roundup slicing can locate each link's local heading.
+        raw = re.sub(
+            r'<a\b[^>]*href=["\'](https?://pan\.quark\.cn/s/[A-Za-z0-9]+)["\'][^>]*>(.*?)</a>',
+            lambda m: m.group(2) if m.group(1) in m.group(2) else f"{m.group(2)} {m.group(1)}",
+            raw,
+            flags=re.I | re.S,
+        )
         raw = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
         raw = re.sub(r"<[^>]+>", " ", raw)
         return re.sub(r"[ \t]+", " ", html.unescape(raw)).strip()
@@ -210,6 +232,16 @@ class IndependentSearchClient:
     def _context_for_url(text: str, url: str) -> str:
         """Keep single-resource headings intact while slicing roundup posts per link."""
         position = text.find(url)
+        if position < 0:
+            share_match = re.search(r"/s/([A-Za-z0-9]+)", url)
+            if share_match:
+                alt = re.search(
+                    rf"https?://pan\.quark\.cn/s/{re.escape(share_match.group(1))}\b",
+                    text,
+                    re.I,
+                )
+                if alt:
+                    position = alt.start()
         if position < 0:
             return text[:2000]
         before = text[:position]
@@ -298,6 +330,7 @@ class IndependentSearchClient:
         if response is None:
             return False, []
         target_key = _key(title)
+        query_tokens = [tok for tok in re.split(r"\s+", str(title or "").strip()) if tok]
         found: list[SearchCandidate] = []
         page_candidates, _, _, _ = self._page_candidates(
             response.text, channel["channel_id"]
@@ -305,16 +338,30 @@ class IndependentSearchClient:
         title_years = extract_years(title)
         for candidate in page_candidates:
             text = candidate.title
-            if candidate_has_excluded_content(text):
+            if candidate_has_excluded_content(text, allowed_aliases=(title,)):
+                continue
+            if candidate_is_non_video_noise(text, allowed_aliases=(title,)):
                 continue
             if len(target_key) <= 3:
                 if not resource_text_contains_alias(text, title):
                     continue
-            elif target_key not in _key(text):
-                continue
+            else:
+                normalized_text = _key(text)
+                if target_key not in normalized_text:
+                    # Support multi-token quality queries such as "沙丘 4K" / "沙丘 蓝光",
+                    # where the title and quality tag are separated by year or punctuation.
+                    if len(query_tokens) <= 1 or not all(
+                        resource_text_contains_alias(text, tok)
+                        if len(_key(tok)) <= 3
+                        else _key(tok) in normalized_text
+                        for tok in query_tokens
+                        if _key(tok)
+                    ):
+                        continue
             years = extract_years(text) - title_years
             if year and years and year not in years:
-                continue
+                if not (is_collection_post(text) and any(y >= year for y in years)):
+                    continue
             found.append(candidate)
         return True, found
 
@@ -604,6 +651,66 @@ def _set_item_content_kind(item: MediaItem, kind: str) -> None:
     item.extra_meta = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
 
 
+_SUPPLEMENT_CANDIDATE_TIMEOUT_SECONDS = 40.0
+_SUPPLEMENT_SERIES_HINT_RE = re.compile(
+    r"(?:剧版|美剧|英剧|日剧|韩剧|国剧|国产剧|台剧|港剧|泰剧|番剧|动漫|#剧集|"
+    r"S\d{1,2}E\d{1,3}|S\d{1,2}(?!\d)|(?:更|更新|全)\s*\d+\s*(?:集|话|期)|第\s*\d+\s*(?:季|集)|首播)",
+    re.I,
+)
+_SUPPLEMENT_BUNDLE_NOISE_RE = re.compile(
+    r"(?:全\s*[2-9]\d*\s*部|1\s*[-~～至到]\s*[2-9]\d*\s*部|(?:两|三|四|五|六|七|八|九|十)部(?:合集|曲)|"
+    r"系列(?:超全)?合集|电影(?:大)?合集|学习资料|跟.+学英语)",
+    re.I,
+)
+
+
+def _supplement_candidate_priority_key(
+    candidate: SearchCandidate,
+    *,
+    media_type: MediaType,
+    year: int | None,
+) -> tuple[int, int, tuple[int, int, int, int, int]]:
+    title = str(candidate.title or "")
+    years = extract_years(title)
+    if year is not None and years:
+        if year in years:
+            year_score = 2
+        elif any(abs(found - year) <= 1 for found in years):
+            year_score = 1
+        elif media_type == MediaType.movie and is_collection_post(title) and any(
+            found >= year for found in years
+        ):
+            year_score = 0
+        elif media_type != MediaType.movie and any(found >= year for found in years):
+            year_score = 0
+        else:
+            year_score = -2
+    else:
+        year_score = 0
+    has_series_hint = bool(_SUPPLEMENT_SERIES_HINT_RE.search(title))
+    has_bundle_noise = bool(_SUPPLEMENT_BUNDLE_NOISE_RE.search(title))
+    if media_type != MediaType.movie:
+        if has_bundle_noise and not has_series_hint:
+            kind_score = -3
+        elif has_series_hint:
+            kind_score = 2
+        else:
+            kind_score = 0
+    else:
+        if has_series_hint and not has_bundle_noise:
+            kind_score = -2
+        elif has_bundle_noise and title.count("合集") >= 2:
+            kind_score = -2
+        else:
+            kind_score = 0
+    return (year_score, kind_score, video_quality_rank({"file_name": title}))
+
+
+def _share_dead_redis_key(share_url: str) -> str:
+    share_id = urlsplit(share_url).path.rstrip("/").rsplit("/", 1)[-1] or share_url
+    return f"quark:share:dead:{share_id}"
+
+
 async def _search_and_verify_target(
     target: CatalogTarget,
     search_client: IndependentSearchClient,
@@ -659,9 +766,48 @@ async def _search_and_verify_target(
             }
             invalid_urls: set[str] = set()
             verification_errors: list[str] = []
+            throttled_error: Exception | None = None
+            inspected_attempts = 0
+            transient_failed = 0
+
+            dead_redis = None
+            if isinstance(quark, DirectQuarkAdapter):
+                try:
+                    from internal.common.redis import get_redis_client
+
+                    dead_redis = await get_redis_client()
+                except Exception:  # noqa: BLE001 - optional cache
+                    dead_redis = None
+
+            async def _filter_dead_urls(urls: list[str]) -> set[str]:
+                if dead_redis is None or not urls:
+                    return set()
+                try:
+                    keys = [_share_dead_redis_key(u) for u in urls]
+                    values = await dead_redis.mget(keys)
+                    return {u for u, val in zip(urls, values) if val}
+                except Exception:  # noqa: BLE001
+                    return set()
+
+            async def _mark_dead_share(share_url: str) -> None:
+                if dead_redis is None:
+                    return
+                try:
+                    await dead_redis.set(_share_dead_redis_key(share_url), "1", ex=7 * 24 * 3600)
+                except Exception:  # noqa: BLE001
+                    pass
 
             async def inspect(candidate: SearchCandidate):
+                nonlocal throttled_error, inspected_attempts, transient_failed
+                from adapters.quark.share_guard import QuarkShareThrottled, is_share_circuit_open
+
+                if is_share_circuit_open():
+                    throttled_error = QuarkShareThrottled("夸克分享接口触发风控限流(403/429)，已熔断冷却")
+                    return None
                 async with candidate_semaphore:
+                    if is_share_circuit_open():
+                        throttled_error = QuarkShareThrottled("夸克分享接口触发风控限流(403/429)，已熔断冷却")
+                        return None
                     try:
                         if candidate.share_url in (rejected_share_urls or set()):
                             return None
@@ -669,9 +815,19 @@ async def _search_and_verify_target(
                             return None
                         if candidate_has_excluded_content(candidate.title, allowed_aliases=aliases):
                             return None
-                        videos = await quark.list_share_video_files(
-                            Source(share_url=candidate.share_url)
-                        )
+                        if candidate_is_non_video_noise(candidate.title, allowed_aliases=aliases):
+                            return None
+                        inspected_attempts += 1
+                        async with asyncio.timeout(_SUPPLEMENT_CANDIDATE_TIMEOUT_SECONDS):
+                            if isinstance(quark, DirectQuarkAdapter):
+                                videos = await quark.list_share_video_files(
+                                    Source(share_url=candidate.share_url),
+                                    max_files=1000,
+                                )
+                            else:
+                                videos = await quark.list_share_video_files(
+                                    Source(share_url=candidate.share_url)
+                                )
                         if not videos:
                             return None
                         if target.media_type == MediaType.movie:
@@ -725,6 +881,7 @@ async def _search_and_verify_target(
                             if contains_excluded_marker(
                                 video.get("file_name"),
                                 video.get("relative_path"),
+                                allowed_aliases=aliases,
                             ) or is_companion_video_path(
                                 video.get("file_name"),
                                 video.get("relative_path"),
@@ -777,16 +934,34 @@ async def _search_and_verify_target(
                     except Exception as exc:
                         if is_permanent_source_error(exc):
                             invalid_urls.add(candidate.share_url)
+                            await _mark_dead_share(candidate.share_url)
+                        elif isinstance(exc, QuarkShareThrottled):
+                            throttled_error = exc
+                            transient_failed += 1
+                            verification_errors.append(str(exc).strip() or type(exc).__name__)
                         else:
+                            transient_failed += 1
                             verification_errors.append(str(exc).strip() or type(exc).__name__)
                         return None
 
             async def verify(candidates: list[SearchCandidate]):
                 from adapters.quark.share_guard import is_share_circuit_open
 
+                filtered = [
+                    row
+                    for row in candidates
+                    if row.share_url not in (rejected_share_urls or set())
+                    and row.share_url not in invalid_urls
+                    and not candidate_is_non_video_noise(row.title, allowed_aliases=aliases)
+                ]
+                dead_cached = await _filter_dead_urls([row.share_url for row in filtered])
+                if dead_cached:
+                    filtered = [row for row in filtered if row.share_url not in dead_cached]
                 ordered = sorted(
-                    candidates,
-                    key=lambda row: video_quality_rank({"file_name": row.title}),
+                    filtered,
+                    key=lambda row: _supplement_candidate_priority_key(
+                        row, media_type=target.media_type, year=target.year
+                    ),
                     reverse=True,
                 )
                 batch_size = max(1, candidates_per_target)
@@ -960,7 +1135,7 @@ async def _search_and_verify_target(
                             len(row[1]),
                             _candidate_quality_rank(quark, row[1]),
                         )
-                        if is_variety
+                        if (is_variety or is_ongoing_series)
                         else _candidate_quality_rank(
                             quark,
                             row[1],
@@ -975,9 +1150,13 @@ async def _search_and_verify_target(
                 invalid_urls.difference_update({verified[0].share_url})
             final_error = None
             if not verified:
-                if verification_errors:
+                if throttled_error is not None:
+                    final_error = throttled_error
+                elif verification_errors and (
+                    inspected_attempts == 0 or transient_failed >= inspected_attempts
+                ):
                     final_error = RuntimeError("资源验证暂时失败：" + "; ".join(verification_errors[:3]))
-                elif remote_error is not None:
+                elif remote_error is not None and not remote_candidates:
                     final_error = remote_error
             return TargetSearchOutcome(
                 target=target,
@@ -1035,8 +1214,10 @@ async def prefetch_search_index(
 
 
 def _is_transient_rate_limit_error(error: object) -> bool:
-    from adapters.quark.share_guard import QuarkShareThrottled
+    from adapters.quark.share_guard import QuarkSharePermanentError, QuarkShareThrottled
 
+    if isinstance(error, QuarkSharePermanentError) or is_permanent_source_error(error):
+        return False
     if isinstance(error, QuarkShareThrottled):
         return True
     if isinstance(error, httpx.HTTPStatusError) and error.response is not None:
@@ -1092,7 +1273,7 @@ async def _target_failure(session: AsyncSession, target: CatalogTarget, error: o
             if stopped
             else "上游验证暂不可用，已降低重试频率。"
         )
-        + str(error)[:1000],
+        + humanize_error_message(error, fallback=str(error)[:1000], max_length=1000),
         fingerprint=f"{target.id}:{failures}:{stopped}",
         context={
             "target_id": target.id,
@@ -1158,12 +1339,24 @@ async def supplement_catalog(
                 ).exists(), 0), else_=1),
                 case(
                     (CatalogTarget.source == "anilist_seasonal", 0),
-                    (CatalogTarget.source.in_(["douban_hot", "douban_variety", "tmdb_trending"]), 1),
+                    (
+                        or_(
+                            CatalogTarget.source.in_([
+                                "douban_hot",
+                                "douban_variety",
+                                "tmdb_trending",
+                                "douban_top250",
+                            ]),
+                            CatalogTarget.source.like("douban_chart:%"),
+                            CatalogTarget.collection_ranks.contains('"douban_chart:'),
+                            CatalogTarget.collection_ranks.contains('"douban_top250":'),
+                        ),
+                        1,
+                    ),
                     (CatalogTarget.source.in_([
                         "anilist_classic_global", "anilist_classic_cn"
                     ]), 2),
-                    (CatalogTarget.source == "douban_top250", 3),
-                    else_=2,
+                    else_=3,
                 ),
                 CatalogTarget.source_rank.asc().nullslast(),
                 case(
@@ -1280,6 +1473,7 @@ async def supplement_catalog(
                 settings.search_index_local_candidate_limit,
                 settings.quark_candidates_per_target,
             ),
+            allow_later_years=target.media_type in {MediaType.tv, MediaType.anime},
         )
         for target in targets
     }
@@ -1370,7 +1564,7 @@ async def supplement_catalog(
             target.search_attempts += 1
             target.last_searched_at = now
             if not outcome.verified:
-                await resolve_incident(session, f"catalog_failure:{target.id}")
+                await resolve_incident(session, f"catalog_failure:{target.id}", reset_fingerprint=True)
                 target.status = CatalogTargetStatus.not_found
                 target.next_search_at = _retry_at(target.search_attempts, target=target)
                 result.not_found += 1
@@ -1516,7 +1710,7 @@ async def supplement_catalog(
                         episode_errors = await hydrate_tmdb_metadata(
                             session, tmdb, item, details=outcome.tmdb_details
                         )
-                        result.errors.extend(episode_errors)
+                        result.errors.extend(f"{item.title}: {error}" for error in episode_errors)
                     try:
                         item_metadata = json.loads(item.extra_meta or "{}")
                     except (TypeError, ValueError):
@@ -1533,11 +1727,13 @@ async def supplement_catalog(
                 result.matched += 1
                 result.media_item_ids.add(item.id)
                 failures.resolve("resource", f"catalog_target:{target.id}")
-                await resolve_incident(session, f"catalog_failure:{target.id}")
+                await resolve_incident(session, f"catalog_failure:{target.id}", reset_fingerprint=True)
             except Exception as exc:
                 # A failed flush rolls back only this target's savepoint. Refresh
                 # expired ORM state before reporting it and continue the batch.
                 await session.refresh(target)
+                target.search_attempts = int(target.search_attempts or 0) + 1
+                target.last_searched_at = now
                 await _target_failure(session, target, exc, datetime.now(timezone.utc))
                 result.errors.append(f"{target.title}: {exc}")
                 failures.record(

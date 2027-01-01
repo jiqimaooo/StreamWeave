@@ -104,7 +104,13 @@ class RedisLease:
             try:
                 while True:
                     await asyncio.sleep(self.ttl / 3)
-                    await self.assert_owned()
+                    try:
+                        await self.assert_owned()
+                    except LeaseLost:
+                        raise
+                    except LeaseUnavailable:
+                        await asyncio.sleep(min(1.0, max(0.05, self.ttl / 6)))
+                        await self.assert_owned()
             except LeaseUnavailable:
                 lost = True
                 owner.cancel()
@@ -116,8 +122,7 @@ class RedisLease:
                 raise LeaseLost("Resource lease was lost")
             await self.assert_owned()
         except asyncio.CancelledError:
-            if lost:
-                owner.uncancel()
+            if lost and owner.uncancel() == 0:
                 raise LeaseLost("Resource lease was lost") from None
             raise
         finally:
@@ -130,14 +135,20 @@ class ActivityLease(RedisLease):
     """Multiple independently owned stream heartbeats, indexed per media file."""
     _members: dict[str, dict[str, float]] = {}
     _ACQUIRE = """local t=redis.call('TIME'); local now=t[1]*1000+math.floor(t[2]/1000)
+        local ttl=tonumber(ARGV[2])
         redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now)
-        redis.call('ZADD',KEYS[1],now+ARGV[2],ARGV[1])
-        redis.call('PEXPIRE',KEYS[1],ARGV[2]); return 1"""
+        redis.call('ZADD',KEYS[1],now+ttl,ARGV[1])
+        local cur=redis.call('PTTL',KEYS[1])
+        if cur > ttl then ttl = cur end
+        redis.call('PEXPIRE',KEYS[1],ttl); return 1"""
     _RENEW_ACTIVITY = """local t=redis.call('TIME'); local now=t[1]*1000+math.floor(t[2]/1000)
         local score=redis.call('ZSCORE',KEYS[1],ARGV[1])
         if not score or tonumber(score)<=now then return 0 end
-        redis.call('ZADD',KEYS[1],now+ARGV[2],ARGV[1])
-        redis.call('PEXPIRE',KEYS[1],ARGV[2]); return 1"""
+        local ttl=tonumber(ARGV[2])
+        redis.call('ZADD',KEYS[1],now+ttl,ARGV[1])
+        local cur=redis.call('PTTL',KEYS[1])
+        if cur > ttl then ttl = cur end
+        redis.call('PEXPIRE',KEYS[1],ttl); return 1"""
     _ACTIVE = """local t=redis.call('TIME'); local now=t[1]*1000+math.floor(t[2]/1000)
         redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now)
         return redis.call('ZCARD',KEYS[1])"""

@@ -40,6 +40,22 @@ def test_passive_health_without_rate_or_duration_is_unknown():
     assert result["status"] == "unknown"
 
 
+def test_passive_health_unprobed_empty_streams_is_unknown_not_warning():
+    unprobed = assess_emby_media_info({"MediaStreams": [], "MediaSources": [{"MediaStreams": []}]})
+    assert unprobed["status"] == "unknown"
+    assert unprobed["reasons"] == []
+
+    from_source = assess_emby_media_info({
+        "MediaStreams": [],
+        "MediaSources": [{"MediaStreams": _info(25.0, 25.0)["MediaStreams"]}],
+    })
+    assert from_source["status"] == "healthy"
+
+    audio_only = assess_emby_media_info({"MediaStreams": [{"Type": "Audio", "Codec": "aac"}]})
+    assert audio_only["status"] == "warning"
+    assert audio_only["reasons"] == ["missing_video_stream"]
+
+
 def test_video_gap_is_not_hidden_by_audio_packets():
     from internal.playback.health import _assess_packet_windows
     packets = [{"stream_index": 0, "pts_time": str(frame / 25)}

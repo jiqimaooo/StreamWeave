@@ -35,7 +35,9 @@ async def test_task_defaults_are_initialized_and_saved_values_are_preserved(sess
         "search_index_prefetch",
         "catalog_cleanup",
         "resource_availability",
+        "quality_upgrade",
         "quark_cache_cleanup",
+        "douban_wish_sync",
     ]
     legacy_next_run = datetime(2026, 7, 29, 6, 30, tzinfo=timezone.utc)
     session.add(

@@ -1,6 +1,7 @@
 """Resumable library workflows; playback repair keeps its independent priority queue."""
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -228,7 +229,6 @@ async def _refresh(settings, key="resource_availability"):
             "STRM/豆瓣热门电影",
             "STRM/豆瓣热门剧集",
             "STRM/豆瓣热门综艺",
-            "STRM/豆瓣电影Top250",
         ]
     if not paths:
         return {"success": 0, "phase": "目录无变更，无需刷新"}
@@ -320,13 +320,15 @@ async def _continue_cleanup(settings, *, repair=None):
         if not pending:
             return
     if repair is not None:
-        await repair(item_ids=pending)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(300):
+                await repair(item_ids=pending)
     async with get_session_factory()() as session:
         still_pending = set((await session.scalars(select(MediaFile.media_item_id).join(
             PlaybackRepairJob, PlaybackRepairJob.media_file_id == MediaFile.id,
         ).where(
             MediaFile.media_item_id.in_(pending),
-            PlaybackRepairJob.status.notin_(["success", "failed"]),
+            PlaybackRepairJob.status.notin_(["success", "failed", "cancelled", "stopped"]),
         ))).all())
         still_pending.update((await session.scalars(select(CatalogTarget.matched_media_item_id).where(
             CatalogTarget.matched_media_item_id.in_(pending), CatalogTarget.status == CatalogTargetStatus.pending,

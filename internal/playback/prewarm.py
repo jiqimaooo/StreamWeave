@@ -355,9 +355,13 @@ def schedule_next_episode_prewarm(media_file_id: str) -> None:
             _scheduled.discard(key)
     if (
         media_file_id in _scheduled
-        or media_file_id in _suppress_scheduling
+        or bool(_suppress_scheduling)
         or len(_tasks) >= _MAX_PREWARM_TASKS
     ):
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
         return
     _scheduled.add(media_file_id)
     task = asyncio.create_task(_delayed_prewarm(media_file_id))

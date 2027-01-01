@@ -382,7 +382,8 @@ def recommend_conflict_action(
 
 
 def _remove_owned_directory_sync(generator: CatalogGenerator, folder: Path, owner_id: str) -> bool:
-    """Remove an item's published directory only if ownership still matches owner_id."""
+    """Remove only StreamWeave-managed files under an item's published directory,
+    preserving user sidecars (e.g. external subtitles) and pruning empty folders."""
     if not folder.exists() or not folder.is_dir():
         return False
     detected_owner = generator._entry_streamweave_id(folder)
@@ -392,8 +393,34 @@ def _remove_owned_directory_sync(generator: CatalogGenerator, folder: Path, owne
     target_resolved = folder.resolve()
     if target_resolved == root_resolved or not target_resolved.is_relative_to(root_resolved):
         return False
-    shutil.rmtree(target_resolved, ignore_errors=True)
-    return True
+    managed_names = {"poster.jpg", "fanart.jpg", "movie.nfo", "tvshow.nfo"}
+    removed_any = False
+    for path in sorted(target_resolved.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if path.is_symlink() or path.is_file():
+            suffix = path.suffix.lower()
+            name = path.name.lower()
+            if (
+                suffix in {".strm", ".nfo"}
+                or name in managed_names
+                or name.endswith("-thumb.jpg")
+            ):
+                try:
+                    path.unlink(missing_ok=True)
+                    removed_any = True
+                except OSError:
+                    pass
+        elif path.is_dir():
+            try:
+                path.rmdir()
+                removed_any = True
+            except OSError:
+                pass
+    try:
+        target_resolved.rmdir()
+        removed_any = True
+    except OSError:
+        pass
+    return removed_any
 
 
 async def _retire_media_item(

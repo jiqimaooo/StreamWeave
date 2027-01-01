@@ -232,14 +232,16 @@ async def scan_resource_match_audit(
                 season=season_num,
             )
         )
-        if not row.indexed_title and not serialized_movie:
+        if not row.indexed_title and not serialized_movie and not mismatched_series:
             unknown += 1
         else:
             candidate = SearchCandidate(
-                title=row.indexed_title,
+                title=row.indexed_title or "",
                 share_url=row.source_url,
             )
-            if serialized_movie or mismatched_series or not _candidate_matches_aliases(candidate, aliases):
+            if serialized_movie or mismatched_series or (
+                bool(row.indexed_title) and not _candidate_matches_aliases(candidate, aliases)
+            ):
                 reason = ("电影条目绑定了短剧或分集文件" if serialized_movie else
                           "电视剧来源文件的标题或年份与媒体身份不一致" if mismatched_series else
                           "来源索引标题与媒体标题及 TMDB 原名均不一致")
@@ -337,101 +339,102 @@ async def repair_resource_match_audit(
     for row in rows:
         source_id = str(row.get("source_id") or "")
         try:
-            source = await session.get(MediaSource, source_id)
-            media_file = await session.get(MediaFile, str(row.get("media_file_id") or ""))
-            item = await session.get(MediaItem, str(row.get("media_item_id") or ""))
-            if source is None or media_file is None or item is None:
-                skipped += 1
-                continue
-            if (
-                source.media_file_id != media_file.id
-                or media_file.media_item_id != item.id
-                or source.status != SourceStatus.available
-                or source.share_url != row.get("source_url")
-            ):
-                skipped += 1
-                continue
+            async with session.begin_nested():
+                source = await session.get(MediaSource, source_id)
+                media_file = await session.get(MediaFile, str(row.get("media_file_id") or ""))
+                item = await session.get(MediaItem, str(row.get("media_item_id") or ""))
+                if source is None or media_file is None or item is None:
+                    skipped += 1
+                    continue
+                if (
+                    source.media_file_id != media_file.id
+                    or media_file.media_item_id != item.id
+                    or source.status != SourceStatus.available
+                    or source.share_url != row.get("source_url")
+                ):
+                    skipped += 1
+                    continue
 
-            source.status = SourceStatus.invalid
-            if source.share_url:
-                rejected_item_shares.add((item.id, source.share_url))
-            rejection = (await session.execute(select(ResourceRejection).where(
-                ResourceRejection.media_type == item.media_type,
-                ResourceRejection.tmdb_id == item.tmdb_id,
-                ResourceRejection.share_url == source.share_url,
-            ))).scalar_one_or_none()
-            if rejection is None:
-                session.add(ResourceRejection(
-                    media_type=item.media_type, tmdb_id=item.tmdb_id,
-                    share_url=source.share_url,
-                    reason=str(row.get("reason") or "人工确认来源标题与媒体身份不一致")[:2000],
-                ))
-            media_item_ids.add(item.id)
-            await resolve_incident(session, f"resource_match:{source.id}")
-            await session.execute(
-                update(PersonalCopy)
-                .where(
-                    PersonalCopy.source_id == source.id,
-                    PersonalCopy.status == CopyStatus.ready,
-                )
-                .values(status=CopyStatus.missing, cleanup_pending=True)
-            )
-            remaining_sources = int(
-                (
-                    await session.execute(
-                        select(func.count())
-                        .select_from(MediaSource)
-                        .where(
-                            MediaSource.media_file_id == media_file.id,
-                            MediaSource.id != source.id,
-                            MediaSource.status == SourceStatus.available,
-                            MediaSource.share_file_id.is_not(None),
-                            MediaSource.share_file_id != "",
-                        )
-                    )
-                ).scalar()
-                or 0
-            )
-            if remaining_sources == 0:
-                media_file.status = ItemStatus.invalid
+                source.status = SourceStatus.invalid
+                if source.share_url:
+                    rejected_item_shares.add((item.id, source.share_url))
+                rejection = (await session.execute(select(ResourceRejection).where(
+                    ResourceRejection.media_type == item.media_type,
+                    ResourceRejection.tmdb_id == item.tmdb_id,
+                    ResourceRejection.share_url == source.share_url,
+                ))).scalar_one_or_none()
+                if rejection is None:
+                    session.add(ResourceRejection(
+                        media_type=item.media_type, tmdb_id=item.tmdb_id,
+                        share_url=source.share_url,
+                        reason=str(row.get("reason") or "人工确认来源标题与媒体身份不一致")[:2000],
+                    ))
+                media_item_ids.add(item.id)
+                await resolve_incident(session, f"resource_match:{source.id}", reset_fingerprint=True)
                 await session.execute(
                     update(PersonalCopy)
                     .where(
-                        PersonalCopy.media_file_id == media_file.id,
+                        PersonalCopy.source_id == source.id,
                         PersonalCopy.status == CopyStatus.ready,
                     )
                     .values(status=CopyStatus.missing, cleanup_pending=True)
                 )
-                await session.execute(
-                    delete(PlaybackRepairJob).where(
-                        PlaybackRepairJob.media_file_id == media_file.id,
-                        PlaybackRepairJob.status != "success",
+                remaining_sources = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(MediaSource)
+                            .where(
+                                MediaSource.media_file_id == media_file.id,
+                                MediaSource.id != source.id,
+                                MediaSource.status == SourceStatus.available,
+                                MediaSource.share_file_id.is_not(None),
+                                MediaSource.share_file_id != "",
+                            )
+                        )
+                    ).scalar()
+                    or 0
+                )
+                if remaining_sources == 0:
+                    media_file.status = ItemStatus.invalid
+                    await session.execute(
+                        update(PersonalCopy)
+                        .where(
+                            PersonalCopy.media_file_id == media_file.id,
+                            PersonalCopy.status == CopyStatus.ready,
+                        )
+                        .values(status=CopyStatus.missing, cleanup_pending=True)
                     )
-                )
-                await resolve_incident(session, f"playback_repair:{media_file.id}")
-            target = (
-                await session.execute(
-                    select(CatalogTarget).where(
-                        CatalogTarget.media_type == item.media_type,
-                        CatalogTarget.tmdb_id == item.tmdb_id,
+                    await session.execute(
+                        delete(PlaybackRepairJob).where(
+                            PlaybackRepairJob.media_file_id == media_file.id,
+                            PlaybackRepairJob.status != "success",
+                        )
                     )
-                )
-            ).scalar_one_or_none()
-            if target is None:
-                target = CatalogTarget(
-                    source="repair",
-                    media_type=item.media_type,
-                    title=item.title,
-                    year=item.year,
-                    tmdb_id=item.tmdb_id,
-                )
-                session.add(target)
-                await session.flush()
-            target.status = CatalogTargetStatus.pending
-            target.next_search_at = now
-            target.matched_media_item_id = item.id
-            queued_target_ids.append(target.id)
-            repaired += 1
+                    await resolve_incident(session, f"playback_repair:{media_file.id}", reset_fingerprint=True)
+                target = (
+                    await session.execute(
+                        select(CatalogTarget).where(
+                            CatalogTarget.media_type == item.media_type,
+                            CatalogTarget.tmdb_id == item.tmdb_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if target is None:
+                    target = CatalogTarget(
+                        source="repair",
+                        media_type=item.media_type,
+                        title=item.title,
+                        year=item.year,
+                        tmdb_id=item.tmdb_id,
+                    )
+                    session.add(target)
+                    await session.flush()
+                target.status = CatalogTargetStatus.pending
+                target.next_search_at = now
+                target.matched_media_item_id = item.id
+                queued_target_ids.append(target.id)
+                repaired += 1
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{row.get('title') or source_id}: {exc}")
 
@@ -536,7 +539,9 @@ async def repair_resource_match_audit(
         meta["available_episode_count"] = available_eps
         if expected > 0:
             meta["series_complete"] = available_eps >= expected
-            meta["publishable"] = available_eps >= expected
+            meta["publishable"] = (available_eps >= expected) or (
+                bool(meta.get("allow_partial_publish")) and available_eps > 0
+            )
         corrected_item.extra_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
 
     await session.flush()

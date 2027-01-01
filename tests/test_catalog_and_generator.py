@@ -145,14 +145,13 @@ async def test_douban_hot_views_mirror_only_current_matched_items(session):
     root = Path(settings.media_library_path) / "STRM"
     hot_movies = list((root / "豆瓣热门电影").rglob("*.strm"))
     hot_tv = list((root / "豆瓣热门剧集").rglob("*.strm"))
-    top250 = list((root / "豆瓣电影Top250").rglob("*.strm"))
+    top250_dir = root / "豆瓣电影Top250"
     assert len(hot_movies) == 1
     assert hot_tv
-    assert len(top250) == 1
-    assert all(path.is_symlink() for path in hot_movies + hot_tv + top250)
+    assert not top250_dir.exists()
+    assert all(path.is_symlink() for path in hot_movies + hot_tv)
     assert hot_movies[0].relative_to(root / "豆瓣热门电影").parts[0].startswith("004. ")
     assert hot_tv[0].relative_to(root / "豆瓣热门剧集").parts[0].startswith("007. ")
-    assert top250[0].relative_to(root / "豆瓣电影Top250").parts[0].startswith("001. ")
 
     targets = list((await session.execute(select(CatalogTarget))).scalars())
     for target in targets:
@@ -164,7 +163,7 @@ async def test_douban_hot_views_mirror_only_current_matched_items(session):
 
     assert not list((root / "豆瓣热门电影").rglob("*.strm"))
     assert not list((root / "豆瓣热门剧集").rglob("*.strm"))
-    assert not list((root / "豆瓣电影Top250").rglob("*.strm"))
+    assert not top250_dir.exists()
 
 
 @pytest.mark.asyncio
@@ -991,3 +990,208 @@ async def test_disabled_short_drama_stays_in_tv_root(session):
 def test_obvious_non_media_posts_are_not_publishable():
     item = MediaItem(media_type=MediaType.movie, title="Python 从入门到精通视频教程")
     assert is_publishable_media(item) is False
+
+
+@pytest.mark.asyncio
+async def test_anime_bucket_migration_cleans_duplicate_region_copy(session, tmp_path):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+    payload = {
+        "items": [
+            {
+                "id": "anime-mushishi-1",
+                "media_type": "anime",
+                "title": "虫师",
+                "year": 2005,
+                "tmdb_id": "26867",
+                "metadata": {
+                    "metadata_hydrated": True,
+                    "region": "日本",
+                    "anime_directory_v1": True,
+                    "anime_collection": "经典",
+                },
+                "files": [
+                    {
+                        "id": "mf-mushishi-1",
+                        "filename": "Mushishi.S01E01.mkv",
+                        "season_number": 1,
+                        "episode_number": 1,
+                        "sources": [
+                            {
+                                "share_url": "https://pan.quark.cn/s/mushishi1",
+                                "share_file_id": "fid-mushishi-1",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    await ManualJSONImporter(session, payload).import_data()
+    await session.commit()
+
+    gen = CatalogGenerator(session, settings)
+    # Simulate a legacy duplicate copy left behind under 动漫/日本 even when DB
+    # logical_path already points to 动漫/经典 (or after a source file replacement).
+    stale_dir = tmp_path / "STRM" / "动漫" / "日本" / "虫师 (2005)"
+    stale_season = stale_dir / "Season 1"
+    stale_season.mkdir(parents=True, exist_ok=True)
+    gen._write_strm(stale_season / "虫师.2005.S01E01.strm", "mf-old-replaced-id")
+    (stale_dir / "tvshow.nfo").write_text(
+        '<tvshow><title>虫师</title><uniqueid type="streamweave">anime-mushishi-1</uniqueid></tvshow>',
+        encoding="utf-8",
+    )
+    (stale_dir / "poster.jpg").write_bytes(b"old-poster")
+    (stale_season / "虫师.2005.S01E01-thumb.jpg").write_bytes(b"old-thumb")
+
+    result = await gen.generate_all(
+        item_ids={"anime-mushishi-1"},
+        preserve_artwork=True,
+        fetch_episode_metadata=False,
+    )
+    await session.commit()
+
+    current_dir = tmp_path / "STRM" / "动漫" / "经典" / "虫师 (2005)"
+    assert current_dir.is_dir()
+    assert list(current_dir.rglob("*.strm"))
+    assert not stale_dir.exists()
+    assert not (tmp_path / "STRM" / "动漫" / "日本").exists()
+    assert "STRM/动漫/日本/虫师 (2005)" in result.paths
+
+
+@pytest.mark.asyncio
+async def test_relocated_series_with_preserve_artwork_leaves_no_empty_shell(session, tmp_path):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+    payload = {
+        "items": [
+            {
+                "id": "tv-annika-1",
+                "media_type": "tv",
+                "title": "安妮卡",
+                "year": None,
+                "tmdb_id": "123456",
+                "metadata": {"metadata_hydrated": True, "region": "英国"},
+                "files": [
+                    {
+                        "id": "mf-annika-1",
+                        "filename": "Annika.S01E01.mkv",
+                        "season_number": 1,
+                        "episode_number": 1,
+                        "sources": [
+                            {
+                                "share_url": "https://pan.quark.cn/s/annika1",
+                                "share_file_id": "fid-annika-1",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    await ManualJSONImporter(session, payload).import_data()
+    await session.commit()
+
+    gen = CatalogGenerator(session, settings)
+    await gen.generate_all(item_ids={"tv-annika-1"}, fetch_episode_metadata=False)
+    await session.commit()
+
+    old_dir = tmp_path / "STRM" / "电视剧" / "英国" / "安妮卡"
+    (old_dir / "poster.jpg").write_bytes(b"poster")
+    (old_dir / "Season 1" / "安妮卡.S01E01-thumb.jpg").write_bytes(b"thumb")
+
+    # Relocate the series by updating its release year (安妮卡 -> 安妮卡 (2021)).
+    item = await session.get(MediaItem, "tv-annika-1")
+    assert item is not None
+    item.year = 2021
+    await session.commit()
+
+    await gen.generate_all(
+        item_ids={"tv-annika-1"},
+        preserve_artwork=True,
+        fetch_episode_metadata=False,
+    )
+    await session.commit()
+
+    new_dir = tmp_path / "STRM" / "电视剧" / "英国" / "安妮卡 (2021)"
+    assert new_dir.is_dir()
+    assert list(new_dir.rglob("*.strm"))
+    assert not old_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_full_generate_cleans_orphans_even_when_unrelated_item_fails(
+    session, tmp_path, monkeypatch
+):
+    settings = get_settings().model_copy(update={"media_library_path": tmp_path})
+    payload = {
+        "items": [
+            {
+                "id": "mv-ok-1",
+                "media_type": "movie",
+                "title": "正常电影",
+                "year": 2024,
+                "tmdb_id": "5001",
+                "metadata": {"metadata_hydrated": True, "region": "中国"},
+                "files": [
+                    {
+                        "id": "mf-ok-1",
+                        "filename": "ok.mkv",
+                        "sources": [{"share_url": "https://pan.quark.cn/s/ok1", "share_file_id": "fid-ok-1"}],
+                    }
+                ],
+            },
+            {
+                "id": "mv-fail-1",
+                "media_type": "movie",
+                "title": "异常电影",
+                "year": 2024,
+                "tmdb_id": "5002",
+                "metadata": {"metadata_hydrated": True, "region": "中国"},
+                "files": [
+                    {
+                        "id": "mf-fail-1",
+                        "filename": "fail.mkv",
+                        "sources": [{"share_url": "https://pan.quark.cn/s/fail1", "share_file_id": "fid-fail-1"}],
+                    }
+                ],
+            },
+        ]
+    }
+    await ManualJSONImporter(session, payload).import_data()
+    await session.commit()
+
+    gen = CatalogGenerator(session, settings)
+    await gen.generate_all(fetch_episode_metadata=False)
+    await session.commit()
+
+    # Create an unrelated orphan directory and an artwork-only empty shell.
+    orphan_dir = tmp_path / "STRM" / "电影" / "中国" / "已删除电影 (2020)"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    gen._write_strm(orphan_dir / "已删除电影 (2020).strm", "mf-deleted-999")
+    (orphan_dir / "movie.nfo").write_text(
+        '<movie><uniqueid type="streamweave">mv-deleted-999</uniqueid></movie>',
+        encoding="utf-8",
+    )
+    shell_dir = tmp_path / "STRM" / "电影" / "中国" / "空壳电影 (2019)"
+    shell_dir.mkdir(parents=True, exist_ok=True)
+    (shell_dir / "poster.jpg").write_bytes(b"shell-poster")
+
+    # Force mv-fail-1 to fail during full generation.
+    original_generate_movie = gen._generate_movie
+
+    async def flaky_generate_movie(item, *args, **kwargs):
+        if item.id == "mv-fail-1":
+            raise RuntimeError("simulated error")
+        return await original_generate_movie(item, *args, **kwargs)
+
+    monkeypatch.setattr(gen, "_generate_movie", flaky_generate_movie)
+    res = await gen.generate_all(fetch_episode_metadata=False)
+    await session.commit()
+
+    assert res.errors
+    assert (tmp_path / "STRM" / "电影" / "中国" / "正常电影 (2024)").is_dir()
+    # Failed item's existing published file must be preserved safely.
+    assert list((tmp_path / "STRM" / "电影" / "中国" / "异常电影 (2024)").rglob("*.strm"))
+    # Unrelated orphans and artwork-only shells must still be cleaned.
+    assert not orphan_dir.exists()
+    assert not shell_dir.exists()
+

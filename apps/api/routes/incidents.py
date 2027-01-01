@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from typing import Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query
@@ -8,10 +9,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from apps.api.deps import CurrentAdmin, DbSession
+from internal.common.redis import get_redis_client
 from internal.db.models import Incident
+from internal.feishu.ws_client import FEISHU_STATUS_REDIS_KEY
 from internal.incidents import (
+    DEFAULT_FEISHU_API_BASE,
+    feishu_bind_code_expires_at,
+    feishu_member_invite_code_expires_at,
     incident_payload,
     is_notification_configured,
+    issue_feishu_bind_code,
+    issue_feishu_member_invite_code,
     notification_config,
     save_notification_config,
     send_test_notification,
@@ -23,20 +31,34 @@ router = APIRouter(prefix="/incidents", tags=["incidents"])
 
 class NotificationConfig(BaseModel):
     enabled: bool
-    channel_type: Literal["webhook", "telegram", "feishu", "wecom"] | None = None
+    channel_type: Literal["webhook", "telegram", "feishu", "feishu_app", "wecom"] | None = None
     webhook_url: str | None = None
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
     telegram_api_base: str | None = None
+    feishu_app_id: str | None = None
+    feishu_app_secret: str | None = None
+    feishu_receive_id: str | None = None
+    feishu_api_base: str | None = None
+    feishu_allowed_open_ids: str | None = None
+    feishu_search_only_open_ids: str | None = None
+    notify_on_playback_error: bool | None = None
+    notify_on_repair_result: bool | None = None
+    notify_on_playback_start: bool | None = None
+    notify_on_system_error: bool | None = None
     notify_on_ingest: bool | None = None
 
 
 class NotificationTestDraft(BaseModel):
-    channel_type: Literal["webhook", "telegram", "feishu", "wecom"] | None = None
+    channel_type: Literal["webhook", "telegram", "feishu", "feishu_app", "wecom"] | None = None
     webhook_url: str | None = None
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
     telegram_api_base: str | None = None
+    feishu_app_id: str | None = None
+    feishu_app_secret: str | None = None
+    feishu_receive_id: str | None = None
+    feishu_api_base: str | None = None
 
 
 class BatchIncidentAction(BaseModel):
@@ -45,7 +67,27 @@ class BatchIncidentAction(BaseModel):
     all_open: bool = False
 
 
-def _public_notification_response(config: dict, last_delivery_at=None) -> dict:
+async def _feishu_bot_runtime_status() -> dict | None:
+    try:
+        redis = await get_redis_client()
+        if redis is None:
+            return None
+        raw = await redis.get(FEISHU_STATUS_REDIS_KEY)
+        if not raw:
+            return None
+        parsed = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _public_notification_response(
+    config: dict,
+    last_delivery_at=None,
+    feishu_bot_status=None,
+    feishu_bind_code_expires_at_val: str | None = None,
+    feishu_member_invite_code_expires_at_val: str | None = None,
+) -> dict:
     return {
         "enabled": bool(config.get("enabled")),
         "channel_type": config.get("channel_type", "webhook"),
@@ -53,7 +95,20 @@ def _public_notification_response(config: dict, last_delivery_at=None) -> dict:
         "telegram_configured": bool(config.get("telegram_bot_token") and config.get("telegram_chat_id")),
         "telegram_chat_id": config.get("telegram_chat_id") or "",
         "telegram_api_base": config.get("telegram_api_base") or "https://api.telegram.org",
-        "notify_on_ingest": bool(config.get("notify_on_ingest")),
+        "feishu_app_configured": bool(config.get("feishu_app_id") and config.get("feishu_app_secret")),
+        "feishu_app_id": config.get("feishu_app_id") or "",
+        "feishu_receive_id": config.get("feishu_receive_id") or "",
+        "feishu_api_base": config.get("feishu_api_base") or DEFAULT_FEISHU_API_BASE,
+        "feishu_allowed_open_ids": config.get("feishu_allowed_open_ids") or "",
+        "feishu_search_only_open_ids": config.get("feishu_search_only_open_ids") or "",
+        "feishu_bot_status": feishu_bot_status,
+        "feishu_bind_code_expires_at": feishu_bind_code_expires_at_val,
+        "feishu_member_invite_code_expires_at": feishu_member_invite_code_expires_at_val,
+        "notify_on_playback_error": bool(config.get("notify_on_playback_error", True)),
+        "notify_on_repair_result": bool(config.get("notify_on_repair_result", True)),
+        "notify_on_playback_start": bool(config.get("notify_on_playback_start", False)),
+        "notify_on_system_error": bool(config.get("notify_on_system_error", True)),
+        "notify_on_ingest": bool(config.get("notify_on_ingest", False)),
         "configured": is_notification_configured(config),
         "configuration_error": bool(config.get("configuration_error")),
         "last_delivery_at": last_delivery_at,
@@ -72,7 +127,19 @@ async def list_incidents(
 ):
     condition = [] if status == "all" else [Incident.status == status]
     if kind:
-        condition.append(Incident.kind == kind)
+        kind_aliases = {
+            "directory": ["directory", "directory_conflict"],
+            "directory_conflict": ["directory", "directory_conflict"],
+            "watchlist_found": ["watchlist_found", "resource_found"],
+            "resource_found": ["watchlist_found", "resource_found"],
+            "task_failure": ["task_failure", "task_failed"],
+            "task_failed": ["task_failure", "task_failed"],
+        }
+        matched_kinds = kind_aliases.get(kind)
+        if matched_kinds:
+            condition.append(Incident.kind.in_(matched_kinds))
+        else:
+            condition.append(Incident.kind == kind)
     if severity:
         condition.append(Incident.severity == severity)
     rows = (await db.execute(select(Incident).where(*condition).order_by(
@@ -122,7 +189,34 @@ async def batch_update_incidents(body: BatchIncidentAction, db: DbSession, admin
 async def get_notifications(db: DbSession, admin: CurrentAdmin):
     config = await notification_config(db)
     last_at = (await db.execute(select(func.max(Incident.notified_at)))).scalar_one()
-    return _public_notification_response(config, last_at)
+    feishu_status = await _feishu_bot_runtime_status() if config.get("channel_type") == "feishu_app" else None
+    bind_exp = await feishu_bind_code_expires_at(db) if config.get("channel_type") == "feishu_app" else None
+    invite_exp = await feishu_member_invite_code_expires_at(db) if config.get("channel_type") == "feishu_app" else None
+    return _public_notification_response(config, last_at, feishu_status, bind_exp, invite_exp)
+
+
+@router.post("/notifications/feishu-bind-code")
+async def create_feishu_bind_code(db: DbSession, admin: CurrentAdmin):
+    issued = await issue_feishu_bind_code(db)
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="notifications.feishu_bind_code_issued",
+        detail={"expires_at": issued["expires_at"]},
+    )
+    return issued
+
+
+@router.post("/notifications/feishu-member-invite-code")
+async def create_feishu_member_invite_code(db: DbSession, admin: CurrentAdmin):
+    issued = await issue_feishu_member_invite_code(db)
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="notifications.feishu_member_invite_code_issued",
+        detail={"expires_at": issued["expires_at"]},
+    )
+    return issued
 
 
 @router.put("/notifications")
@@ -136,6 +230,16 @@ async def configure_notifications(body: NotificationConfig, db: DbSession, admin
             telegram_bot_token=body.telegram_bot_token,
             telegram_chat_id=body.telegram_chat_id,
             telegram_api_base=body.telegram_api_base,
+            feishu_app_id=body.feishu_app_id,
+            feishu_app_secret=body.feishu_app_secret,
+            feishu_receive_id=body.feishu_receive_id,
+            feishu_api_base=body.feishu_api_base,
+            feishu_allowed_open_ids=body.feishu_allowed_open_ids,
+            feishu_search_only_open_ids=body.feishu_search_only_open_ids,
+            notify_on_playback_error=body.notify_on_playback_error,
+            notify_on_repair_result=body.notify_on_repair_result,
+            notify_on_playback_start=body.notify_on_playback_start,
+            notify_on_system_error=body.notify_on_system_error,
             notify_on_ingest=body.notify_on_ingest,
         )
     except ValueError as exc:
@@ -147,10 +251,15 @@ async def configure_notifications(body: NotificationConfig, db: DbSession, admin
         detail={
             "enabled": bool(config.get("enabled")),
             "channel_type": config.get("channel_type"),
-            "notify_on_ingest": bool(config.get("notify_on_ingest")),
+            "notify_on_playback_error": bool(config.get("notify_on_playback_error", True)),
+            "notify_on_repair_result": bool(config.get("notify_on_repair_result", True)),
+            "notify_on_playback_start": bool(config.get("notify_on_playback_start", False)),
+            "notify_on_system_error": bool(config.get("notify_on_system_error", True)),
+            "notify_on_ingest": bool(config.get("notify_on_ingest", False)),
         },
     )
-    return _public_notification_response(config)
+    feishu_status = await _feishu_bot_runtime_status() if config.get("channel_type") == "feishu_app" else None
+    return _public_notification_response(config, feishu_bot_status=feishu_status)
 
 
 @router.post("/notifications/test")

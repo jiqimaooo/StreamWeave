@@ -326,3 +326,58 @@ async def test_incident_acknowledge_and_resolve_stop_pending_delivery(client, au
     assert response.status_code == 200 and response.json()["status"] == "resolved"
     assert (await client.get("/api/v1/incidents", headers=auth_headers)).json()["open_count"] == 0
     assert (await client.post(base + "/retry-notification", headers=auth_headers)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_sync_incidents_resolves_completed_repair_and_matched_catalog_incidents(session):
+    from internal.db.models import PlaybackRepairJob
+    from internal.incidents import incident_payload
+
+    item = MediaItem(media_type=MediaType.tv, title="自愈测试剧")
+    session.add(item)
+    await session.flush()
+    f_done = MediaFile(media_item_id=item.id, filename="e01.mkv", status=ItemStatus.active)
+    f_stop = MediaFile(media_item_id=item.id, filename="e02.mkv", status=ItemStatus.active)
+    session.add_all([f_done, f_stop])
+    await session.flush()
+    now = datetime.now(timezone.utc)
+    session.add_all([
+        PlaybackRepairJob(media_file_id=f_done.id, status="success", next_retry_at=now),
+        PlaybackRepairJob(media_file_id=f_stop.id, status="stopped", next_retry_at=now),
+    ])
+    t_matched = CatalogTarget(source="douban_hot", media_type=MediaType.tv, title="已补齐剧", tmdb_id="1001", status=CatalogTargetStatus.matched)
+    t_pending = CatalogTarget(source="douban_hot", media_type=MediaType.tv, title="待补源剧", tmdb_id="1002", status=CatalogTargetStatus.pending)
+    session.add_all([t_matched, t_pending])
+    await session.flush()
+
+    inc_done = await record_incident(
+        session, kind="playback_repair", dedup_key=f"playback_repair:{f_done.id}",
+        title="播放自动修复等待重试", message="TimeoutError", fingerprint="done-1",
+        context={"media_file_id": f_done.id},
+    )
+    inc_stop = await record_incident(
+        session, kind="playback_repair", dedup_key=f"playback_repair:{f_stop.id}",
+        title="自动修复失败已停止", message="尚未找到可用资源", fingerprint="stop-1",
+        context={"media_file_id": f_stop.id},
+    )
+    inc_cat_ok = await record_incident(
+        session, kind="catalog_failure", dedup_key=f"catalog_failure:{t_matched.id}",
+        title="自动补源等待重试：已补齐剧", message="上游验证暂不可用。ConnectError", fingerprint="cat-1",
+        context={"target_id": t_matched.id},
+    )
+    inc_cat_wait = await record_incident(
+        session, kind="catalog_failure", dedup_key=f"catalog_failure:{t_pending.id}",
+        title="自动补源等待重试：待补源剧", message="上游验证暂不可用。ConnectError", fingerprint="cat-2",
+        context={"target_id": t_pending.id},
+    )
+    await session.flush()
+
+    payload_zh = incident_payload(inc_cat_wait)
+    assert "ConnectError" not in payload_zh["message"]
+    assert "上游验证暂不可用" in payload_zh["message"]
+
+    await sync_incidents(session)
+    assert inc_done.status == "resolved"
+    assert inc_stop.status == "open"
+    assert inc_cat_ok.status == "resolved"
+    assert inc_cat_wait.status == "open"

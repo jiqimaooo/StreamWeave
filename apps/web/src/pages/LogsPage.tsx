@@ -110,7 +110,8 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
       const params = new URLSearchParams({ limit: "100" });
       Object.entries(filters).forEach(([key, value]) => {
         if (!value) return;
-        params.set(key, key.startsWith("date_") ? toLocalIso(value) : value);
+        const formatted = key.startsWith("date_") ? toLocalIso(value) : value;
+        if (formatted) params.set(key, formatted);
       });
       if (pageParam) {
         params.set("cursor_time", pageParam.cursor_time);
@@ -527,5 +528,6 @@ function Level({ level }: { level: string }) {
 }
 
 function toLocalIso(value: string) {
-  return new Date(value).toISOString();
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
 }

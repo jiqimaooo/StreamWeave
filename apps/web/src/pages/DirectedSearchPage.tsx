@@ -42,7 +42,7 @@ type Combination = { result_ids: string[]; source_count: number; coverage_status
 type Application = { id: string; job_id: string; status: "queued" | "running" | "partial" | "failed" | "success" | "cancelled"; can_retry: boolean; can_cancel: boolean; phase: string; phase_label: string; error: string | null; next_retry_at: string | null; result: Record<string, unknown> };
 type Job = { application: Application | null; id: string; title: string; media_type: MediaType | null; year: number | null; mode: "new" | "upgrade"; scope: "item" | "episode"; target_episode_id: string | null; tmdb_id: string | null; status: string; phase: string; completed: number; total: number; error: string | null; metadata_candidates: Array<Record<string, unknown>>; results: Result[]; recommended_combination: Combination | null; created_at: string; updated_at: string; expires_at: string };
 type HistoryJob = Pick<Job, "id" | "title" | "media_type" | "year" | "scope" | "status" | "phase" | "created_at" | "updated_at" | "expires_at" | "application">;
-type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; source_count: number; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; contributed_episodes: number }>; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string; coverage_detail: CoverageDetail; scope: "item" | "episode"; target_episode_id: string | null };
+type Preview = { confirmation_token: string; current: Record<string, unknown> | null; selected: { filename: string; file_size: number | null; specs: Specs }; source_count: number; sources: Array<{ id: string; candidate_title: string; source_channel: string | null; contributed_episodes: number }>; old_resources_replaced: boolean; personal_copy_removed: boolean; emby_refresh: string; coverage_status: string; allow_partial?: boolean; coverage_detail: CoverageDetail; scope: "item" | "episode"; target_episode_id: string | null };
 type CatalogItem = { id: string; title: string; year: number | null; media_type: MediaType };
 type HealthDetail = { status?: string; summary?: string; reasons?: string[] };
 type EpisodeFile = { id: string; filename: string; file_size: number | null; resolution: string | null; codec: string | null; hdr: string | null; health_status: string; health_detail: HealthDetail; health_checked_at: string | null; has_ready_copy: boolean };
@@ -102,7 +102,7 @@ export default function DirectedSearchPage({ embedded = false }: { embedded?: bo
   const [diagnosisFile, setDiagnosisFile] = useState<EpisodeFile | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
-  const [preview, setPreview] = useState<{ jobId: string; data: Preview; resultIds: string[] } | null>(null);
+  const [preview, setPreview] = useState<{ jobId: string; data: Preview; resultIds: string[]; allowPartial: boolean } | null>(null);
   const historyContainerRef = useRef<HTMLDivElement>(null);
   const [submittedApplicationId, setSubmittedApplicationId] = useState<string | null>(null);
   const debouncedTitle = useDebouncedValue(title.trim());
@@ -141,7 +141,21 @@ export default function DirectedSearchPage({ embedded = false }: { embedded?: bo
   const create = useMutation({
     /* 类型与新增/升级都不再由表单指定：类型在确认候选时定型，
        媒体库已有同一 TMDB 条目时后端自动按升级处理 */
-    mutationFn: () => api<Job>("/api/v1/directed-search/jobs", { method: "POST", body: JSON.stringify(scope === "episode" ? { title, scope: "episode", target_episode_id: selectedEpisodeId } : { title, media_type: null, year: year ? Number(year) : null, scope: "item" }) }),
+    mutationFn: () =>
+      api<Job>("/api/v1/directed-search/jobs", {
+        method: "POST",
+        body: JSON.stringify(
+          scope === "episode"
+            ? { title, scope: "episode", target_episode_id: selectedEpisodeId }
+            : {
+                title,
+                media_type: null,
+                year: year ? Number(year) : null,
+                scope: "item",
+                ...(selectedItemId ? { media_item_id: selectedItemId } : {}),
+              },
+        ),
+      }),
     onSuccess: (data) => { setPreview(null); setSubmittedApplicationId(null); setJobId(data.id); client.invalidateQueries({ queryKey: ["directed-search-history"] }); },
     onError: (error) => toast.error("创建搜索失败", (error as Error).message),
   });
@@ -161,15 +175,26 @@ export default function DirectedSearchPage({ embedded = false }: { embedded?: bo
   });
   const probe = useMutation({ mutationFn: (resultId: string) => api(`/api/v1/directed-search/jobs/${jobId}/results/${resultId}/probe`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey: ["directed-search-job", jobId] }), onError: (error) => toast.error("精确探测失败", (error as Error).message) });
   const loadPreview = useMutation({
-    mutationFn: (resultIds: string[]) => {
+    mutationFn: ({ resultIds, allowPartial = false }: { resultIds: string[]; allowPartial?: boolean }) => {
       const targetJobId = jobId!;
-      return api<Preview>(`/api/v1/directed-search/jobs/${targetJobId}/apply-preview`, { method: "POST", body: JSON.stringify({ result_ids: resultIds }) }).then((data) => ({ jobId: targetJobId, data, resultIds }));
+      return api<Preview>(`/api/v1/directed-search/jobs/${targetJobId}/apply-preview`, {
+        method: "POST",
+        body: JSON.stringify({ result_ids: resultIds, allow_partial: allowPartial }),
+      }).then((data) => ({ jobId: targetJobId, data, resultIds, allowPartial: Boolean(allowPartial || data.allow_partial) }));
     },
     onSuccess: (next) => { if (next.jobId === jobId) setPreview(next); },
     onError: (error) => toast.error("读取变更预览失败", (error as Error).message),
   });
   const apply = useMutation({
-    mutationFn: () => api<Application>(`/api/v1/directed-search/jobs/${preview!.jobId}/apply`, { method: "POST", body: JSON.stringify({ result_ids: preview?.resultIds, confirmation_token: preview?.data.confirmation_token }) }),
+    mutationFn: () =>
+      api<Application>(`/api/v1/directed-search/jobs/${preview!.jobId}/apply`, {
+        method: "POST",
+        body: JSON.stringify({
+          result_ids: preview?.resultIds,
+          confirmation_token: preview?.data.confirmation_token,
+          allow_partial: Boolean(preview?.allowPartial),
+        }),
+      }),
     onMutate: () => toast.show({ id: "ds-apply", tone: "loading", title: "正在提交应用任务", detail: "正在保存已确认的资源选择。" }),
     onSuccess: (data) => {
       setPreview(null);
@@ -211,7 +236,14 @@ export default function DirectedSearchPage({ embedded = false }: { embedded?: bo
     addWatch.reset();
     setPreview(null);
     setSubmittedApplicationId(null);
-  }, [jobId]);
+    toast.dismiss("ds-apply");
+  }, [jobId, toast]);
+
+  useEffect(() => {
+    return () => {
+      toast.dismiss("ds-apply");
+    };
+  }, [toast]);
 
   useEffect(() => {
     const current = job.data?.application;
@@ -529,7 +561,7 @@ export default function DirectedSearchPage({ embedded = false }: { embedded?: bo
                     单个分享都有缺集，但组合 {job.data.recommended_combination.source_count} 个分享后可覆盖 {coverageLabel(job.data.recommended_combination.coverage_detail)}。
                   </p>
                 </div>
-                <Button size="sm" disabled={loadPreview.isPending || applicationPending || !["success", "partial"].includes(job.data.status)} loading={loadPreview.isPending} onClick={() => loadPreview.mutate(job.data!.recommended_combination!.result_ids)}>
+                <Button size="sm" disabled={loadPreview.isPending || applicationPending || !["success", "partial"].includes(job.data.status)} loading={loadPreview.isPending} onClick={() => loadPreview.mutate({ resultIds: job.data!.recommended_combination!.result_ids })}>
                   查看组合变更
                 </Button>
               </div>
@@ -660,14 +692,35 @@ export default function DirectedSearchPage({ embedded = false }: { embedded?: bo
                       {!probing && <SparkleIcon className="size-3.5" />}
                       {probing ? "探测中…" : "精确探测"}
                     </Button>
-                    <Button
-                      size="sm"
-                      onClick={() => loadPreview.mutate([row.id])}
-                      disabled={loadPreview.isPending || applicationPending || !["success", "partial"].includes(job.data!.status) || row.status !== "verified" || row.coverage_status !== "complete"}
-                      loading={loadPreview.isPending && loadPreview.variables?.length === 1 && loadPreview.variables[0] === row.id}
-                    >
-                      {row.coverage_status === "complete" ? "查看变更" : "需组合补齐"}
-                    </Button>
+                    {(() => {
+                      const isComplete = row.status === "verified" && row.coverage_status === "complete";
+                      const canPartial =
+                        !isComplete &&
+                        job.data!.scope === "item" &&
+                        (job.data!.media_type === "tv" || job.data!.media_type === "anime") &&
+                        row.status !== "invalid" &&
+                        Object.keys(row.episode_map).length > 0;
+                      const isRowLoading =
+                        loadPreview.isPending &&
+                        loadPreview.variables?.resultIds.length === 1 &&
+                        loadPreview.variables.resultIds[0] === row.id;
+                      return (
+                        <Button
+                          size="sm"
+                          variant={isComplete ? "primary" : "secondary"}
+                          onClick={() => loadPreview.mutate({ resultIds: [row.id], allowPartial: canPartial })}
+                          disabled={
+                            loadPreview.isPending ||
+                            applicationPending ||
+                            !["success", "partial"].includes(job.data!.status) ||
+                            (!isComplete && !canPartial)
+                          }
+                          loading={isRowLoading}
+                        >
+                          {isComplete ? "查看变更" : canPartial ? "缺集先入库" : "不可入库"}
+                        </Button>
+                      );
+                    })()}
                   </div>
                 </article>
                 );
@@ -719,12 +772,24 @@ export default function DirectedSearchPage({ embedded = false }: { embedded?: bo
             <div className="flex justify-end gap-2">
               <Button variant="secondary" disabled={apply.isPending} onClick={() => setPreview(null)}>取消</Button>
               <Button onClick={() => apply.mutate()} disabled={apply.isPending} loading={apply.isPending}>
-                {apply.isPending ? "正在应用…" : "确认应用"}
+                {apply.isPending ? "正在应用…" : preview.allowPartial ? "确认缺集入库" : "确认应用"}
               </Button>
             </div>
           }
         >
           <div className="space-y-3">
+            {preview.allowPartial && (
+              <Alert tone="warning" title="缺集先入库提醒">
+                当前候选已覆盖 {coverageLabel(preview.data.coverage_detail)}
+                {preview.data.coverage_detail.missing_total
+                  ? `，尚缺 ${preview.data.coverage_detail.missing_total} 集`
+                  : ""}
+                {preview.data.coverage_detail.missing_ranges?.length
+                  ? `（${preview.data.coverage_detail.missing_ranges.slice(0, 6).join("、")}）`
+                  : ""}
+                。确认后将先上架已有集数供播放，并自动登记后台补库追踪后续补齐。
+              </Alert>
+            )}
             <div className="rounded-card border border-line bg-fill/70 p-3.5">
               <div className="text-2xs font-medium uppercase tracking-eyebrow text-ink-faint">{preview.data.scope === "episode" ? "当前单集资源" : "当前主资源"}</div>
               <div className="mt-1.5 break-all text-sm text-ink-soft">

@@ -6,9 +6,19 @@ from typing import Any
 
 
 _DEGRADED_CUT_RE = re.compile(
-    r"有删减|删减版|阉割版|枪版|抢先版|(?<![a-z0-9])(?:cam|ts|tc)(?![a-z0-9])",
+    r"有删减|删减版|阉割版|枪版|抢先版|"
+    r"(?<![a-z0-9])(?:hdcam|camrip|cam|hdts|telesync|ts|hdtc|telecine)(?![a-z0-9])",
     re.I,
 )
+_DEGRADED_TC_RE = re.compile(
+    r"(?<![a-z0-9])tc(?![a-z0-9])",
+    re.I,
+)
+_TC_SUBTITLE_SAFE_RE = re.compile(
+    r"(?:(?:chs|cht|sc|gb|big5|简|繁)\s*[&+/_.\-\s]*\s*tc|tc\s*(?:中字|字幕|繁|双语|简))",
+    re.I,
+)
+_VIDEO_EXT_SUFFIX_RE = re.compile(r"\.(?:ts|m2ts|mts|mkv|mp4|avi|mov|wmv|flv|webm|iso)$", re.I)
 _FAKE_4K_RESTORE_RE = re.compile(r"4k\s*(?:修复|重制|精修|蓝光修复)", re.I)
 
 
@@ -108,12 +118,18 @@ def parse_specs(
             is_m2ts=False,
         )
     if source is None and ctx_lower and not has_reencode_marker:
-        # Guard against clickbait posts labeling a small 1.5GB rip as REMUX/原盘:
-        # only inherit disc-original tags from post context when size is unknown
-        # or plausibly disc-sized (>= 12 GiB) and resolution is not explicitly low.
+        # Guard against clickbait posts labeling a small 1.5GB rip as REMUX/原盘,
+        # and prevent unlabeled 1080p files (~12-20GB) from inheriting 4K REMUX
+        # from a post title when file-level resolution is missing.
+        ctx_is_4k = _resolution(ctx_lower) in {"2160p / 4K", "4320p / 8K"}
+        min_disc_bytes = (
+            25 * 1024**3
+            if (ctx_is_4k and not (name_res or parent_res))
+            else 12 * 1024**3
+        )
         allow_ctx_disc = (
             resolution not in {"720p", "480p"}
-            and (size is None or int(size) <= 0 or int(size) >= 12 * 1024**3)
+            and (size is None or int(size) <= 0 or int(size) >= min_disc_bytes)
         )
         source = _detect_source(ctx_lower, allow_disc=allow_ctx_disc, is_m2ts=False)
     source = source or "未知"
@@ -168,7 +184,10 @@ def is_uhd_original(video: dict[str, Any]) -> bool:
 def is_degraded_release(filename: str, size: int | None = None) -> bool:
     """Detect cut/censored/cam or low-bitrate AI-interpolated variants that should not replace normal masters."""
     text = filename or ""
-    if _DEGRADED_CUT_RE.search(text):
+    stem_text = _VIDEO_EXT_SUFFIX_RE.sub("", text)
+    if _DEGRADED_CUT_RE.search(stem_text):
+        return True
+    if _DEGRADED_TC_RE.search(stem_text) and not _TC_SUBTITLE_SAFE_RE.search(stem_text):
         return True
     # Avoid replacing BluRay/REMUX with small 120fps AI-interpolated mp4 encodes
     if (

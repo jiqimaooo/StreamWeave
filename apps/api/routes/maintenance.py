@@ -108,6 +108,8 @@ async def repair_resource_match_audit(
 ):
     if payload.confirm is not True:
         raise HTTPException(status_code=422, detail="执行修复前必须明确确认")
+    if payload.finding_ids is not None and not payload.finding_ids:
+        raise HTTPException(status_code=422, detail="请选择至少一条审计条目")
     state = await _state(db)
     report = _report(state)
     findings = report.get("findings") if report else None
@@ -115,9 +117,12 @@ async def repair_resource_match_audit(
         raise HTTPException(status_code=409, detail="没有可修复的审计结果，请先运行扫描")
     if state.status in {"queued", "running"}:
         raise HTTPException(status_code=409, detail="审计正在运行")
-    requested = payload.finding_ids or [
-        str(row.get("id")) for row in findings if isinstance(row, dict) and row.get("id")
-    ]
+    if payload.finding_ids is not None:
+        requested = list(dict.fromkeys(str(item).strip() for item in payload.finding_ids if str(item).strip()))
+    else:
+        requested = [
+            str(row.get("id")) for row in findings if isinstance(row, dict) and row.get("id")
+        ]
     if not requested:
         raise HTTPException(status_code=409, detail="没有可修复的审计条目")
     state.last_error = None

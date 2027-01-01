@@ -257,7 +257,6 @@ async def op_tmdb_sync(*, trigger_supplement: bool = True, publish: bool = True)
                     "STRM/豆瓣热门电影",
                     "STRM/豆瓣热门剧集",
                     "STRM/豆瓣热门综艺",
-                    "STRM/豆瓣电影Top250",
                 ]
             )
     if trigger_supplement and (
@@ -374,7 +373,7 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
     settings = await _settings()
     factory = get_session_factory()
     async with factory() as channel_session:
-        channels = await enabled_search_channels(channel_session)
+        channels = await enabled_search_channels(channel_session, media_only=True)
     search_client = IndependentSearchClient(settings, channels=channels)
     tmdb = TMDBClient(settings)
     adapter = get_quark_adapter(settings)
@@ -529,20 +528,22 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
         try:
             from internal.incidents import send_ingest_summary_notification
             async with factory() as notify_session:
-                titles = list(
-                    (
-                        await notify_session.execute(
-                            select(MediaItem.title)
-                            .where(MediaItem.id.in_(list(affected_item_ids)[:20]))
-                            .order_by(MediaItem.title)
-                        )
-                    ).scalars()
-                )
+                item_rows = (
+                    await notify_session.execute(
+                        select(MediaItem.id, MediaItem.title, MediaItem.poster_path)
+                        .where(MediaItem.id.in_(list(affected_item_ids)[:20]))
+                        .order_by(MediaItem.title)
+                    )
+                ).all()
+                titles = [str(r[1]) for r in item_rows if r[1]]
+                poster_row = next((r for r in item_rows if r[2]), item_rows[0] if item_rows else None)
                 await send_ingest_summary_notification(
                     notify_session,
-                    titles=[str(t) for t in titles if t],
+                    titles=titles,
                     total_new=matched,
                     source_label="资源自动补库",
+                    poster_item_id=str(poster_row[0]) if poster_row else None,
+                    poster_path=str(poster_row[2]) if poster_row and poster_row[2] else None,
                 )
         except Exception:  # noqa: BLE001
             logger.debug("Best-effort ingest summary notification skipped", exc_info=True)
@@ -825,6 +826,62 @@ async def sync_featured_library_order() -> None:
     )
 
 
+async def sync_ordered_emby_collections() -> None:
+    """Keep managed ordered Emby collections (curated Douban charts & Douban Wish) synced with Redis."""
+    from internal.discovery.douban_collections import (
+        reconcile_all_douban_collections,
+    )
+    from internal.discovery.douban_wish import reconcile_douban_wish_emby_collection
+    from internal.emby.collection_order import load_all_collection_orders
+
+    settings = await _settings()
+    emby = EmbyClient(settings)
+    if not emby.enabled:
+        return
+    factory = get_session_factory()
+    try:
+        async with factory() as session:
+            summary = await reconcile_all_douban_collections(
+                session,
+                settings,
+                emby=emby,
+                refresh_source=False,
+            )
+            await session.commit()
+        if summary.get("ok"):
+            logger.info(
+                "Douban curated Emby collections synced enabled=%s synced=%s removed=%s root_order=%s",
+                summary.get("enabled_count"),
+                summary.get("synced"),
+                summary.get("removed"),
+                summary.get("root_order_published"),
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("Douban curated Emby collections maintenance skipped", exc_info=True)
+
+    # Self-heal Douban Wish proxy ordering in Redis if Redis restarted.
+    if str(settings.douban_user_id or "").strip():
+        try:
+            existing_rules = await load_all_collection_orders()
+            has_wish_rule = any(
+                rule.kind == "douban_wish" for rule in existing_rules.values()
+            )
+            if not has_wish_rule:
+                from internal.catalog.coordination import catalog_transaction
+
+                async with factory() as session:
+                    async with catalog_transaction(session):
+                        await reconcile_douban_wish_emby_collection(
+                            session,
+                            settings,
+                            emby=emby,
+                            only_if_dirty=False,
+                            notify_new_ready=False,
+                        )
+        except Exception:  # noqa: BLE001
+            logger.warning("Douban wish Redis order self-heal skipped", exc_info=True)
+
+
 async def op_quark_cache_cleanup() -> dict:
     settings = await _settings()
     adapter = get_quark_adapter(settings)
@@ -1055,7 +1112,7 @@ async def op_maintenance_repair(
             active_repair = select(PlaybackRepairJob.id).join(
                 MediaFile, MediaFile.id == PlaybackRepairJob.media_file_id,
             ).where(MediaFile.media_item_id == CatalogTarget.matched_media_item_id,
-                    PlaybackRepairJob.status.notin_(["success", "failed"])).exists()
+                    PlaybackRepairJob.status.notin_(["success", "failed", "cancelled", "stopped"])).exists()
             return set((await session.scalars(select(CatalogTarget.id).where(
                 CatalogTarget.matched_media_item_id.is_not(None),
                 CatalogTarget.status.in_([CatalogTargetStatus.pending, CatalogTargetStatus.not_found]),
@@ -1101,7 +1158,7 @@ async def op_maintenance_repair(
 
 async def op_catalog_update() -> dict:
     from internal.library_maintenance import run_catalog_update
-    return await run_catalog_update(await _settings(),
+    result = await run_catalog_update(await _settings(),
         synchronize=lambda: op_tmdb_sync(trigger_supplement=False, publish=False),
         prefetch=op_search_index,
         supplement=lambda: run_catalog_supplement(
@@ -1112,6 +1169,22 @@ async def op_catalog_update() -> dict:
             max_batches=8,
             max_duration_seconds=2400.0,
         ))
+    try:
+        from internal.discovery.douban_collections import (
+            reconcile_all_douban_collections,
+        )
+
+        settings = await _settings()
+        async with get_session_factory()() as session:
+            await reconcile_all_douban_collections(
+                session,
+                settings,
+                refresh_source=True,
+            )
+            await session.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("Post-catalog-update Douban collections sync skipped", exc_info=True)
+    return result
 
 
 async def op_quality_upgrade() -> dict:
@@ -1194,10 +1267,16 @@ async def op_quality_upgrade() -> dict:
                     f"{row['title']}（{row['to_spec']}）"
                     for row in report.recent_upgrades[:8]
                 ]
+                first_upgrade_id = next(
+                    (str(row.get("media_item_id") or "") for row in report.recent_upgrades if row.get("media_item_id")),
+                    None,
+                )
                 await send_ingest_summary_notification(
                     session,
                     titles=titles,
                     total_new=report.upgraded_items,
+                    source_label="画质自动洗版",
+                    poster_item_id=first_upgrade_id or None,
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -1221,9 +1300,72 @@ async def op_quality_upgrade() -> dict:
     }
 
 
+async def op_douban_wish_sync() -> dict:
+    from internal.catalog.coordination import catalog_transaction
+    from internal.discovery.douban_wish import sync_douban_wish
+
+    settings = await _settings()
+    factory = get_session_factory()
+
+    async def _report(phase: str, completed: int, total: int) -> None:
+        async with factory() as progress_session:
+            await update_task_progress(
+                progress_session,
+                "douban_wish_sync",
+                status="running" if current_task_owner.get() else None,
+                phase=phase,
+                completed=completed,
+                total=total,
+            )
+            await progress_session.commit()
+
+    async with factory() as session:
+        async with catalog_transaction(session):
+            report = await sync_douban_wish(
+                session,
+                settings,
+                progress_callback=_report,
+            )
+            state = await session.get(TaskState, "douban_wish_sync")
+            if state is not None and not report.skipped:
+                state.result_detail = json.dumps(
+                    report.to_summary_dict(),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+        await session.commit()
+
+    if report.skipped:
+        return {
+            "status": "skipped",
+            "skipped": True,
+            "completed": 0,
+            "total": 0,
+            "success": 0,
+            "failed": 0,
+            "phase": report.phase,
+        }
+    has_errors = bool(report.errors)
+    status = (
+        "partial"
+        if has_errors and (report.fetched > 0 or report.active_total > 0)
+        else ("failed" if has_errors else "success")
+    )
+    return {
+        **report.to_summary_dict(),
+        "status": status,
+        "completed": report.fetched,
+        "total": report.fetched,
+        "success": report.in_emby_collection + report.subscribed_new,
+        "failed": len(report.errors),
+        "phase": report.phase,
+    }
+
+
 OPERATIONS: dict[str, Operation] = {
     "catalog_supplement": op_supplement,
     "tmdb_sync": op_catalog_update,
+    "douban_wish_sync": op_douban_wish_sync,
     "quality_upgrade": op_quality_upgrade,
     "quark_cache_cleanup": op_quark_cache_cleanup,
     "resource_availability": op_library_maintenance,
@@ -1651,26 +1793,116 @@ async def heartbeat_loop() -> None:
 
 async def watchlist_maintenance_loop() -> None:
     from internal.watchlist import sync_watchlist
+    from internal.discovery.douban_wish import reconcile_douban_wish_emby_collection
     from internal.catalog.coordination import catalog_transaction
     factory = get_session_factory()
     while True:
         async with factory() as session:
             async with catalog_transaction(session):
                 await sync_watchlist(session)
+        try:
+            settings = await _settings()
+            if str(settings.douban_user_id or "").strip():
+                async with factory() as session:
+                    async with catalog_transaction(session):
+                        await reconcile_douban_wish_emby_collection(
+                            session,
+                            settings,
+                            only_if_dirty=True,
+                            notify_new_ready=True,
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Douban wish Emby collection reconcile pass failed", exc_info=True)
         await asyncio.sleep(60)
+
+
+async def playback_activity_loop() -> None:
+    """Watch active Emby playback sessions and push start notifications when opted in."""
+    from internal.common.leases import LeaseLost, RedisLease
+    from internal.common.redis import get_redis_client
+    from internal.emby.playback_monitor import PlaybackSessionMonitor
+
+    factory = get_session_factory()
+    monitor = PlaybackSessionMonitor()
+    while True:
+        redis = await get_redis_client()
+        lease = RedisLease(
+            redis,
+            "emby:playback_monitor:leader",
+            ttl=45,
+            allow_local=base_settings.app_env in {"test", "development"},
+        )
+        if not await lease.acquire():
+            monitor.reset()
+            await asyncio.sleep(5)
+            continue
+        try:
+            async with lease.keepalive():
+                while True:
+                    await lease.assert_owned()
+                    try:
+                        settings = await _settings()
+                        async with factory() as session:
+                            await monitor.poll_once(session, settings)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning("Emby playback monitor poll failed", exc_info=True)
+                    await asyncio.sleep(5)
+        except LeaseLost:
+            monitor.reset()
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            try:
+                await lease.release()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _deliver_notifications_unlocked(session, **kwargs):
+    import inspect
+    from internal.incidents import deliver_notifications
+
+    params = inspect.signature(deliver_notifications).parameters
+    call_kwargs = {k: v for k, v in kwargs.items() if k in params}
+    if "release_locks" in params:
+        call_kwargs["release_locks"] = True
+    return await deliver_notifications(session, **call_kwargs)
+
+
+async def notification_delivery_loop() -> None:
+    """Fast-path incident notification delivery so playback alerts arrive within seconds."""
+    factory = get_session_factory()
+    while True:
+        try:
+            async with factory() as session:
+                res = await _deliver_notifications_unlocked(session, limit=5)
+                await session.commit()
+            if isinstance(res, dict) and res.get("sent", 0) > 0:
+                await asyncio.sleep(0.5)
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("notification delivery pass failed")
+        await asyncio.sleep(3)
 
 
 async def workflow_maintenance_loop() -> None:
     # Catalog work can take minutes; collecting and delivering incidents must not
     # wait for the watchlist's catalog write lock.
-    from internal.incidents import sync_incidents, deliver_notifications
+    from internal.incidents import sync_incidents
     factory = get_session_factory()
     while True:
         async with factory() as session:
             await sync_incidents(session)
             await session.commit()
         async with factory() as session:
-            await deliver_notifications(session)
+            await _deliver_notifications_unlocked(session)
             await session.commit()
         from internal.library_maintenance import continue_library_cleanup
         spawn_background(continue_library_cleanup(
@@ -1740,6 +1972,111 @@ async def playback_repair_loop() -> None:
         await asyncio.sleep(2)
 
 
+async def feishu_bot_loop() -> None:
+    """Maintain Feishu WebSocket long connection whenever feishu_app is enabled."""
+    from contextlib import suppress
+    from internal.common.leases import RedisLease
+    from internal.common.redis import get_redis_client
+    from internal.feishu.bot import FeishuBotDispatcher
+    from internal.feishu.ws_client import FEISHU_STATUS_REDIS_KEY, FeishuWSClient
+    from internal.incidents import is_feishu_bot_configured, notification_config
+
+    dispatcher = FeishuBotDispatcher()
+    backoff = 10
+
+    while True:
+        async with get_session_factory()() as session:
+            cfg = await notification_config(session)
+        if not is_feishu_bot_configured(cfg):
+            backoff = 10
+            await asyncio.sleep(15)
+            continue
+
+        redis = await get_redis_client()
+        settings = await _settings()
+        lease = RedisLease(
+            redis,
+            "feishu:bot:leader",
+            ttl=60,
+            allow_local=settings.app_env in {"test", "development"},
+        )
+        if not await lease.acquire():
+            await asyncio.sleep(15)
+            continue
+
+        fp = (
+            cfg.get("feishu_app_id"),
+            cfg.get("feishu_app_secret"),
+            cfg.get("feishu_api_base"),
+        )
+        ws_client = FeishuWSClient(
+            cfg.get("feishu_app_id") or "",
+            cfg.get("feishu_app_secret") or "",
+            dispatcher.handle_ws_event,
+            api_base=cfg.get("feishu_api_base") or "https://open.feishu.cn",
+            redis=redis,
+        )
+        stop_event = asyncio.Event()
+
+        async def _watch_config() -> None:
+            while not stop_event.is_set():
+                await asyncio.sleep(15)
+                try:
+                    async with get_session_factory()() as check_db:
+                        latest = await notification_config(check_db)
+                    latest_fp = (
+                        latest.get("feishu_app_id"),
+                        latest.get("feishu_app_secret"),
+                        latest.get("feishu_api_base"),
+                    )
+                    if not is_feishu_bot_configured(latest) or latest_fp != fp:
+                        logger.info("Feishu bot config changed; cycling WebSocket connection")
+                        stop_event.set()
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+
+        watcher = asyncio.create_task(_watch_config())
+        sleep_after_release = 0
+        try:
+            async with lease.keepalive():
+                await ws_client.run_once(stop_event)
+            backoff = 10
+        except asyncio.CancelledError:
+            stop_event.set()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            err_msg = str(exc)[:300]
+            logger.warning("Feishu WS connection ended (retry in %ss): %s", backoff, err_msg)
+            if redis is not None:
+                with suppress(Exception):
+                    await redis.set(
+                        FEISHU_STATUS_REDIS_KEY,
+                        json.dumps(
+                            {
+                                "connected": False,
+                                "app_id": cfg.get("feishu_app_id") or "",
+                                "last_error": err_msg,
+                                "updated_at": int(datetime.now(timezone.utc).timestamp()),
+                            },
+                            ensure_ascii=False,
+                        ),
+                        ex=180,
+                    )
+            if not stop_event.is_set():
+                sleep_after_release = backoff
+                backoff = min(60, backoff * 2)
+        finally:
+            stop_event.set()
+            watcher.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await watcher
+            with suppress(Exception):
+                await lease.release()
+        if sleep_after_release > 0:
+            await asyncio.sleep(sleep_after_release)
+
+
 async def supervise_loop(name: str, operation: Callable[[], Awaitable[None]]) -> None:
     """Restart failed pollers so one transient database error cannot disable work."""
     while True:
@@ -1805,8 +2142,11 @@ async def main() -> None:
     scheduler = AsyncIOScheduler(timezone=TASK_TIMEZONE)
     scheduler.add_job(run_maintenance, "interval", args=[sync_featured_library_order], minutes=5,
                       id="featured_library_order", max_instances=1, coalesce=True)
+    scheduler.add_job(run_maintenance, "interval", args=[sync_ordered_emby_collections], minutes=30,
+                      id="ordered_emby_collections", max_instances=1, coalesce=True)
     scheduler.add_job(run_maintenance, "interval", args=[cleanup], hours=6, id="cleanup")
     scheduler.start()
+    spawn_background(sync_ordered_emby_collections())
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     signals = []
@@ -1825,6 +2165,9 @@ async def main() -> None:
         asyncio.create_task(supervise_loop("directed-search", directed_search_loop)),
         asyncio.create_task(supervise_loop("directed-application", directed_application_loop)),
         asyncio.create_task(supervise_loop("playback-repair", playback_repair_loop)),
+        asyncio.create_task(supervise_loop("notification-delivery", notification_delivery_loop)),
+        asyncio.create_task(supervise_loop("playback-activity", playback_activity_loop)),
+        asyncio.create_task(supervise_loop("feishu-bot", feishu_bot_loop)),
     ]
     logger.info("StreamWeave worker started")
     try:

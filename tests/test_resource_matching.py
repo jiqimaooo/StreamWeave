@@ -208,3 +208,53 @@ def test_series_checks_later_season_year_without_rejecting_premiere_year():
         candidate_context="Example Show", video=_video("Example.Show.2023.S02E01.mp4"), season=2)
     assert not series_video_matches(details, fallback_title="Example Show", fallback_year=2020,
         candidate_context="Example Show 2020", video=_video("Example.Show.2016.S02E01.mp4"), season=2)
+
+
+def test_multiseason_collection_latest_year_keeps_earlier_seasons_and_rejects_different_remake():
+    from internal.catalog.quark_expand import episode_numbers
+    from internal.discovery.resource_matching import is_companion_video_path, series_video_matches
+
+    details = {
+        "name": "武动乾坤",
+        "first_air_date": "2019-01-27",
+        "seasons": [
+            {"season_number": 1, "air_date": "2019-01-27"},
+            {"season_number": 2, "air_date": "2020-07-12"},
+            {"season_number": 6, "air_date": "2025-11-20"},
+            {"season_number": 7, "air_date": "2026-11-29"},
+        ],
+    }
+    post_title = "名称： 武动乾坤 第七季 (2026) 4K SDR 更07集，附前6季"
+    for season, rel in [
+        (1, "W 倵动.墘堒/第1~6季/第1季/01.mkv"),
+        (2, "W 倵动.墘堒/第1~6季/第2季/05.mkv"),
+        (6, "W 倵动.墘堒/第1~6季/第6季/12.mkv"),
+        (7, "W 倵动.墘堒/第7季 (在更)/07.mkv"),
+    ]:
+        parsed_s, _ = episode_numbers(rel, 0)
+        assert parsed_s == season
+        assert series_video_matches(
+            details,
+            fallback_title="武动乾坤",
+            fallback_year=2019,
+            candidate_context=post_title,
+            video=_video(rel.rsplit("/", 1)[-1], rel),
+            season=season,
+        )
+
+    # A 2018 live-action drama post must still be rejected for the 2019-2026 anime.
+    assert not series_video_matches(
+        details,
+        fallback_title="武动乾坤",
+        fallback_year=2019,
+        candidate_context="武动乾坤 2018 杨洋 全60集",
+        video=_video("01.mkv", "武动乾坤/01.mkv"),
+        season=1,
+    )
+
+    # Companion compilation folder "合集篇" under "第1~6季" must be skipped, and
+    # "第1~6季" range folder must not be misread as Season 6.
+    comp_path = "W 倵动.墘堒/第1~6季/合集篇/01.mkv"
+    assert is_companion_video_path("01.mkv", comp_path) is True
+    assert episode_numbers(comp_path, 0) == (1, 1)
+

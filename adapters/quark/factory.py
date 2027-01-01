@@ -24,7 +24,11 @@ def _retire(adapter: QuarkTransferAdapter | None) -> None:
         return
     if hasattr(adapter, "retire"):
         adapter.retire()
-    task = asyncio.get_running_loop().create_task(adapter.aclose())
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(adapter.aclose())
     _closing_tasks.add(task)
     task.add_done_callback(_closed)
 

@@ -200,6 +200,14 @@ export function ExternalLinkIcon(props: IconProps) {
   );
 }
 
+export function BookmarkIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M6.5 4.5A1.5 1.5 0 0 1 8 3h8a1.5 1.5 0 0 1 1.5 1.5V20l-5.5-3.4L6.5 20V4.5Z" />
+    </Icon>
+  );
+}
+
 export function EyeIcon({ off = false, ...props }: IconProps & { off?: boolean }) {
   return (
     <Icon {...props}>

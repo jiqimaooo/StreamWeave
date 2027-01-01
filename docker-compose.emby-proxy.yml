@@ -28,6 +28,7 @@ services:
     environment:
       EMBY_UPSTREAM_URL: "${EMBY_UPSTREAM_URL:-http://emby:8096}"
       EMBY_PROXY_LOG_DEDUP: "${EMBY_PROXY_LOG_DEDUP:-true}"
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
     ports:
       - "${EMBY_PROXY_PORT:-8096}:8096/tcp"
     healthcheck:

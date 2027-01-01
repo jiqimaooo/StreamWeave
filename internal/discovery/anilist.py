@@ -7,7 +7,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -794,18 +794,50 @@ async def sync_anime_targets(
             target.title = str(matched["title"])
             target.year = matched.get("year") or target.year
             if item_id:
-                target.status = CatalogTargetStatus.matched
+                existing_meta = {}
+                existing_item = await session.get(MediaItem, item_id)
+                if existing_item is not None:
+                    try:
+                        parsed_meta = json.loads(existing_item.extra_meta or "{}")
+                        if isinstance(parsed_meta, dict):
+                            existing_meta = parsed_meta
+                    except (TypeError, ValueError):
+                        existing_meta = {}
+                series_complete = existing_meta.get("series_complete")
+                is_incomplete_or_ongoing = (
+                    series_complete is False
+                    or (
+                        collection == ANILIST_SEASONAL_COLLECTION
+                        and str(existing_meta.get("tmdb_status") or "").lower() not in {"ended", "canceled"}
+                    )
+                )
                 target.matched_media_item_id = item_id
-                target.next_search_at = None
-                result.already_matched += 1
+                if is_incomplete_or_ongoing and target.status != CatalogTargetStatus.skipped:
+                    now_utc = datetime.now(timezone.utc)
+                    target.status = CatalogTargetStatus.pending
+                    if target.next_search_at is None or target.next_search_at.replace(tzinfo=timezone.utc) <= now_utc:
+                        target.next_search_at = now_utc
+                else:
+                    target.status = CatalogTargetStatus.matched
+                    target.next_search_at = None
+                    result.already_matched += 1
             elif target.status not in {CatalogTargetStatus.matched, CatalogTargetStatus.skipped}:
-                target.status = CatalogTargetStatus.pending
-                target.next_search_at = None
+                now_utc = datetime.now(timezone.utc)
+                next_at = target.next_search_at
+                if next_at is not None and next_at.tzinfo is None:
+                    next_at = next_at.replace(tzinfo=timezone.utc)
+                if not (
+                    target.status == CatalogTargetStatus.not_found
+                    and next_at is not None
+                    and next_at > now_utc
+                ):
+                    target.status = CatalogTargetStatus.pending
+                    target.next_search_at = None
             result.reprioritized += 1
         _set_collection_rank(target, collection, rank)
         if item_id:
             item = await session.get(MediaItem, item_id)
-            if item is not None:
+            if item is not None and item.media_type == MediaType.anime:
                 try:
                     metadata = json.loads(item.extra_meta or "{}")
                 except (TypeError, ValueError):

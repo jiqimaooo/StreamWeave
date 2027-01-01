@@ -63,9 +63,9 @@ const kindFilterOptions = [
   { value: "playback_health", label: "播放健康" },
   { value: "playback_repair", label: "播放修复" },
   { value: "catalog_failure", label: "补库停止" },
-  { value: "directory_conflict", label: "目录冲突" },
+  { value: "directory", label: "目录冲突" },
   { value: "publication_failed", label: "目录发布" },
-  { value: "resource_found", label: "资源已找到" },
+  { value: "watchlist_found", label: "资源已找到" },
 ];
 
 export default function IncidentsPage({ embedded = false }: { embedded?: boolean } = {}) {

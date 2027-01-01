@@ -8,6 +8,7 @@ catalog, STRM and Emby layers.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import re
 import time
 from contextlib import asynccontextmanager
@@ -44,6 +45,50 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         "AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 "
         "Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36"
     )
+    # Auxiliary folders that never hold main movie/episode video files.
+    # Skipping them during share traversal avoids wasting 10+ API calls on
+    # BDMV metadata folders, subtitle packs, extras, or bundled ebooks.
+    _SKIP_SHARE_DIRS: frozenset[str] = frozenset(
+        {
+            "backup",
+            "clipinf",
+            "jar",
+            "meta",
+            "playlist",
+            "auxdata",
+            "bdjo",
+            "certificate",
+            "audio_ts",
+            "__macosx",
+            "subs",
+            "subtitles",
+            "subtitle",
+            "srt",
+            "ass",
+            "sample",
+            "samples",
+            "proof",
+            "covers",
+            "scans",
+            "artwork",
+            "extras",
+            "specials",
+            "bonus",
+            "featurettes",
+            "trailers",
+            "花絮",
+            "预告",
+            "预告片",
+            "彩蛋",
+            "字幕",
+            "外挂字幕",
+            "电子书",
+            "原著",
+            "原声",
+            "ost",
+        }
+    )
+    _DEFAULT_BOUNDED_MAX_REQUESTS = 24
 
     def __init__(
         self,
@@ -66,6 +111,7 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         self._session_cookies: dict[str, str] = {}
         self._download_cache: dict[str, tuple[float, dict[str, Any], str]] = {}
         self._download_locks: dict[str, asyncio.Lock] = {}
+        self._fresh_auth_lock = asyncio.Lock()
         self._force_fresh_download: bool = False
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -172,16 +218,23 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             if name:
                 self._session_cookies[str(name).strip()] = str(value).strip()
 
-    def invalidate_download_session(self, file_id: str | None = None) -> None:
-        """Drop short-lived /file/download cache and force a fresh __puus handshake."""
+    def invalidate_download_session(
+        self,
+        file_id: str | None = None,
+        *,
+        reset_auth: bool = False,
+    ) -> None:
+        """Drop short-lived /file/download cache; only clear shared session cookies on global auth reset."""
         if file_id is None:
             self._download_cache.clear()
+            reset_auth = True
         else:
             self._download_cache.pop(file_id, None)
-        self._session_cookies.clear()
-        if self._shared_client is not None:
-            self._shared_client.cookies.clear()
-        self._force_fresh_download = True
+        if reset_auth:
+            self._session_cookies.clear()
+            if self._shared_client is not None:
+                self._shared_client.cookies.clear()
+            self._force_fresh_download = True
 
     def _download_lock(self, file_id: str) -> asyncio.Lock:
         lock = self._download_locks.get(file_id)
@@ -196,8 +249,10 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
 
     async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
         from adapters.quark.share_guard import (
+            QuarkSharePermanentError,
             QuarkShareThrottled,
             QuarkShareUnavailable,
+            is_quark_share_permanent_response,
             record_share_success,
             record_share_throttle,
             share_request,
@@ -219,6 +274,33 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
                     raise QuarkShareUnavailable("夸克分享接口连接失败") from exc
                 self._record_response_cookies(response)
+                if response.status_code in {400, 403, 404}:
+                    parsed_body: Any = None
+                    try:
+                        parsed_body = response.json()
+                    except ValueError:
+                        parsed_body = None
+                    if is_quark_share_permanent_response(response.status_code, parsed_body):
+                        # A single link's permanent business error (e.g. 403 code=41031
+                        # sharer banned, 404 code=41010/41011/41012) means the API itself
+                        # is healthy. Never trigger global throttle backoff/circuit breaker.
+                        record_share_success()
+                        raw_code = parsed_body.get("code") if isinstance(parsed_body, dict) else None
+                        code_val = (
+                            int(raw_code)
+                            if isinstance(raw_code, int)
+                            or (isinstance(raw_code, str) and raw_code.strip().isdigit())
+                            else None
+                        )
+                        msg = str(
+                            (parsed_body.get("message") if isinstance(parsed_body, dict) else "")
+                            or f"夸克分享已失效或受限 (HTTP {response.status_code})"
+                        )
+                        raise QuarkSharePermanentError(
+                            msg,
+                            code=code_val,
+                            status_code=response.status_code,
+                        )
                 if response.status_code in {403, 429}:
                     opened = record_share_throttle(response.status_code)
                     if opened:
@@ -227,8 +309,8 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                         )
                     response.raise_for_status()
                 else:
-                    record_share_success()
                     response.raise_for_status()
+                    record_share_success()
                 return response
         async with self._client_scope() as client:
             response = await client.request(method, f"{self.BASE}{path}", **kwargs)
@@ -237,9 +319,29 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         return response
 
     async def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
+        from adapters.quark.share_guard import (
+            QuarkSharePermanentError,
+            is_quark_share_permanent_response,
+        )
+
         response = await self._send(method, path, **kwargs)
         data = response.json()
         if data.get("code", 0) != 0:
+            if path.startswith("/1/clouddrive/share/") and is_quark_share_permanent_response(
+                response.status_code, data
+            ):
+                raw_code = data.get("code")
+                code_val = (
+                    int(raw_code)
+                    if isinstance(raw_code, int)
+                    or (isinstance(raw_code, str) and raw_code.strip().isdigit())
+                    else None
+                )
+                raise QuarkSharePermanentError(
+                    str(data.get("message") or "Quark share unavailable"),
+                    code=code_val,
+                    status_code=response.status_code,
+                )
             raise RuntimeError(data.get("message") or "Quark request failed")
         return data
 
@@ -327,7 +429,7 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                     (item for item in videos if item.get("fid") == source.share_file_id),
                     None,
                 )
-            if selected is None and source.filename:
+            elif source.filename:
                 selected = next(
                     (item for item in videos if item.get("file_name") == source.filename),
                     None,
@@ -345,15 +447,27 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         stoken: str,
         *,
         max_files: int | None = None,
+        max_requests: int | None = None,
         root_fid: str | None = None,
+        max_depth: int = 12,
+        max_pages_per_dir: int = 50,
     ) -> list[dict[str, Any]]:
-        pending = [(root_fid if root_fid is not None else (source.share_parent_id or "0"), "")]
+        start_fid = root_fid if root_fid is not None else (source.share_parent_id or "0")
+        # Breadth-first traversal discovers top-level movies/seasons first instead
+        # of getting stuck deep inside nested extras or software/game trees.
+        pending: deque[tuple[str, str, int]] = deque([(start_fid, "", 0)])
+        visited_fids: set[str] = {str(start_fid)}
         videos: list[dict[str, Any]] = []
         inspected = 0
+        request_count = 0
+        hard_limit = max_files if max_files is not None else 20_000
         while pending:
-            parent_id, parent_path = pending.pop()
+            parent_id, parent_path, depth = pending.popleft()
             page = 1
-            while True:
+            while page <= max_pages_per_dir:
+                if max_requests is not None and request_count >= max_requests:
+                    return videos
+                request_count += 1
                 detail = await self._request(
                     "GET",
                     "/1/clouddrive/share/sharepage/detail",
@@ -372,12 +486,17 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 rows = detail.get("data", {}).get("list") or []
                 for item in rows:
                     inspected += 1
-                    if max_files is not None and inspected > max_files:
+                    if inspected > hard_limit:
                         return videos
                     name = item.get("file_name") or item.get("name") or item.get("fid")
                     relative_path = f"{parent_path}/{name}".lstrip("/")
                     if item.get("dir"):
-                        pending.append((item["fid"], relative_path))
+                        if str(name or "").strip().casefold() in self._SKIP_SHARE_DIRS:
+                            continue
+                        child_fid = str(item.get("fid") or "")
+                        if child_fid and child_fid not in visited_fids and depth < max_depth:
+                            visited_fids.add(child_fid)
+                            pending.append((child_fid, relative_path, depth + 1))
                     elif self._is_video(item):
                         video = {
                             "fid": item["fid"],
@@ -395,7 +514,13 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 page += 1
         return videos
 
-    async def list_share_video_files(self, source: Source, *, max_files: int | None = None) -> list[dict[str, Any]]:
+    async def list_share_video_files(
+        self,
+        source: Source,
+        *,
+        max_files: int | None = None,
+        max_requests: int | None = None,
+    ) -> list[dict[str, Any]]:
         """Recursively enumerate verified video files from one user-provided share."""
         pwd_id = self._share_id(source)
         token = await self._request(
@@ -404,7 +529,16 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             params={"pr": "ucpro", "fr": "pc"},
             json={"pwd_id": pwd_id, "passcode": source.share_password or ""},
         )
-        return await self._list_share_video_files(source, pwd_id, token["data"]["stoken"], max_files=max_files)
+        effective_max_requests = max_requests
+        if effective_max_requests is None and max_files is not None and max_files <= 1000:
+            effective_max_requests = self._DEFAULT_BOUNDED_MAX_REQUESTS
+        return await self._list_share_video_files(
+            source,
+            pwd_id,
+            token["data"]["stoken"],
+            max_files=max_files,
+            max_requests=effective_max_requests,
+        )
 
     async def probe_share_video(self, source: Source) -> dict[str, Any]:
         """Read media fields exposed by Quark without saving or downloading it."""
@@ -530,6 +664,9 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         )
         task_id = saved["data"]["task_id"]
         filename = item.get("file_name") or source.filename or item["fid"]
+        if len(self._tasks) >= 512:
+            for stale_key in list(self._tasks.keys())[:256]:
+                self._tasks.pop(stale_key, None)
         self._tasks[task_id] = (filename, f"{target_folder.rstrip('/')}/{filename}")
         return TransferResult(transfer_id=task_id, status="pending")
 
@@ -614,19 +751,20 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                     self._download_cache.pop(file_id, None)
 
             if need_fresh:
-                self._force_fresh_download = False
-                # Use an isolated client carrying only the base account cookie so
-                # stale session jar cookies cannot prevent Quark from issuing a
-                # brand-new __puus download token.
-                async with self._client() as fresh_client:
-                    response = await fresh_client.request(
-                        "POST",
-                        f"{self.BASE}/1/clouddrive/file/download",
-                        params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
-                        json={"fids": [file_id]},
-                    )
-                self._record_response_cookies(response)
-                response.raise_for_status()
+                async with self._fresh_auth_lock:
+                    self._force_fresh_download = False
+                    # Use an isolated client carrying only the base account cookie so
+                    # stale session jar cookies cannot prevent Quark from issuing a
+                    # brand-new __puus download token.
+                    async with self._client() as fresh_client:
+                        response = await fresh_client.request(
+                            "POST",
+                            f"{self.BASE}/1/clouddrive/file/download",
+                            params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
+                            json={"fids": [file_id]},
+                        )
+                    response.raise_for_status()
+                    self._record_response_cookies(response)
             else:
                 response = await self._send(
                     "POST",

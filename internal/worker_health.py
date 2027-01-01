@@ -16,13 +16,18 @@ MAX_AGE_SECONDS = 60
 
 async def publish_heartbeat() -> None:
     payload = json.dumps({"timestamp": time.time(), "pid": os.getpid()})
-    client = await get_redis_client()
-    if client is not None:
-        async with asyncio.timeout(5):
-            await client.set(HEALTH_KEY, payload, ex=MAX_AGE_SECONDS)
-    temporary = HEALTH_FILE.with_suffix(".tmp")
+    # Write local liveness file first so transient Redis outages never fail
+    # container HEALTHCHECK and cause unnecessary worker restarts.
+    temporary = HEALTH_FILE.with_name(f"{HEALTH_FILE.name}.{os.getpid()}.tmp")
     temporary.write_text(payload)
     temporary.replace(HEALTH_FILE)
+    try:
+        client = await get_redis_client()
+        if client is not None:
+            async with asyncio.timeout(5):
+                await client.set(HEALTH_KEY, payload, ex=MAX_AGE_SECONDS)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def assess_heartbeat(payload: str | bytes | None) -> dict:

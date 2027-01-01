@@ -21,6 +21,7 @@ from internal.db.models import (
 )
 from internal.discovery.resource_matching import normalize_resource_text
 from internal.discovery.tmdb import (
+    FULL_METADATA_VERSION,
     TMDBClient,
     clear_tmdb_metadata,
     hydrate_tmdb_metadata,
@@ -201,7 +202,7 @@ async def _enrich_one(session, tmdb, item, details_by_key, result, incomplete_id
         item.extra_meta = json.dumps(
             metadata, ensure_ascii=False, separators=(",", ":")
         )
-        result.errors.append(f"{item.title}: TMDB metadata unavailable")
+        result.errors.append(f"{item.title}: TMDB 影视元数据暂时无法获取")
         result.item_ids.add(item.id)
         return
     if isinstance(details, Exception):
@@ -213,6 +214,7 @@ async def _enrich_one(session, tmdb, item, details_by_key, result, incomplete_id
     result.errors.extend(f"{item.title}: {error}" for error in episode_errors)
     item = (await session.execute(select(MediaItem).where(MediaItem.id == item.id).options(
         selectinload(MediaItem.files).selectinload(MediaFile.sources),
+        selectinload(MediaItem.files).selectinload(MediaFile.episode),
     ).execution_options(populate_existing=True))).scalar_one()
     metadata = _metadata(item)
     if item.media_type in {MediaType.tv, MediaType.anime}:

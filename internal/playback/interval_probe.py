@@ -89,6 +89,21 @@ def _safe_int(value, default: int = 0) -> int:
             return default
 
 
+def _parse_ffmpeg_out_time(values: dict[str, str]) -> float:
+    us = _safe_int(values.get("out_time_us"), -1)
+    if us >= 0:
+        return us / 1_000_000
+    ms = _safe_int(values.get("out_time_ms"), -1)
+    if ms >= 0:
+        return ms / 1_000_000
+    raw = str(values.get("out_time") or "").strip()
+    match = re.fullmatch(r"(\d+):(\d+):(\d+(?:\.\d+)?)", raw)
+    if match:
+        hours, minutes, seconds = int(match.group(1)), int(match.group(2)), float(match.group(3))
+        return hours * 3600 + minutes * 60 + seconds
+    return 0.0
+
+
 class ProbeBridge:
     """Only the random local URL reaches ffmpeg; provider headers stay in memory."""
     def __init__(self, client, url, headers, size, *, limit=MAX_INTERVAL_BYTES, prefix_bytes: int = 0):
@@ -312,7 +327,7 @@ async def probe_personal_interval(adapter, personal, media_file, start, end, *, 
                 values = dict(line.split("=", 1) for line in progress.decode().splitlines() if "=" in line)
                 result = assess_interval(packet_data.get("packets", []), start, end,
                     decoded_frames=_safe_int(values.get("frame"), 0),
-                    decoded_seconds=_safe_int(values.get("out_time_us"), 0) / 1_000_000,
+                    decoded_seconds=_parse_ffmpeg_out_time(values),
                     decode_error=bool(code or stderr.strip()))
                 return {**base, **result, "sampled_bytes": bridge.downloaded}
         except (TimeoutError, RuntimeError, OSError, ValueError) as exc:

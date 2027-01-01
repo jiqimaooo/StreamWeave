@@ -40,6 +40,19 @@ os.environ["PLAY_URL_CACHE_TTL"] = "60"
 os.environ["PLAYBACK_MODE"] = "redirect"
 os.environ["PLAYBACK_PROXY_CHUNK_MODE"] = "manual"
 os.environ["PLAYBACK_PROXY_CHUNK_SIZE_MB"] = "256"
+# Isolate tests from any host .env external-service credentials.
+os.environ["EMBY_URL"] = ""
+os.environ["EMBY_API_KEY"] = ""
+os.environ["EMBY_MOVIE_LIBRARY_ID"] = ""
+os.environ["EMBY_TV_LIBRARY_ID"] = ""
+os.environ["EMBY_ANIME_LIBRARY_ID"] = ""
+os.environ["QUARK_COOKIE"] = ""
+os.environ["TMDB_API_KEY"] = ""
+os.environ["TMDB_READ_ACCESS_TOKEN"] = ""
+os.environ["DOUBAN_USER_ID"] = ""
+os.environ["DOUBAN_COOKIE"] = ""
+os.environ["OPENLIST_PASSWORD"] = ""
+os.environ["OPENLIST_WEBDAV_PASSWORD"] = ""
 
 from internal.config.settings import get_settings
 

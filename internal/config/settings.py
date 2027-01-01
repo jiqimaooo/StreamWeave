@@ -75,6 +75,23 @@ class Settings(BaseSettings):
     tmdb_sync_interval_hours: int = 24
     tmdb_movie_release_delay_days: int = Field(default=60, ge=0, le=3650)
 
+    # Douban personal wish list -> Emby collection sync
+    douban_user_id: str = ""
+    douban_cookie: str = Field(default="", repr=False)
+    douban_wish_collection_name: str = "豆瓣想看"
+    douban_wish_emby_user_id: str = ""
+    douban_wish_auto_subscribe: bool = True
+    douban_wish_sync_removals: bool = True
+    douban_wish_max_items: int = Field(default=500, ge=10, le=2000)
+
+    # Douban curated chart collections -> Emby BoxSet switches
+    douban_enabled_collections: str = '["douban_top250"]'
+    douban_collections_show_rank_prefix: bool = True
+    douban_collections_auto_supplement: bool = False
+    douban_collections_poster_style: Literal[
+        "douban_list", "douban_stack", "douban_minimal", "emby_native"
+    ] = "douban_list"
+
     # AniList candidate discovery (public GraphQL; no credentials required)
     anilist_api_url: str = "https://graphql.anilist.co"
     anilist_timeout_seconds: float = 20.0

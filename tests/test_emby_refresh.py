@@ -260,7 +260,6 @@ async def test_libraries_are_kept_in_product_order_for_each_user():
             return httpx.Response(200, json=[
                 {"Name": "豆瓣热门剧集", "ItemId": "hot-tv"},
                 {"Name": "豆瓣热门电影", "ItemId": "hot-movie"},
-                {"Name": "豆瓣电影Top250", "ItemId": "top250"},
                 {"Name": "电影", "ItemId": "movies"},
                 {"Name": "电视剧", "ItemId": "shows"},
                 {"Name": "动漫", "ItemId": "anime"},
@@ -281,7 +280,6 @@ async def test_libraries_are_kept_in_product_order_for_each_user():
                     {"Id": "shorts"},
                     {"Id": "shows"},
                     {"Id": "hot-movie"},
-                    {"Id": "top250"},
                     {"Id": "docs"},
                     {"Id": "anime"},
                     {"Id": "other"},
@@ -300,7 +298,6 @@ async def test_libraries_are_kept_in_product_order_for_each_user():
     assert posted[0]["OrderedViews"] == [
         "hot-movie",
         "hot-tv",
-        "top250",
         "movies",
         "shows",
         "anime",

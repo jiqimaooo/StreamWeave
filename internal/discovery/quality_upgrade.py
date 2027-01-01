@@ -34,12 +34,14 @@ from internal.db.models import (
     CatalogTarget,
     CatalogTargetStatus,
     CopyStatus,
+    DirectedSearchApplication,
     ItemStatus,
     MediaEpisode,
     MediaFile,
     MediaItem,
     MediaSource,
     MediaType,
+    PlaybackRepairJob,
     ResourceRejection,
     SearchIndexEntry,
     SourceStatus,
@@ -57,10 +59,13 @@ from internal.discovery.media_quality import (
 )
 from internal.discovery.resource_matching import (
     candidate_has_excluded_content,
+    candidate_is_non_video_noise,
     contains_excluded_marker,
     extract_years,
+    is_companion_video_path,
     resource_text_contains_alias,
     select_movie_videos,
+    series_video_matches,
     tmdb_title_aliases,
 )
 from internal.discovery.search_index import (
@@ -564,7 +569,7 @@ async def select_upgrade_candidates(
             ):
                 rank_val = int(ranks.get(DOUBAN_VARIETY_COLLECTION) or target.source_rank or 999)
                 _register(target.matched_media_item_id, "hot_variety", rank_val)
-            if target.source in {"douban_hot", "tmdb"}:
+            if target.source in {"douban_hot", "tmdb", "tmdb_trending"}:
                 rank_val = int(target.source_rank or 999)
                 if "hot_movie" in enabled and target.media_type == MediaType.movie:
                     _register(target.matched_media_item_id, "hot_movie", rank_val)
@@ -772,7 +777,7 @@ async def run_quality_upgrade(
         candidates = await select_upgrade_candidates(
             db, config, checked_map=checked_at, now=now
         )
-        channels = await enabled_search_channels(db)
+        channels = await enabled_search_channels(db, media_only=True)
         rejections: dict[tuple[MediaType, str], set[str]] = {}
         for mtype, tmdb_id, share_url in (
             await db.execute(
@@ -883,13 +888,37 @@ async def run_quality_upgrade(
                     return None
             return None
 
-    async def _is_playing(media_file_id: str) -> bool:
-        if redis is None:
-            return False
+    async def _is_playing(media_file_id: str, media_item_id: str | None = None) -> bool:
+        if redis is not None:
+            try:
+                if await redis.exists(f"playback:active:{media_file_id}"):
+                    return True
+                async for _ in redis.scan_iter(match=f"lease:playback:file:{media_file_id}:*", count=5):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            return bool(await redis.exists(f"playback:active:{media_file_id}"))
+            async with factory() as rdb:
+                active_repair = await rdb.scalar(
+                    select(PlaybackRepairJob.id).where(
+                        PlaybackRepairJob.media_file_id == media_file_id,
+                        PlaybackRepairJob.status.in_(("queued", "running")),
+                    ).limit(1)
+                )
+                if active_repair is not None:
+                    return True
+                if media_item_id:
+                    active_app = await rdb.scalar(
+                        select(DirectedSearchApplication.id).where(
+                            DirectedSearchApplication.active_key == f"item:{media_item_id}",
+                            DirectedSearchApplication.status.in_(("queued", "running")),
+                        ).limit(1)
+                    )
+                    if active_app is not None:
+                        return True
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        return False
 
     async def _apply_file_upgrade(
         media_file_id: str,
@@ -946,6 +975,9 @@ async def run_quality_upgrade(
                 mf.resolution = new_specs["resolution"]
                 mf.codec = new_specs["codec"]
                 mf.hdr_type = new_specs["hdr"]
+                mf.health_status = "unknown"
+                mf.health_detail = None
+                mf.health_checked_at = None
 
                 for copy in mf.copies:
                     if copy.status == CopyStatus.ready and copy.source_id != new_src.id:
@@ -1010,6 +1042,15 @@ async def run_quality_upgrade(
         )
         details = _item_meta(item)
         aliases = _enhanced_aliases(item, details)
+        series_details = {
+            "title": item.title,
+            "name": item.title,
+            "original_title": item.original_title,
+            "original_name": item.original_title,
+            "aliases": list(aliases),
+            "first_air_date": details.get("first_air_date"),
+            "seasons": details.get("seasons") or [],
+        }
         enriched_details = dict(details)
         enriched_details["aliases"] = list(dict.fromkeys([*(enriched_details.get("aliases") or []), *aliases]))
         franchise = _item_franchise(item.title, item.original_title)
@@ -1039,6 +1080,8 @@ async def run_quality_upgrade(
             if not direct_hit and not col_hit:
                 continue
             if candidate_has_excluded_content(raw_title, allowed_aliases=aliases):
+                continue
+            if candidate_is_non_video_noise(raw_title, allowed_aliases=aliases):
                 continue
             title_rank = video_quality_rank({"file_name": raw_title})
             if not is_mismatch:
@@ -1107,7 +1150,7 @@ async def run_quality_upgrade(
                             continue
                         if contains_excluded_marker(v_fn, v_rel, allowed_aliases=aliases):
                             continue
-                        v_rank = _effective_candidate_rank(video, c.title)
+                        v_rank = _effective_candidate_rank(video, ctx)
                         if not is_strict_quality_upgrade(
                             cur_rank,
                             v_rank,
@@ -1138,7 +1181,11 @@ async def run_quality_upgrade(
             for c in remote_rows:
                 if c.share_url in rejected or c.share_url in verified_urls or c.share_url in permanent_invalid_urls:
                     continue
-                if _MOVIE_TV_NOISE_RE.search(c.title) or candidate_has_excluded_content(c.title, allowed_aliases=aliases):
+                if (
+                    _MOVIE_TV_NOISE_RE.search(c.title)
+                    or candidate_has_excluded_content(c.title, allowed_aliases=aliases)
+                    or candidate_is_non_video_noise(c.title, allowed_aliases=aliases)
+                ):
                     continue
                 ct = _norm_compact(c.title)
                 dh = any(n in ct for n in compact_needles)
@@ -1155,7 +1202,7 @@ async def run_quality_upgrade(
 
         if best_choice is None:
             return 0, False
-        if await _is_playing(primary.id):
+        if await _is_playing(primary.id, item.id):
             report.skipped_playing += 1
             return 0, False
 
@@ -1164,7 +1211,8 @@ async def run_quality_upgrade(
         v_rel = str(video.get("relative_path") or "")
         v_sz = int(video.get("size") or 0)
         self_specs = parse_specs(v_fn, v_rel, v_sz)
-        ctx_spec = "" if (self_specs["resolution"] == "未知" and v_sz < 4 * 1024**3) else cand.title
+        is_cand_collection = bool(_COLLECTION_MARKER_RE.search(cand.title))
+        ctx_spec = "" if (is_cand_collection or (self_specs["resolution"] == "未知" and v_sz < 4 * 1024**3)) else cand.title
         new_specs = parse_specs(v_fn, v_rel, v_sz, context=ctx_spec)
         await _apply_file_upgrade(primary.id, cand, video, new_specs, is_mismatch=is_mismatch)
         report.recent_upgrades.append(
@@ -1207,6 +1255,15 @@ async def run_quality_upgrade(
 
         details = _item_meta(item)
         aliases = _enhanced_aliases(item, details)
+        series_details = {
+            "title": item.title,
+            "name": item.title,
+            "original_title": item.original_title,
+            "original_name": item.original_title,
+            "aliases": list(aliases),
+            "first_air_date": details.get("first_air_date"),
+            "seasons": details.get("seasons") or [],
+        }
         compact_needles = [c for c in (_norm_compact(a) for a in aliases) if len(c) >= 2] or [_norm_compact(item.title)]
         rejected = rejections.get((item.media_type, str(item.tmdb_id or "")), set()) | rejections.get(
             (MediaType.tv, str(item.tmdb_id or "")), set()
@@ -1220,7 +1277,11 @@ async def run_quality_upgrade(
         for url, raw_title, _, compact in index_entries:
             if url in rejected or url in permanent_invalid_urls:
                 continue
-            if _SHOW_NOISE_RE.search(raw_title) or candidate_has_excluded_content(raw_title, allowed_aliases=aliases):
+            if (
+                _SHOW_NOISE_RE.search(raw_title)
+                or candidate_has_excluded_content(raw_title, allowed_aliases=aliases)
+                or candidate_is_non_video_noise(raw_title, allowed_aliases=aliases)
+            ):
                 continue
             if not any(n in compact for n in compact_needles):
                 continue
@@ -1264,6 +1325,8 @@ async def run_quality_upgrade(
                             continue
                         if contains_excluded_marker(v_fn, v_rel, allowed_aliases=aliases):
                             continue
+                        if is_companion_video_path(v_fn, v_rel):
+                            continue
                         if is_degraded_release(v_fn, v_sz):
                             continue
                         # Verify title identity via share context or file path
@@ -1274,6 +1337,15 @@ async def run_quality_upgrade(
                             continue
                         s_num, e_num = episode_numbers(v_rel or v_fn, fallback=0)
                         if e_num <= 0:
+                            continue
+                        if not series_video_matches(
+                            series_details,
+                            fallback_title=item.title,
+                            fallback_year=item.year,
+                            candidate_context=c.title,
+                            video=video,
+                            season=s_num,
+                        ):
                             continue
                         target_mf = ep_files.get((s_num, e_num))
                         if target_mf is None:
@@ -1312,6 +1384,7 @@ async def run_quality_upgrade(
                 and c.share_url not in permanent_invalid_urls
                 and not _SHOW_NOISE_RE.search(c.title)
                 and not candidate_has_excluded_content(c.title, allowed_aliases=aliases)
+                and not candidate_is_non_video_noise(c.title, allowed_aliases=aliases)
                 and any(n in _norm_compact(c.title) for n in compact_needles)
             ]
             remote_pool.sort(

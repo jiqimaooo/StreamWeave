@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
+from typing import Any
 from weakref import WeakKeyDictionary
 
 logger = logging.getLogger(__name__)
@@ -18,6 +20,21 @@ THROTTLE_WINDOW_LIMIT = 5
 CIRCUIT_OPEN_SECONDS = 300.0
 _states: WeakKeyDictionary = WeakKeyDictionary()
 
+# Quark share-page business error codes that definitively indicate one share
+# link is dead/banned/locked rather than global API rate-limiting:
+# 41004/41006 invalid/expired, 41008 passcode required/wrong,
+# 41010 violation, 41011 expired, 41012 cancelled, 41031 sharer banned.
+QUARK_SHARE_PERMANENT_CODES: frozenset[int] = frozenset(
+    {41004, 41006, 41008, 41009, 41010, 41011, 41012, 41013, 41014, 41015, 41020, 41021, 41031}
+)
+_QUARK_SHARE_PERMANENT_MESSAGE_RE = re.compile(
+    r"(?:分享.*(?:失效|取消|不存在|删除|违规|过期|受限|封禁)|"
+    r"(?:取消|删除).*分享|分享者.*封禁|链接查看受限|涉及违规|"
+    r"需要提取码|提取码错误|提取码无效|passcode|"
+    r"share.*(?:expired|invalid|cancelled|deleted|not\s+found|forbidden))",
+    re.I,
+)
+
 
 class QuarkShareUnavailable(RuntimeError):
     pass
@@ -25,6 +42,47 @@ class QuarkShareUnavailable(RuntimeError):
 
 class QuarkShareThrottled(QuarkShareUnavailable):
     """Raised when Quark share API repeatedly returns 403/429 and circuit opens."""
+
+
+class QuarkSharePermanentError(RuntimeError):
+    """Raised when Quark explicitly reports one share link as banned/dead/locked."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        status_code: int | None = None,
+    ) -> None:
+        self.code = code
+        self.status_code = status_code
+        self.raw_message = message
+        detail = message.strip() or "夸克分享链接已失效或受限"
+        if code is not None and f"code={code}" not in detail:
+            detail = f"{detail} (code={code})"
+        super().__init__(detail)
+
+
+def is_quark_share_permanent_response(status_code: int, data: Any) -> bool:
+    """Return True when Quark's JSON body proves a single share link is permanently unusable."""
+    if not isinstance(data, dict):
+        return False
+    raw_code = data.get("code")
+    code: int | None = None
+    if isinstance(raw_code, int):
+        code = raw_code
+    elif isinstance(raw_code, str) and raw_code.strip().isdigit():
+        code = int(raw_code.strip())
+    if code is not None and code != 0:
+        if code in QUARK_SHARE_PERMANENT_CODES or 41000 <= code < 41100:
+            return True
+    message = str(data.get("message") or "").strip()
+    if message and _QUARK_SHARE_PERMANENT_MESSAGE_RE.search(message):
+        return True
+    # Only treat numeric code=404 inside JSON as permanent when Quark also explains it.
+    if status_code == 404 and code == 404 and message:
+        return True
+    return False
 
 
 def _state() -> dict:
@@ -171,6 +229,12 @@ async def share_request():
             wait_until = max(state["next_request"], state["cooldown_until"])
             if wait_until > now:
                 await asyncio.sleep(wait_until - now)
+                now = time.monotonic()
+                if now < state["circuit_until"]:
+                    remaining = int(max(1, round(state["circuit_until"] - now)))
+                    raise QuarkShareThrottled(
+                        f"夸克分享接口触发风控限流(403/429)，已熔断冷却（剩余约 {remaining} 秒）"
+                    )
             interval = max(REQUEST_INTERVAL, float(state["adaptive_interval"]))
             state["next_request"] = time.monotonic() + interval
         yield

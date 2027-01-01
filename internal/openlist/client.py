@@ -34,8 +34,16 @@ class OpenListClient:
                 for path in ("/ping", "/api/public/settings", "/"):
                     try:
                         r = await client.get(f"{url}{path}")
-                        if r.status_code < 500:
-                            return OpenListStatus(ok=True, message=f"reachable ({path})")
+                        if not (200 <= r.status_code < 400):
+                            continue
+                        if path == "/api/public/settings":
+                            try:
+                                body = r.json()
+                            except ValueError:
+                                continue
+                            if isinstance(body, dict) and body.get("code") not in (None, 200):
+                                continue
+                        return OpenListStatus(ok=True, message=f"reachable ({path})")
                     except Exception:  # noqa: BLE001
                         continue
             return OpenListStatus(ok=False, message="unreachable")

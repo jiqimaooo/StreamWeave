@@ -276,7 +276,7 @@ async def test_transfer_failure_retains_old_source_and_reuses_staging_on_retry(s
     c.transfer_failure = True
     queued = await _enqueue(c)
     paused = await application.run_application(queued["id"], c.settings)
-    assert paused["status"] == "failed"
+    assert paused["status"] == "partial"
     assert paused["phase"] == "transfer"
     async with get_session_factory()() as verify:
         assert (await verify.get(MediaFile, c.file_id)).filename.endswith(".old.mkv")
@@ -522,7 +522,7 @@ async def test_abandon_reports_coordination_outage_without_changing_application(
     c = await _episode_case(session, monkeypatch)
     c.transfer_failure = True
     queued = await _enqueue(c)
-    assert (await application.run_application(queued["id"], c.settings))["status"] == "failed"
+    assert (await application.run_application(queued["id"], c.settings))["status"] == "partial"
 
     async def unavailable():
         raise LeaseUnavailable("synthetic coordination outage")
@@ -533,7 +533,7 @@ async def test_abandon_reports_coordination_outage_without_changing_application(
     assert response.status_code == 503
     async with get_session_factory()() as verify:
         row = await verify.get(DirectedSearchApplication, queued["id"])
-        assert row.status == "failed" and row.active_key is not None
+        assert row.status == "partial" and row.active_key is not None
 
 
 @pytest.mark.asyncio

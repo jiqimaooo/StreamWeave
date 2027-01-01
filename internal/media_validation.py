@@ -51,6 +51,13 @@ def validate_video_header(filename: str | None, header: bytes) -> tuple[str, str
     if not header:
         return "unknown", "未读取到文件头"
 
+    suffix = PurePosixPath(filename or "").suffix.lower()
+    if suffix in {".m2ts", ".mts"}:
+        # BDAV MPEG-TS prefixes each 188-byte packet with a 4-byte arrival
+        # timestamp whose first two bytes can legally equal b"BM" (0x42 0x4d).
+        if (len(header) >= 5 and header[4:5] == b"\x47") or header[:1] == b"\x47":
+            return "valid", "BDAV MPEG-TS 文件头正常"
+
     for signature, label in _IMAGE_SIGNATURES:
         if header.startswith(signature):
             # RIFF can be either AVI (a valid video container) or WebP (an
@@ -59,9 +66,10 @@ def validate_video_header(filename: str | None, header: bytes) -> tuple[str, str
                 break
             if signature == b"RIFF" and len(header) >= 12 and header[8:12] == b"WEBP":
                 return "invalid", "视频文件实际是 WebP 图片"
+            if signature == b"BM" and len(header) >= 14 and header[6:10] != b"\x00\x00\x00\x00":
+                continue
             return "invalid", f"视频文件实际以 {label} 图片头开始"
 
-    suffix = PurePosixPath(filename or "").suffix.lower()
     if suffix in {".mkv", ".webm"}:
         if header.startswith(b"\x1a\x45\xdf\xa3"):
             return "valid", "Matroska 文件头正常"
@@ -82,14 +90,16 @@ def validate_video_header(filename: str | None, header: bytes) -> tuple[str, str
             return "valid", "FLV 文件头正常"
         return "invalid", "FLV 文件头不符合格式"
     if suffix == ".ts":
-        if header[:1] == b"\x47" or (len(header) > 188 and header[188:189] == b"\x47"):
+        if (
+            header[:1] == b"\x47"
+            or (len(header) >= 5 and header[4:5] == b"\x47")
+            or (len(header) > 188 and header[188:189] == b"\x47")
+        ):
             return "valid", "MPEG-TS 文件头正常"
+        if len(header) <= 188 and not header.lstrip().startswith((b"<", b"{", b"HTTP/")):
+            return "unknown", "TS 样本不足 189 字节，无法确认是否存在偏移同步字节"
         return "invalid", "TS 文件头未找到 MPEG-TS 同步字节"
     if suffix in {".m2ts", ".mts"}:
-        # BDAV MPEG-TS uses 192-byte packets (4-byte arrival timestamp + 0x47 sync byte);
-        # some remuxed streams also start directly on 0x47.
-        if (len(header) >= 5 and header[4:5] == b"\x47") or header[:1] == b"\x47":
-            return "valid", "BDAV MPEG-TS 文件头正常"
         return "invalid", "M2TS/MTS 文件头未找到 MPEG-TS 同步字节"
 
     return "unknown", "暂不支持该扩展名的文件头校验"

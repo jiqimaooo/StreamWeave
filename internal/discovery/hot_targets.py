@@ -141,6 +141,7 @@ async def _resolve_douban_row(
     row: dict,
     *,
     allow_earlier_year: bool = False,
+    enforce_availability: bool = True,
 ) -> dict | None:
     media_type = str(row["media_type"])
     raw_title = str(row["title"])
@@ -213,10 +214,11 @@ async def _resolve_douban_row(
     release_date = str(
         candidate.get("release_date") or candidate.get("first_air_date") or ""
     )
-    if media_type == "movie" and not tmdb._movie_is_available(release_date):
-        return None
-    if media_type == "tv" and not tmdb._tv_is_available(release_date, today=date.today()):
-        return None
+    if enforce_availability:
+        if media_type == "movie" and not tmdb._movie_is_available(release_date):
+            return None
+        if media_type == "tv" and not tmdb._tv_is_available(release_date, today=date.today()):
+            return None
     return {
         "tmdb_id": str(candidate["id"]),
         "media_type": media_type,
@@ -320,6 +322,8 @@ async def sync_hot_targets(
     fetched, rows = await _load_hot_rows(settings, tmdb, douban)
     source = "douban_hot" if settings.trending_source == "douban" else "tmdb_trending"
     result = HotTargetSyncResult(fetched=fetched, resolved=len(rows))
+    if not rows:
+        return result
 
     previous_hot = list(
         (
@@ -421,8 +425,16 @@ async def sync_hot_targets(
                 result.already_matched += 1
             continue
         if target.status != CatalogTargetStatus.skipped:
-            target.status = CatalogTargetStatus.pending
-            target.next_search_at = None
+            next_at = target.next_search_at
+            if next_at is not None and next_at.tzinfo is None:
+                next_at = next_at.replace(tzinfo=timezone.utc)
+            if not (
+                target.status == CatalogTargetStatus.not_found
+                and next_at is not None
+                and next_at > now
+            ):
+                target.status = CatalogTargetStatus.pending
+                target.next_search_at = None
         result.reprioritized += 1
 
     await session.flush()
@@ -463,6 +475,8 @@ async def sync_top250_targets(
     resolved = await asyncio.gather(*(resolve(row) for row in source_rows))
     rows = [row for row in resolved if row is not None]
     result = HotTargetSyncResult(fetched=len(source_rows), resolved=len(rows))
+    if not rows:
+        return result
     targets = list((await session.execute(select(CatalogTarget))).scalars())
     for target in targets:
         if DOUBAN_TOP250_COLLECTION not in _collection_ranks(target):
@@ -541,8 +555,17 @@ async def sync_top250_targets(
             target.next_search_at = None
             result.already_matched += 1
         elif target.status not in {CatalogTargetStatus.matched, CatalogTargetStatus.skipped}:
-            target.status = CatalogTargetStatus.pending
-            target.next_search_at = None
+            now_utc = datetime.now(timezone.utc)
+            next_at = target.next_search_at
+            if next_at is not None and next_at.tzinfo is None:
+                next_at = next_at.replace(tzinfo=timezone.utc)
+            if not (
+                target.status == CatalogTargetStatus.not_found
+                and next_at is not None
+                and next_at > now_utc
+            ):
+                target.status = CatalogTargetStatus.pending
+                target.next_search_at = None
 
     await session.flush()
     return result
@@ -596,6 +619,8 @@ async def sync_variety_targets(
     resolved = await asyncio.gather(*(resolve(row) for row in source_rows))
     rows = [row for row in resolved if row is not None]
     result = HotTargetSyncResult(fetched=len(source_rows), resolved=len(rows))
+    if not rows:
+        return result
 
     targets = list((await session.execute(select(CatalogTarget))).scalars())
     for target in targets:
@@ -692,8 +717,17 @@ async def sync_variety_targets(
             else:
                 result.already_matched += 1
         elif target.status not in {CatalogTargetStatus.matched, CatalogTargetStatus.skipped}:
-            target.status = CatalogTargetStatus.pending
-            target.next_search_at = None
+            now_utc = datetime.now(timezone.utc)
+            next_at = target.next_search_at
+            if next_at is not None and next_at.tzinfo is None:
+                next_at = next_at.replace(tzinfo=timezone.utc)
+            if not (
+                target.status == CatalogTargetStatus.not_found
+                and next_at is not None
+                and next_at > now_utc
+            ):
+                target.status = CatalogTargetStatus.pending
+                target.next_search_at = None
 
     if matched_item_ids:
         existing_media = (

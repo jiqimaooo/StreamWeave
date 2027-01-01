@@ -288,7 +288,13 @@ async def test_existing_chunk_size_defaults_to_manual_mode(
 async def test_task_commands_are_persistent(client, auth_headers, session):
     listed = await client.get("/api/v1/tasks", headers=auth_headers)
     assert listed.status_code == 200
-    assert [row["key"] for row in listed.json()] == ["resource_availability", "tmdb_sync", "quark_cache_cleanup"]
+    assert [row["key"] for row in listed.json()] == [
+        "resource_availability",
+        "tmdb_sync",
+        "douban_wish_sync",
+        "quality_upgrade",
+        "quark_cache_cleanup",
+    ]
     maintenance = listed.json()[0]
     assert maintenance["label"] == "全库维护"
     assert maintenance["enabled"] is True

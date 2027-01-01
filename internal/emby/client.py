@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 import time
 from pathlib import Path
@@ -27,7 +28,6 @@ LIBRARY_ORDER = (
     "豆瓣热门电影",
     "豆瓣热门剧集",
     "豆瓣热门综艺",
-    "豆瓣电影Top250",
     "电影",
     "电视剧",
     "综艺",
@@ -35,6 +35,29 @@ LIBRARY_ORDER = (
     "纪录片",
     "短剧",
 )
+FEATURED_CHART_SEGMENTS = (
+    "/STRM/豆瓣电影Top250/",
+    "/STRM/豆瓣热门电影/",
+    "/STRM/豆瓣热门剧集/",
+    "/STRM/豆瓣热门综艺/",
+)
+COLLECTION_BATCH_SIZE = 50
+COLLECTIONS_VIEW_NAMES = ("合集", "Collections")
+
+
+def _is_collections_view(row: dict[str, Any]) -> bool:
+    collection_type = str(row.get("CollectionType") or "").strip().lower()
+    if collection_type == "boxsets":
+        return True
+    return str(row.get("Name") or "").strip() in COLLECTIONS_VIEW_NAMES
+
+
+def is_featured_chart_path(path: str | None) -> bool:
+    """Return True when an Emby item path lives under a mirrored Douban chart root."""
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/")
+    return any(segment in normalized for segment in FEATURED_CHART_SEGMENTS)
 
 
 @dataclass
@@ -196,6 +219,34 @@ class EmbyClient:
                 fields="Path,MediaStreams,MediaSources,RunTimeTicks",
             )
             return matches[0] if matches else None
+
+    async def list_sessions(self) -> list[dict[str, Any]]:
+        """Return active Emby client sessions (including NowPlayingItem)."""
+        if not self.enabled:
+            return []
+        async with httpx.AsyncClient(timeout=8.0, transport=self.transport) as client:
+            response = await client.get(
+                f"{self.settings.emby_url.rstrip('/')}/Sessions",
+                headers=self._headers(),
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data if isinstance(data, list) else []
+
+    async def list_activity_log(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent Emby ActivityLog entries (catches brief playback.start events)."""
+        if not self.enabled:
+            return []
+        async with httpx.AsyncClient(timeout=8.0, transport=self.transport) as client:
+            response = await client.get(
+                f"{self.settings.emby_url.rstrip('/')}/System/ActivityLog/Entries",
+                headers=self._headers(),
+                params={"Limit": max(1, min(limit, 50))},
+            )
+            response.raise_for_status()
+            data = response.json()
+            items = data.get("Items") if isinstance(data, dict) else None
+            return items if isinstance(items, list) else []
 
     async def has_active_playback(self, logical_paths: set[str] | None = None) -> bool:
         """Match known catalog paths; unknown session paths conservatively block work."""
@@ -554,7 +605,6 @@ class EmbyClient:
                 featured = [
                     by_name.get("豆瓣热门电影", {}).get("ItemId"),
                     by_name.get("豆瓣热门剧集", {}).get("ItemId"),
-                    by_name.get("豆瓣电影Top250", {}).get("ItemId"),
                 ]
                 if not all(featured):
                     return {
@@ -569,6 +619,8 @@ class EmbyClient:
                 users_response.raise_for_status()
                 updated = 0
                 for user in users_response.json():
+                    if (user.get("Policy") or {}).get("IsDisabled"):
+                        continue
                     user_id = str(user.get("Id") or "")
                     if not user_id:
                         continue
@@ -581,14 +633,30 @@ class EmbyClient:
                     detail_response.raise_for_status()
                     views_response.raise_for_status()
                     configuration = detail_response.json().get("Configuration") or {}
-                    preferred = [
-                        str(by_name[name]["ItemId"])
-                        for name in LIBRARY_ORDER
-                        if by_name.get(name, {}).get("ItemId")
+                    views_items = views_response.json().get("Items") or []
+                    boxset_ids = [
+                        str(row.get("Id"))
+                        for row in views_items
+                        if row.get("Id") and _is_collections_view(row)
                     ]
+                    if not boxset_ids:
+                        boxset_ids = [
+                            str(row.get("ItemId"))
+                            for row in libraries
+                            if row.get("ItemId") and _is_collections_view(row)
+                        ]
+                    preferred_raw = [
+                        *boxset_ids,
+                        *(
+                            str(by_name[name]["ItemId"])
+                            for name in LIBRARY_ORDER
+                            if by_name.get(name, {}).get("ItemId")
+                        ),
+                    ]
+                    preferred = list(dict.fromkeys(preferred_raw))
                     existing = [
                         str(row.get("Id"))
-                        for row in (views_response.json().get("Items") or [])
+                        for row in views_items
                         if row.get("Id") and str(row.get("Id")) not in preferred
                     ]
                     desired = preferred + existing
@@ -606,6 +674,72 @@ class EmbyClient:
         except Exception as exc:  # noqa: BLE001
             logger.exception("Emby featured library ordering failed")
             return {"ok": False, "ready": False, "message": str(exc)}
+
+    async def ensure_collections_view_first(self) -> dict[str, Any]:
+        """Place the Emby Collections ('boxsets') view first for every active user."""
+        if not self.enabled:
+            return {"ok": False, "updated_users": 0, "message": "Emby 未配置"}
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(
+                timeout=20.0, transport=self.transport
+            ) as client:
+                users_response = await client.get(
+                    f"{url}/Users", headers=self._headers()
+                )
+                users_response.raise_for_status()
+                updated = 0
+                for user in users_response.json() or []:
+                    if not isinstance(user, dict):
+                        continue
+                    policy = user.get("Policy") or {}
+                    if policy.get("IsDisabled"):
+                        continue
+                    user_id = str(user.get("Id") or "").strip()
+                    if not user_id:
+                        continue
+                    views_response = await client.get(
+                        f"{url}/Users/{user_id}/Views", headers=self._headers()
+                    )
+                    views_response.raise_for_status()
+                    views_items = views_response.json().get("Items") or []
+                    boxset_ids = [
+                        str(row.get("Id"))
+                        for row in views_items
+                        if row.get("Id") and _is_collections_view(row)
+                    ]
+                    if not boxset_ids:
+                        continue
+                    detail_response = await client.get(
+                        f"{url}/Users/{user_id}", headers=self._headers()
+                    )
+                    detail_response.raise_for_status()
+                    configuration = detail_response.json().get("Configuration") or {}
+                    current_ordered = [
+                        str(v) for v in (configuration.get("OrderedViews") or []) if v
+                    ]
+                    view_ids = [str(row.get("Id")) for row in views_items if row.get("Id")]
+                    base_order = list(dict.fromkeys(current_ordered + view_ids))
+                    desired = list(
+                        dict.fromkeys(
+                            boxset_ids
+                            + [vid for vid in base_order if vid not in boxset_ids]
+                        )
+                    )
+                    if current_ordered == desired:
+                        continue
+                    configuration["OrderedViews"] = desired
+                    update_response = await client.post(
+                        f"{url}/Users/{user_id}/Configuration",
+                        headers=self._headers(),
+                        json=configuration,
+                    )
+                    update_response.raise_for_status()
+                    updated += 1
+                return {"ok": True, "updated_users": updated}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby collections view ordering skipped: %s", exc)
+            return {"ok": False, "updated_users": 0, "message": str(exc)}
 
     async def exclude_featured_libraries_from_search(self) -> dict[str, Any]:
         """Keep featured views visible without duplicating items in global search."""
@@ -887,7 +1021,11 @@ class EmbyClient:
         if not expected.is_relative_to(root):
             return {"ok": False, "message": "media path is outside library"}
         try:
-            async with httpx.AsyncClient(timeout=60, transport=self.transport) as client:
+            async with httpx.AsyncClient(
+                timeout=60,
+                follow_redirects=True,
+                transport=self.transport,
+            ) as client:
                 url = self.settings.emby_url.rstrip("/")
                 entries = await self._find_emby_items_by_path(
                     client,
@@ -903,9 +1041,10 @@ class EmbyClient:
                         "ReplaceAllMetadata": "false", "ReplaceAllImages": "false",
                     })
                     response.raise_for_status()
-                # Refresh requests are asynchronous. Wait until the old stream
-                # information has been cleared before opening the STRM again.
-                for _ in range(10):
+                # Refresh requests are asynchronous. Briefly poll for MediaStreams
+                # invalidation, then proceed to probe the STRM even if Emby already
+                # re-populated or kept metadata cached.
+                for _ in range(5):
                     response = await client.get(url + "/Items", headers=self._headers(), params={
                         "Ids": ",".join(item["Id"] for item in entries), "Fields": "MediaStreams",
                     })
@@ -913,8 +1052,6 @@ class EmbyClient:
                     if all(not item.get("MediaStreams") for item in response.json().get("Items", [])):
                         break
                     await asyncio.sleep(0.5)
-                else:
-                    return {"ok": False, "message": "Emby stream refresh still pending"}
                 for item in entries:
                     async with client.stream("GET", url + "/videos/" + item["Id"] + "/stream.strm",
                                              headers={**self._headers(), "Range": "bytes=0-4095"}, params={"static": "true"}) as response:
@@ -968,8 +1105,12 @@ class EmbyClient:
         series_ids = {
             str(item.get("Id") or "")
             for item in (response.json().get("Items") or [])
-            if str(item.get("Path") or "").rstrip("/") in series_paths
-            and item.get("Id")
+            if item.get("Id")
+            and (series_dir := str(item.get("Path") or "").rstrip("/"))
+            and any(
+                candidate == series_dir or candidate.startswith(series_dir + "/")
+                for candidate in series_paths
+            )
         }
         refreshed = 0
         for item_id in series_ids:
@@ -1203,3 +1344,725 @@ class EmbyClient:
         except Exception as exc:  # noqa: BLE001
             logger.exception("Emby metadata audit failed")
             return {"ok": False, "checked": checked, "failed": failed, "message": str(exc)}
+
+    async def list_users(self) -> list[dict[str, Any]]:
+        """Return Emby users for configuration selection and collection lookups."""
+        if not self.enabled:
+            return []
+        url = self.settings.emby_url.rstrip("/")
+        async with httpx.AsyncClient(timeout=15.0, transport=self.transport) as client:
+            response = await client.get(f"{url}/Users", headers=self._headers())
+            response.raise_for_status()
+            rows = response.json()
+        users: list[dict[str, Any]] = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            uid = str(row.get("Id") or "").strip()
+            if not uid:
+                continue
+            policy = row.get("Policy") or {}
+            users.append(
+                {
+                    "id": uid,
+                    "name": str(row.get("Name") or uid),
+                    "is_admin": bool(policy.get("IsAdministrator")),
+                    "disabled": bool(policy.get("IsDisabled")),
+                }
+            )
+        return users
+
+    async def resolve_target_user(
+        self, preferred_user_id: str = ""
+    ) -> dict[str, Any] | None:
+        """Select the configured Emby user, or fall back to the first enabled admin."""
+        users = await self.list_users()
+        if not users:
+            return None
+        preferred = str(preferred_user_id or "").strip()
+        if preferred and preferred != "__all__":
+            for user in users:
+                if user["id"] == preferred:
+                    return user
+            return None
+        for user in users:
+            if not user["disabled"] and user["is_admin"]:
+                return user
+        for user in users:
+            if not user["disabled"]:
+                return user
+        return users[0]
+
+    async def build_primary_item_index(
+        self, *, user_id: str | None = None
+    ) -> dict[str, dict]:
+        """Index primary-library Movie/Series items in Emby, skipping mirrored charts."""
+        empty = {"by_streamweave": {}, "by_tmdb": {}, "total_indexed": 0}
+        if not self.enabled:
+            return empty
+        url = self.settings.emby_url.rstrip("/")
+        endpoint = f"{url}/Users/{user_id}/Items" if user_id else f"{url}/Items"
+        by_sw: dict[str, tuple[int, str]] = {}
+        by_tmdb: dict[tuple[str, str], tuple[int, str]] = {}
+        start = 0
+        page_size = 2000
+        total_indexed = 0
+        async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
+            while True:
+                response = await client.get(
+                    endpoint,
+                    headers=self._headers(),
+                    params={
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Movie,Series",
+                        "Fields": "ProviderIds,Path",
+                        "StartIndex": start,
+                        "Limit": page_size,
+                    },
+                )
+                response.raise_for_status()
+                payload = response.json()
+                rows = payload.get("Items") or []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    item_id = str(row.get("Id") or "").strip()
+                    if not item_id:
+                        continue
+                    item_type = str(row.get("Type") or "").strip().lower()
+                    kind = "movie" if item_type == "movie" else ("tv" if item_type == "series" else "")
+                    if not kind:
+                        continue
+                    path = str(row.get("Path") or "")
+                    if is_featured_chart_path(path):
+                        continue
+                    priority = 0 if "/STRM/" in path.replace("\\", "/") else 1
+                    total_indexed += 1
+                    raw_pids = row.get("ProviderIds") or {}
+                    pids = (
+                        {str(k).strip().lower(): str(v).strip() for k, v in raw_pids.items() if v}
+                        if isinstance(raw_pids, dict)
+                        else {}
+                    )
+                    sw_id = pids.get("streamweave")
+                    if sw_id:
+                        prev = by_sw.get(sw_id)
+                        if prev is None or priority < prev[0]:
+                            by_sw[sw_id] = (priority, item_id)
+                    tmdb_id = pids.get("tmdb")
+                    if tmdb_id:
+                        key = (kind, tmdb_id)
+                        prev = by_tmdb.get(key)
+                        if prev is None or priority < prev[0]:
+                            by_tmdb[key] = (priority, item_id)
+                start += len(rows)
+                total = payload.get("TotalRecordCount")
+                if not rows or len(rows) < page_size or (isinstance(total, int) and start >= total):
+                    break
+        return {
+            "by_streamweave": {k: v[1] for k, v in by_sw.items()},
+            "by_tmdb": {k: v[1] for k, v in by_tmdb.items()},
+            "total_indexed": total_indexed,
+        }
+
+    async def _find_collection_by_name(
+        self,
+        client: httpx.AsyncClient,
+        name: str,
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        url = self.settings.emby_url.rstrip("/")
+        target_name = name.strip()
+        endpoints = (
+            [f"{url}/Users/{user_id}/Items", f"{url}/Items"]
+            if user_id
+            else [f"{url}/Items"]
+        )
+        for idx, endpoint in enumerate(endpoints):
+            response = await client.get(
+                endpoint,
+                headers=self._headers(),
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "BoxSet",
+                    "Fields": "Path,ProviderIds",
+                    "Limit": 500,
+                },
+            )
+            if idx > 0 and response.status_code >= 400:
+                continue
+            response.raise_for_status()
+            for row in response.json().get("Items") or []:
+                if str(row.get("Name") or "").strip() == target_name and row.get("Id"):
+                    return row
+        return None
+
+    async def _list_collection_item_ids(
+        self,
+        client: httpx.AsyncClient,
+        collection_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> set[str]:
+        url = self.settings.emby_url.rstrip("/")
+        endpoint = f"{url}/Users/{user_id}/Items" if user_id else f"{url}/Items"
+        found: set[str] = set()
+        start = 0
+        page_size = 2000
+        while True:
+            response = await client.get(
+                endpoint,
+                headers=self._headers(),
+                params={
+                    "ParentId": collection_id,
+                    "StartIndex": start,
+                    "Limit": page_size,
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+            rows = payload.get("Items") or []
+            for row in rows:
+                item_id = str(row.get("Id") or "").strip()
+                if item_id:
+                    found.add(item_id)
+            start += len(rows)
+            total = payload.get("TotalRecordCount")
+            if not rows or len(rows) < page_size or (isinstance(total, int) and start >= total):
+                break
+        return found
+
+    async def sync_collection_items(
+        self,
+        *,
+        collection_name: str,
+        desired_item_ids: list[str],
+        remove_candidate_ids: set[str],
+        preferred_user_id: str = "",
+        prune_unlisted: bool = False,
+    ) -> dict[str, Any]:
+        """Create/update a named Emby BoxSet collection by diffing managed item IDs."""
+        if not self.enabled:
+            return {"ok": False, "message": "Emby 未配置"}
+        name = str(collection_name or "").strip() or "豆瓣想看"
+        desired_unique = list(dict.fromkeys(str(i).strip() for i in desired_item_ids if str(i or "").strip()))
+        desired_set = set(desired_unique)
+        remove_candidates = {str(i).strip() for i in remove_candidate_ids if str(i or "").strip()}
+
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            target_user = await self.resolve_target_user(preferred_user_id)
+            if preferred_user_id and preferred_user_id != "__all__" and target_user is None:
+                return {"ok": False, "message": f"指定的 Emby 用户不存在：{preferred_user_id}"}
+            user_id = target_user["id"] if target_user else None
+            user_name = target_user["name"] if target_user else None
+
+            async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
+                existing = await self._find_collection_by_name(client, name, user_id=user_id)
+                created = False
+                added = 0
+                removed = 0
+
+                if existing is None:
+                    if not desired_unique:
+                        return {
+                            "ok": True,
+                            "created": False,
+                            "waiting_first_item": True,
+                            "collection_id": None,
+                            "collection_name": name,
+                            "user_id": user_id,
+                            "user_name": user_name,
+                            "added": 0,
+                            "removed": 0,
+                            "total": 0,
+                            "active_item_ids": [],
+                            "message": "暂无已入库影片，待首部想看上架后自动创建 Emby 合集",
+                        }
+                    first_batch = desired_unique[:COLLECTION_BATCH_SIZE]
+                    create_resp = await client.post(
+                        f"{url}/Collections",
+                        headers=self._headers(),
+                        params={
+                            "Name": name,
+                            "Ids": ",".join(first_batch),
+                            "IsLocked": "false",
+                        },
+                    )
+                    create_resp.raise_for_status()
+                    created_payload = create_resp.json() if create_resp.content else {}
+                    collection_id = str(created_payload.get("Id") or "").strip()
+                    if not collection_id:
+                        refetched = await self._find_collection_by_name(client, name, user_id=user_id)
+                        collection_id = str((refetched or {}).get("Id") or "").strip()
+                    if not collection_id:
+                        return {"ok": False, "message": "Emby 创建合集后未返回有效合集 ID"}
+                    created = True
+                    added += len(first_batch)
+                    for offset in range(COLLECTION_BATCH_SIZE, len(desired_unique), COLLECTION_BATCH_SIZE):
+                        batch = desired_unique[offset : offset + COLLECTION_BATCH_SIZE]
+                        add_resp = await client.post(
+                            f"{url}/Collections/{collection_id}/Items",
+                            headers=self._headers(),
+                            params={"Ids": ",".join(batch)},
+                        )
+                        add_resp.raise_for_status()
+                        added += len(batch)
+                    current_after = set(desired_unique)
+                else:
+                    collection_id = str(existing["Id"])
+                    current_ids = await self._list_collection_item_ids(
+                        client, collection_id, user_id=user_id
+                    )
+                    to_add = [item_id for item_id in desired_unique if item_id not in current_ids]
+                    to_remove = (
+                        sorted(current_ids - desired_set)
+                        if prune_unlisted
+                        else sorted((current_ids & remove_candidates) - desired_set)
+                    )
+                    for offset in range(0, len(to_add), COLLECTION_BATCH_SIZE):
+                        batch = to_add[offset : offset + COLLECTION_BATCH_SIZE]
+                        add_resp = await client.post(
+                            f"{url}/Collections/{collection_id}/Items",
+                            headers=self._headers(),
+                            params={"Ids": ",".join(batch)},
+                        )
+                        add_resp.raise_for_status()
+                        added += len(batch)
+                    for offset in range(0, len(to_remove), COLLECTION_BATCH_SIZE):
+                        batch = to_remove[offset : offset + COLLECTION_BATCH_SIZE]
+                        del_resp = await client.delete(
+                            f"{url}/Collections/{collection_id}/Items",
+                            headers=self._headers(),
+                            params={"Ids": ",".join(batch)},
+                        )
+                        del_resp.raise_for_status()
+                        removed += len(batch)
+                    current_after = (current_ids | set(to_add)) - set(to_remove)
+
+                collections_view_visible: bool | None = None
+                if user_id:
+                    try:
+                        views_resp = await client.get(
+                            f"{url}/Users/{user_id}/Views",
+                            headers=self._headers(),
+                        )
+                        views_resp.raise_for_status()
+                        views = views_resp.json().get("Items") or []
+                        collections_view_visible = any(
+                            str(v.get("CollectionType") or "").lower() == "boxsets"
+                            for v in views
+                        )
+                    except Exception:  # noqa: BLE001
+                        collections_view_visible = None
+
+                return {
+                    "ok": True,
+                    "created": created,
+                    "waiting_first_item": False,
+                    "collection_id": collection_id,
+                    "collection_name": name,
+                    "user_id": user_id,
+                    "user_name": user_name,
+                    "added": added,
+                    "removed": removed,
+                    "total": len(current_after),
+                    "active_item_ids": sorted(current_after & desired_set),
+                    "collections_view_visible": collections_view_visible,
+                    "message": (
+                        f"已创建合集「{name}」并加入 {added} 部影片"
+                        if created
+                        else f"合集「{name}」同步完成（新增 {added}，移出 {removed}，当前共 {len(current_after)} 部）"
+                    ),
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby collection sync failed name=%s", name)
+            return {
+                "ok": False,
+                "collection_name": name,
+                "message": f"Emby 合集同步失败：{exc}",
+            }
+
+    async def refresh_native_collection_poster(
+        self,
+        *,
+        collection_id: str,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Trigger Emby's native lazy collage poster generation without overwriting custom posters."""
+        if not self.enabled:
+            return {"ok": False, "refreshed": False, "message": "Emby 未配置"}
+        col_id = str(collection_id or "").strip()
+        if not col_id:
+            return {"ok": False, "refreshed": False, "message": "缺少合集 ID"}
+
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(
+                timeout=20.0, transport=self.transport
+            ) as client:
+                info_resp = await client.get(
+                    f"{url}/Items/{col_id}/Images",
+                    headers=self._headers(),
+                )
+                primary_row: dict[str, Any] | None = None
+                if info_resp.status_code == 200:
+                    for row in info_resp.json() or []:
+                        if str(row.get("ImageType") or "").lower() == "primary":
+                            primary_row = row
+                            break
+
+                path = str((primary_row or {}).get("Path") or "").strip()
+                filename = str((primary_row or {}).get("Filename") or "").strip()
+                if not filename and path:
+                    filename = path.rsplit("/", 1)[-1]
+
+                is_missing = primary_row is None or not path
+                is_virtual = path.lower().startswith("emby://")
+                is_auto_poster = filename.lower().startswith("auto_poster_")
+
+                # Respect user-uploaded custom posters (e.g. poster.jpg / folder.jpg).
+                if not is_missing and not is_virtual and not is_auto_poster:
+                    return {
+                        "ok": True,
+                        "refreshed": False,
+                        "message": "保留用户自定义合集封面",
+                    }
+
+                if not force_refresh and is_auto_poster:
+                    return {
+                        "ok": True,
+                        "refreshed": False,
+                        "message": "Emby 原生合集封面已就绪",
+                    }
+
+                if is_auto_poster and force_refresh:
+                    del_resp = await client.delete(
+                        f"{url}/Items/{col_id}/Images/Primary",
+                        headers=self._headers(),
+                    )
+                    if del_resp.status_code >= 400 and del_resp.status_code != 404:
+                        del_resp.raise_for_status()
+
+                if is_missing or force_refresh:
+                    ref_resp = await client.post(
+                        f"{url}/Items/{col_id}/Refresh",
+                        headers=self._headers(),
+                        params={
+                            "MetadataRefreshMode": "Default",
+                            "ImageRefreshMode": "FullRefresh",
+                            "ReplaceAllImages": "true",
+                            "ReplaceAllMetadata": "false",
+                        },
+                    )
+                    ref_resp.raise_for_status()
+
+                # Requesting Primary materializes Emby's lazy emby://playlistcollage onto disk.
+                for attempt in range(4):
+                    probe_resp = await client.get(
+                        f"{url}/Items/{col_id}/Images/Primary",
+                        headers=self._headers(),
+                    )
+                    if probe_resp.status_code == 200:
+                        break
+                    if attempt < 3:
+                        await asyncio.sleep(0.8)
+                return {
+                    "ok": True,
+                    "refreshed": True,
+                    "message": "已触发 Emby 原生合集封面刷新",
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Emby native collection poster refresh skipped id=%s: %s",
+                col_id,
+                exc,
+            )
+            return {
+                "ok": False,
+                "refreshed": False,
+                "message": f"Emby 原生合集封面刷新跳过：{exc}",
+            }
+
+    async def get_collections_view_id(self) -> str:
+        """Return the ItemId of the top-level Emby Collections ('boxsets') library view."""
+        if not self.enabled:
+            return ""
+        try:
+            libraries = await self.get_libraries()
+            return next(
+                (
+                    str(row.get("ItemId") or "").strip()
+                    for row in libraries
+                    if str(row.get("ItemId") or "").strip() and _is_collections_view(row)
+                ),
+                "",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to resolve Emby collections view id: %s", exc)
+            return ""
+
+    async def list_collections(
+        self,
+        *,
+        preferred_user_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """List existing Emby BoxSet collections."""
+        if not self.enabled:
+            return []
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            target_user = await self.resolve_target_user(preferred_user_id)
+            user_id = target_user["id"] if target_user else None
+            endpoints = (
+                [f"{url}/Users/{user_id}/Items", f"{url}/Items"]
+                if user_id
+                else [f"{url}/Items"]
+            )
+            async with httpx.AsyncClient(timeout=20.0, transport=self.transport) as client:
+                for idx, endpoint in enumerate(endpoints):
+                    response = await client.get(
+                        endpoint,
+                        headers=self._headers(),
+                        params={
+                            "Recursive": "true",
+                            "IncludeItemTypes": "BoxSet",
+                            "Fields": "Path,ProviderIds",
+                            "Limit": 500,
+                        },
+                    )
+                    if idx > 0 and response.status_code >= 400:
+                        continue
+                    response.raise_for_status()
+                    result: list[dict[str, Any]] = []
+                    for row in response.json().get("Items") or []:
+                        col_id = str(row.get("Id") or "").strip()
+                        name = str(row.get("Name") or "").strip()
+                        if col_id and name:
+                            result.append({"id": col_id, "name": name})
+                    return result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to list Emby collections: %s", exc)
+        return []
+
+    async def delete_collection(
+        self,
+        *,
+        collection_name: str,
+        preferred_user_id: str = "",
+    ) -> dict[str, Any]:
+        """Safely remove a named Emby BoxSet without ever deleting underlying media items."""
+        if not self.enabled:
+            return {"ok": False, "deleted": False, "message": "Emby 未配置"}
+        name = str(collection_name or "").strip()
+        if not name:
+            return {"ok": False, "deleted": False, "message": "缺少合集名称"}
+
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            target_user = await self.resolve_target_user(preferred_user_id)
+            user_id = target_user["id"] if target_user else None
+            async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
+                existing = await self._find_collection_by_name(client, name, user_id=user_id)
+                if existing is None:
+                    return {
+                        "ok": True,
+                        "deleted": False,
+                        "not_found": True,
+                        "collection_id": None,
+                        "collection_name": name,
+                        "cleared_items": 0,
+                        "message": f"合集「{name}」不存在，无需移除",
+                    }
+                col_id = str(existing.get("Id") or "").strip()
+                if not col_id:
+                    return {"ok": False, "deleted": False, "message": f"合集「{name}」缺少有效 ID"}
+
+                # Safety guard 1: verify the target item is strictly a BoxSet before deleting.
+                verified_type = str(existing.get("Type") or "").strip()
+                detail_endpoint = (
+                    f"{url}/Users/{user_id}/Items/{col_id}"
+                    if user_id
+                    else f"{url}/Items"
+                )
+                detail_params = None if user_id else {"Ids": col_id}
+                detail_resp = await client.get(
+                    detail_endpoint,
+                    headers=self._headers(),
+                    params=detail_params,
+                )
+                if detail_resp.status_code == 200:
+                    detail_payload = detail_resp.json()
+                    if isinstance(detail_payload, dict) and isinstance(detail_payload.get("Items"), list):
+                        first_row = (detail_payload.get("Items") or [{}])[0]
+                        if isinstance(first_row, dict) and first_row.get("Type"):
+                            verified_type = str(first_row.get("Type") or "").strip()
+                    elif isinstance(detail_payload, dict) and detail_payload.get("Type"):
+                        verified_type = str(detail_payload.get("Type") or "").strip()
+                if verified_type and verified_type.lower() != "boxset":
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "collection_id": col_id,
+                        "collection_name": name,
+                        "message": f"拒绝删除非合集条目（Type={verified_type}）",
+                    }
+
+                # Safety guard 2: unlink all member items first so primary library items stay untouched.
+                member_ids = sorted(
+                    await self._list_collection_item_ids(client, col_id, user_id=user_id)
+                )
+                for offset in range(0, len(member_ids), COLLECTION_BATCH_SIZE):
+                    batch = member_ids[offset : offset + COLLECTION_BATCH_SIZE]
+                    unlink_resp = await client.delete(
+                        f"{url}/Collections/{col_id}/Items",
+                        headers=self._headers(),
+                        params={"Ids": ",".join(batch)},
+                    )
+                    if unlink_resp.status_code >= 400 and unlink_resp.status_code != 404:
+                        unlink_resp.raise_for_status()
+
+                # Delete the now-empty BoxSet shell itself.
+                del_resp = await client.delete(
+                    f"{url}/Items/{col_id}",
+                    headers=self._headers(),
+                )
+                if del_resp.status_code >= 400 and del_resp.status_code != 404:
+                    del_resp.raise_for_status()
+
+                return {
+                    "ok": True,
+                    "deleted": True,
+                    "collection_id": col_id,
+                    "collection_name": name,
+                    "cleared_items": len(member_ids),
+                    "message": f"已安全移除合集「{name}」（保留全部主库原片）",
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby collection deletion failed name=%s", name)
+            return {
+                "ok": False,
+                "deleted": False,
+                "collection_name": name,
+                "message": f"移除 Emby 合集失败：{exc}",
+            }
+
+    async def has_primary_image(self, item_id: str) -> bool:
+        """Check whether an Emby item currently has a Primary image."""
+        if not self.enabled or not str(item_id or "").strip():
+            return False
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=15.0, transport=self.transport) as client:
+                resp = await client.get(
+                    f"{url}/Items/{str(item_id).strip()}/Images",
+                    headers=self._headers(),
+                )
+                if resp.status_code != 200:
+                    return False
+                payload = resp.json()
+                images = payload if isinstance(payload, list) else []
+                return any(
+                    str(img.get("ImageType") or "").lower() == "primary"
+                    for img in images
+                    if isinstance(img, dict)
+                )
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def get_item_primary_image_bytes(
+        self,
+        item_id: str,
+        *,
+        max_width: int = 480,
+        quality: int = 90,
+    ) -> bytes | None:
+        """Download an Emby item's Primary poster image over the internal network."""
+        cid = str(item_id or "").strip()
+        if not self.enabled or not cid:
+            return None
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=15.0, transport=self.transport) as client:
+                resp = await client.get(
+                    f"{url}/Items/{cid}/Images/Primary",
+                    headers=self._headers(),
+                    params={"maxWidth": max(120, int(max_width)), "quality": max(60, min(100, int(quality)))},
+                )
+                if resp.status_code == 200 and resp.content:
+                    return resp.content
+        except Exception:  # noqa: BLE001
+            logger.debug("Emby primary image download skipped item_id=%s", cid)
+        return None
+
+    async def upload_item_primary_image(
+        self,
+        item_id: str,
+        image_bytes: bytes,
+        *,
+        content_type: str = "image/jpeg",
+    ) -> dict[str, Any]:
+        """Upload a custom Primary poster to an Emby item (Base64 body per Emby API spec)."""
+        cid = str(item_id or "").strip()
+        if not self.enabled:
+            return {"ok": False, "uploaded": False, "message": "Emby 未配置"}
+        if not cid or not image_bytes:
+            return {"ok": False, "uploaded": False, "message": "缺少条目 ID 或图片数据"}
+        url = self.settings.emby_url.rstrip("/")
+        encoded = base64.b64encode(image_bytes)
+        headers = {**self._headers(), "Content-Type": content_type}
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
+                resp = await client.post(
+                    f"{url}/Items/{cid}/Images/Primary",
+                    headers=headers,
+                    content=encoded,
+                )
+                resp.raise_for_status()
+            return {"ok": True, "uploaded": True, "item_id": cid}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby primary image upload failed item_id=%s: %s", cid, exc)
+            return {"ok": False, "uploaded": False, "item_id": cid, "message": str(exc)}
+
+    async def delete_item_primary_image(self, item_id: str) -> dict[str, Any]:
+        """Delete a custom Primary image from an Emby item (404 treated as already absent)."""
+        cid = str(item_id or "").strip()
+        if not self.enabled:
+            return {"ok": False, "deleted": False, "message": "Emby 未配置"}
+        if not cid:
+            return {"ok": False, "deleted": False, "message": "缺少条目 ID"}
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=20.0, transport=self.transport) as client:
+                resp = await client.delete(
+                    f"{url}/Items/{cid}/Images/Primary",
+                    headers=self._headers(),
+                )
+                if resp.status_code == 404:
+                    return {"ok": True, "deleted": False, "item_id": cid}
+                resp.raise_for_status()
+            return {"ok": True, "deleted": True, "item_id": cid}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby primary image delete failed item_id=%s: %s", cid, exc)
+            return {"ok": False, "deleted": False, "item_id": cid, "message": str(exc)}
+
+    async def refresh_collections_view_poster(
+        self,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Ensure the top-level Emby Collections ('boxsets') library view has a native collage poster."""
+        if not self.enabled:
+            return {"ok": False, "refreshed": False, "message": "Emby 未配置"}
+        try:
+            boxset_view_id = await self.get_collections_view_id()
+            if not boxset_view_id:
+                return {"ok": True, "refreshed": False, "message": "未找到 Emby 合集视图"}
+            return await self.refresh_native_collection_poster(
+                collection_id=boxset_view_id,
+                force_refresh=force_refresh,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby collections view poster refresh skipped: %s", exc)
+            return {"ok": False, "refreshed": False, "message": str(exc)}

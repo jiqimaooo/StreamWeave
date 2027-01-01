@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlencode
@@ -31,6 +33,14 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from internal.emby.collection_order import (
+    COLLECTION_ORDERS_REDIS_KEY,
+    OrderedCollectionRule,
+    is_default_collection_sort,
+    parse_collection_order,
+    reorder_and_decorate_collection_payload,
+)
+
 logger = logging.getLogger("emby_proxy")
 logging.basicConfig(
     level=os.environ.get("EMBY_PROXY_LOG_LEVEL", "INFO").upper(),
@@ -38,6 +48,14 @@ logging.basicConfig(
 )
 
 EMBY_UPSTREAM_URL = os.environ.get("EMBY_UPSTREAM_URL", "http://emby:8096").rstrip("/")
+EMBY_PROXY_REDIS_URL = (
+    os.environ.get("REDIS_URL")
+    or os.environ.get("EMBY_PROXY_REDIS_URL")
+    or "redis://redis:6379/0"
+).strip()
+COLLECTION_ORDER_CACHE_TTL = max(
+    1.0, float(os.environ.get("EMBY_PROXY_COLLECTION_CACHE_TTL", "5"))
+)
 LOG_DEDUP = os.environ.get("EMBY_PROXY_LOG_DEDUP", "true").lower() in {"1", "true", "yes"}
 
 FEATURED_CHART_SEGMENTS = (
@@ -50,6 +68,7 @@ FEATURED_CHART_SEGMENTS = (
 _RESUME_PATH_RE = re.compile(r"^/(?:emby/)?users/[^/]+/items/resume/?$", re.I)
 _NEXTUP_PATH_RE = re.compile(r"^/(?:emby/)?shows/nextup/?$", re.I)
 _USER_ITEMS_PATH_RE = re.compile(r"^/(?:emby/)?users/[^/]+/items/?$", re.I)
+_COLLECTION_ITEMS_PATH_RE = re.compile(r"^/(?:emby/)?(?:users/[^/]+/)?items/?$", re.I)
 _CHART_TITLE_PREFIX_RE = re.compile(r"^(?:Top\s*\d+\.\s*|\d{3}\.\s*)", re.I)
 _SENSITIVE_QUERY_RE = re.compile(
     r"((?:api_key|x-emby-token|x-mediabrowser-token|token)\s*=\s*)[^&\s\"'<>]+",
@@ -63,19 +82,21 @@ def redact_sensitive_query(value: str) -> str:
 
 
 class _SecretQueryRedactingFilter(logging.Filter):
+    @staticmethod
+    def _redact_arg(arg: Any) -> Any:
+        if isinstance(arg, str):
+            return redact_sensitive_query(arg)
+        if isinstance(arg, BaseException):
+            return redact_sensitive_query(str(arg))
+        return arg
+
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = redact_sensitive_query(record.msg)
         if isinstance(record.args, tuple):
-            record.args = tuple(
-                redact_sensitive_query(arg) if isinstance(arg, str) else arg
-                for arg in record.args
-            )
+            record.args = tuple(self._redact_arg(arg) for arg in record.args)
         elif isinstance(record.args, dict):
-            record.args = {
-                k: redact_sensitive_query(v) if isinstance(v, str) else v
-                for k, v in record.args.items()
-            }
+            record.args = {k: self._redact_arg(v) for k, v in record.args.items()}
         return True
 
 
@@ -328,12 +349,197 @@ def _filter_response_headers(
     return filtered
 
 
+class _SafeStreamingResponse(StreamingResponse):
+    def __init__(self, content, upstream_resp: httpx.Response, **kwargs):
+        super().__init__(content, **kwargs)
+        self._upstream_resp = upstream_resp
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self._upstream_resp.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def extract_collection_parent_id(
+    method: str,
+    path: str,
+    query_params: list[tuple[str, str]],
+) -> str | None:
+    """Return the target ParentId for GET /Items collection listing requests."""
+    if method.upper() != "GET":
+        return None
+    if not _COLLECTION_ITEMS_PATH_RE.match(path):
+        return None
+    params = _query_dict_ci(query_params)
+    if any(v.strip() for v in params.get("ids", [])):
+        return None
+    for value in params.get("parentid", []):
+        cleaned = value.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def prepare_collection_order_query(
+    query_params: list[tuple[str, str]],
+    *,
+    rule: OrderedCollectionRule,
+    apply_reorder: bool,
+) -> tuple[list[tuple[str, str]], int, int | None]:
+    """Prepare upstream query parameters for ordered or rank-decorated collections."""
+    original_start = 0
+    original_limit: int | None = None
+    for key, value in query_params:
+        lower = key.lower()
+        if lower == "startindex":
+            try:
+                original_start = max(0, int(value))
+            except ValueError:
+                original_start = 0
+        elif lower == "limit":
+            try:
+                parsed = int(value)
+                if parsed >= 0:
+                    original_limit = parsed
+            except ValueError:
+                pass
+
+    updated: list[tuple[str, str]] = []
+    has_fields = False
+    for key, value in query_params:
+        lower = key.lower()
+        if apply_reorder and lower in {"startindex", "limit"}:
+            continue
+        if lower == "fields":
+            has_fields = True
+            existing = [part.strip() for part in value.split(",") if part.strip()]
+            existing_ci = {part.lower() for part in existing}
+            if "providerids" not in existing_ci:
+                existing.append("ProviderIds")
+            updated.append((key, ",".join(existing)))
+        else:
+            updated.append((key, value))
+
+    if not has_fields:
+        updated.append(("Fields", "ProviderIds"))
+    if apply_reorder:
+        fetch_limit = max(1000, len(rule.ranks) + 200)
+        updated.append(("StartIndex", "0"))
+        updated.append(("Limit", str(fetch_limit)))
+    return updated, original_start, original_limit
+
+
+class _CollectionOrderStore:
+    """Short-TTL in-memory cache of ordered collection rules backed by Redis."""
+
+    def __init__(
+        self,
+        *,
+        redis_url: str | None = None,
+        loader: Callable[[], Awaitable[dict[str, OrderedCollectionRule]]] | None = None,
+        ttl_seconds: float = COLLECTION_ORDER_CACHE_TTL,
+    ) -> None:
+        self._redis_url = (redis_url or "").strip() or None
+        self._loader = loader
+        self._ttl = max(0.2, float(ttl_seconds))
+        self._redis: Any = None
+        self._rules: dict[str, OrderedCollectionRule] = {}
+        self._loaded_at: float = 0.0
+        self._last_error_log: float = 0.0
+        self._lock = asyncio.Lock()
+
+    async def _load_from_redis(self) -> dict[str, OrderedCollectionRule]:
+        if not self._redis_url:
+            return {}
+        if self._redis is None:
+            from redis.asyncio import Redis
+
+            self._redis = Redis.from_url(
+                self._redis_url,
+                decode_responses=True,
+                max_connections=8,
+                socket_connect_timeout=1.5,
+                socket_timeout=1.5,
+            )
+        raw_map = await self._redis.hgetall(COLLECTION_ORDERS_REDIS_KEY)
+        if not isinstance(raw_map, dict):
+            return {}
+        parsed_rules: dict[str, OrderedCollectionRule] = {}
+        for field_id, raw_val in raw_map.items():
+            parsed = parse_collection_order(raw_val)
+            if parsed is None:
+                continue
+            fid = (
+                field_id.decode("utf-8")
+                if isinstance(field_id, (bytes, bytearray))
+                else str(field_id)
+            )
+            key = parsed.collection_id or fid
+            if key:
+                parsed_rules[key] = parsed
+        return parsed_rules
+
+    async def get_rule(self, parent_id: str) -> OrderedCollectionRule | None:
+        if not parent_id or (self._loader is None and not self._redis_url):
+            return None
+        now = time.monotonic()
+        if self._loaded_at > 0 and (now - self._loaded_at) < self._ttl:
+            return self._rules.get(parent_id)
+        async with self._lock:
+            now = time.monotonic()
+            if self._loaded_at > 0 and (now - self._loaded_at) < self._ttl:
+                return self._rules.get(parent_id)
+            try:
+                if self._loader is not None:
+                    self._rules = dict(await self._loader())
+                else:
+                    self._rules = await self._load_from_redis()
+                self._loaded_at = time.monotonic()
+            except Exception as exc:  # noqa: BLE001
+                self._loaded_at = time.monotonic()
+                if (now - self._last_error_log) >= 60.0:
+                    self._last_error_log = now
+                    logger.warning(
+                        "Failed to load Emby collection order rules from Redis: %s",
+                        exc,
+                    )
+            return self._rules.get(parent_id)
+
+    async def aclose(self) -> None:
+        if self._redis is not None:
+            try:
+                await self._redis.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            self._redis = None
+
+
 def create_app(
     *,
     upstream_url: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    redis_url: str | None = None,
+    collection_order_loader: Callable[[], Awaitable[dict[str, OrderedCollectionRule]]] | None = None,
+    collection_cache_ttl: float = COLLECTION_ORDER_CACHE_TTL,
 ) -> Starlette:
     base_url = (upstream_url or EMBY_UPSTREAM_URL).rstrip("/")
+    effective_redis_url = (
+        redis_url
+        if redis_url is not None
+        else (
+            None
+            if (
+                collection_order_loader is not None
+                or transport is not None
+                or os.environ.get("APP_ENV") == "test"
+            )
+            else EMBY_PROXY_REDIS_URL
+        )
+    )
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -345,26 +551,109 @@ def create_app(
             follow_redirects=False,
             transport=transport,
         )
+        app.state.collection_orders = _CollectionOrderStore(
+            redis_url=effective_redis_url,
+            loader=collection_order_loader,
+            ttl_seconds=collection_cache_ttl,
+        )
         try:
             yield
         finally:
+            await app.state.collection_orders.aclose()
             await app.state.client.aclose()
 
     async def proxy_http(request: Request) -> Response:
         client: httpx.AsyncClient = request.app.state.client
+        collection_orders: _CollectionOrderStore = request.app.state.collection_orders
         path = request.url.path or "/"
+        raw_path_bytes = request.scope.get("raw_path")
+        upstream_path = (
+            raw_path_bytes.decode("latin-1")
+            if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes
+            else path
+        )
         query_params = list(request.query_params.multi_items())
+
+        parent_id = extract_collection_parent_id(request.method, path, query_params)
+        if parent_id:
+            rule = await collection_orders.get_rule(parent_id)
+            if rule is not None:
+                apply_reorder = is_default_collection_sort(query_params)
+                if apply_reorder or rule.title_prefix_template:
+                    upstream_query, orig_start, orig_limit = (
+                        prepare_collection_order_query(
+                            query_params,
+                            rule=rule,
+                            apply_reorder=apply_reorder,
+                        )
+                    )
+                    req_headers = _filter_request_headers(
+                        request.headers, force_identity_encoding=True
+                    )
+                    try:
+                        upstream_resp = await client.get(
+                            upstream_path,
+                            params=upstream_query,
+                            headers=req_headers,
+                        )
+                    except httpx.TimeoutException:
+                        return Response(content=b"Upstream Emby timeout", status_code=504)
+                    except httpx.HTTPError:
+                        return Response(content=b"Upstream Emby unavailable", status_code=502)
+                    content_type = upstream_resp.headers.get("content-type", "")
+                    if upstream_resp.status_code == 200 and "json" in content_type.lower():
+                        try:
+                            data = upstream_resp.json()
+                            transformed, modified = reorder_and_decorate_collection_payload(
+                                data,
+                                rule,
+                                apply_reorder=apply_reorder,
+                                start_index=orig_start,
+                                limit=orig_limit,
+                            )
+                            if modified:
+                                body = json.dumps(
+                                    transformed,
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                ).encode("utf-8")
+                                resp_headers = _filter_response_headers(
+                                    upstream_resp.headers, strip_content_length=True
+                                )
+                                return Response(
+                                    content=body,
+                                    status_code=upstream_resp.status_code,
+                                    headers=resp_headers,
+                                    media_type="application/json; charset=utf-8",
+                                )
+                        except Exception:  # noqa: BLE001
+                            logger.exception(
+                                "Failed to reorder/decorate Emby collection parent_id=%s; falling back to raw response",
+                                parent_id,
+                            )
+                    return Response(
+                        content=upstream_resp.content,
+                        status_code=upstream_resp.status_code,
+                        headers=_filter_response_headers(
+                            upstream_resp.headers, strip_content_length=True
+                        ),
+                    )
 
         if should_deduplicate_request(request.method, path, query_params):
             upstream_query, original_limit = prepare_dedup_query(query_params)
             req_headers = _filter_request_headers(
                 request.headers, force_identity_encoding=True
             )
-            upstream_resp = await client.get(
-                path,
-                params=upstream_query,
-                headers=req_headers,
-            )
+            try:
+                upstream_resp = await client.get(
+                    upstream_path,
+                    params=upstream_query,
+                    headers=req_headers,
+                )
+            except httpx.TimeoutException:
+                return Response(content=b"Upstream Emby timeout", status_code=504)
+            except httpx.HTTPError:
+                return Response(content=b"Upstream Emby unavailable", status_code=502)
             content_type = upstream_resp.headers.get("content-type", "")
             if upstream_resp.status_code == 200 and "json" in content_type.lower():
                 try:
@@ -409,19 +698,34 @@ def create_app(
         # Transparent streaming proxy for all other HTTP traffic.
         req_headers = _filter_request_headers(request.headers)
         body_bytes = await request.body() if request.method not in {"GET", "HEAD"} else None
-        upstream_req = client.build_request(
-            request.method,
-            path,
-            params=query_params,
-            headers=req_headers,
-            content=body_bytes,
-        )
-        upstream_resp = await client.send(upstream_req, stream=True)
+        raw_query_bytes = request.scope.get("query_string")
+        if isinstance(raw_query_bytes, (bytes, bytearray)) and raw_query_bytes:
+            target_url = f"{upstream_path}?{raw_query_bytes.decode('latin-1')}"
+            upstream_req = client.build_request(
+                request.method,
+                target_url,
+                headers=req_headers,
+                content=body_bytes,
+            )
+        else:
+            upstream_req = client.build_request(
+                request.method,
+                upstream_path,
+                params=query_params,
+                headers=req_headers,
+                content=body_bytes,
+            )
+        try:
+            upstream_resp = await client.send(upstream_req, stream=True)
+        except httpx.TimeoutException:
+            return Response(content=b"Upstream Emby timeout", status_code=504)
+        except httpx.HTTPError:
+            return Response(content=b"Upstream Emby unavailable", status_code=502)
         resp_headers = _filter_response_headers(upstream_resp.headers)
         if request.method == "HEAD":
             await upstream_resp.aclose()
             return Response(
-                content=b"",
+                content=None,
                 status_code=upstream_resp.status_code,
                 headers=resp_headers,
             )
@@ -437,8 +741,9 @@ def create_app(
             finally:
                 await upstream_resp.aclose()
 
-        return StreamingResponse(
+        return _SafeStreamingResponse(
             _stream_body(),
+            upstream_resp,
             status_code=upstream_resp.status_code,
             headers=resp_headers,
         )

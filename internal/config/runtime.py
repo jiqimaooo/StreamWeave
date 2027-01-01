@@ -16,6 +16,7 @@ SECRET_KEYS = {
     "quark_cookie",
     "tmdb_read_access_token",
     "tmdb_api_key",
+    "douban_cookie",
     "emby_api_key",
     "openlist_password",
     "openlist_webdav_password",
@@ -30,6 +31,17 @@ EDITABLE_KEYS = {
     "tmdb_language",
     "trending_source",
     "tmdb_movie_release_delay_days",
+    "douban_user_id",
+    "douban_cookie",
+    "douban_wish_collection_name",
+    "douban_wish_emby_user_id",
+    "douban_wish_auto_subscribe",
+    "douban_wish_sync_removals",
+    "douban_wish_max_items",
+    "douban_enabled_collections",
+    "douban_collections_show_rank_prefix",
+    "douban_collections_auto_supplement",
+    "douban_collections_poster_style",
     "emby_url",
     "emby_api_key",
     "openlist_url",
@@ -70,7 +82,21 @@ async def get_effective_settings(session: AsyncSession) -> Settings:
                 )
                 continue
         updates[row.key] = value
-    return Settings.model_validate({**base.model_dump(), **updates})
+    base_dump = base.model_dump()
+    try:
+        return Settings.model_validate({**base_dump, **updates})
+    except Exception:  # noqa: BLE001
+        safe_updates: dict[str, object] = {}
+        for key, value in updates.items():
+            try:
+                Settings.model_validate({**base_dump, **safe_updates, key: value})
+                safe_updates[key] = value
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Invalid runtime setting key=%s in DB; falling back to default",
+                    key,
+                )
+        return Settings.model_validate({**base_dump, **safe_updates})
 
 
 def settings_fingerprint(settings: Settings) -> tuple[str, ...]:
