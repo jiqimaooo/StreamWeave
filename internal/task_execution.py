@@ -208,11 +208,13 @@ async def execute_monitored(
         logger.exception("task execution failed key=%s", key)
         if owner:
             return await finish({"failed": 1, "error": redact_text(str(exc))})
-        # A failed claim must not consume a scheduled/manual run.
+        # A failed claim must not consume a scheduled/manual run or override a paused task.
         async with factory() as session:
             criteria = [TaskState.key == key, TaskState.run_owner.is_(None)]
             if request_only:
                 criteria.append(TaskState.run_requested.is_(True))
+            elif not allow_disabled:
+                criteria.append(TaskState.paused.is_(False))
             await session.execute(update(TaskState).execution_options(synchronize_session=False).where(*criteria).values(run_requested=True, phase="执行依赖不可用，等待重试", last_error=redact_text(str(exc))))
             await session.commit()
         return {"status": "skipped", "skipped": True, "phase": "执行依赖不可用，等待重试"}

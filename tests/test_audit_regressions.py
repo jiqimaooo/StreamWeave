@@ -48,7 +48,7 @@ async def test_mock_quark_route_returns_404_when_not_in_mock_mode(client, monkey
     monkeypatch.setenv("QUARK_ADAPTER_MODE", "direct")
     get_settings.cache_clear()
     try:
-        resp = await client.get("/api/v1/mock-quark/test-file.mkv")
+        resp = await client.get("/api/v1/mock-quark/stream/test-file")
         assert resp.status_code == 404
     finally:
         monkeypatch.delenv("QUARK_ADAPTER_MODE", raising=False)

@@ -215,9 +215,11 @@ async def _resolve_douban_row(
         candidate.get("release_date") or candidate.get("first_air_date") or ""
     )
     if enforce_availability:
+        from internal.discovery.tmdb import business_today
+
         if media_type == "movie" and not tmdb._movie_is_available(release_date):
             return None
-        if media_type == "tv" and not tmdb._tv_is_available(release_date, today=date.today()):
+        if media_type == "tv" and not tmdb._tv_is_available(release_date, today=business_today()):
             return None
     return {
         "tmdb_id": str(candidate["id"]),

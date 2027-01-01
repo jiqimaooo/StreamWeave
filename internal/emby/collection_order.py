@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 COLLECTION_ORDERS_REDIS_KEY = "emby:proxy:collection_orders"
+WISH_OWNERS_REDIS_KEY = "emby:proxy:wish_owners"
+WISH_OWNER_TAG_PREFIX = "sw_wish_owner:"
+DEFAULT_WISH_DISPLAY_NAME = "豆瓣想看"
+BOXSETS_ROOT_ORDER_KIND = "emby_boxsets_root"
 
 _EXISTING_TOP_PREFIX_RE = re.compile(r"^Top\s*\d+\s*[\.。、:\- ]?\s*", re.I)
 
@@ -28,6 +32,17 @@ _DEFAULT_COLLECTION_SORT_BY = frozenset(
         "premieredate,productionyear,sortname",
         "productionyear,premieredate,sortname",
         "sortname,productionyear",
+    }
+)
+
+# Home-screen horizontal library preview rows (e.g. SenPlayer) query the
+# top-level Collections ('boxsets') view with DateLastContentAdded descending.
+_BOXSETS_HOME_ROW_SORT_BY = frozenset(
+    {
+        "datelastcontentadded",
+        "datelastcontentadded,sortname",
+        "datelastcontentadded,datecreated,sortname",
+        "datecreated,datelastcontentadded,sortname",
     }
 )
 
@@ -211,6 +226,267 @@ async def load_all_collection_orders(*, redis: Any = None) -> dict[str, OrderedC
     return result
 
 
+def normalize_emby_user_id(user_id: str | None) -> str:
+    return str(user_id or "").strip().lower()
+
+
+@dataclass(slots=True)
+class WishCollectionOwner:
+    collection_id: str
+    owner_user_id: str
+    display_name: str = DEFAULT_WISH_DISPLAY_NAME
+    updated_at: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "collection_id": str(self.collection_id).strip(),
+            "owner_user_id": normalize_emby_user_id(self.owner_user_id),
+            "display_name": str(self.display_name or "").strip() or DEFAULT_WISH_DISPLAY_NAME,
+            "updated_at": int(self.updated_at or time.time()),
+        }
+
+
+def serialize_wish_owner(owner: WishCollectionOwner) -> str:
+    return json.dumps(owner.to_dict(), ensure_ascii=False, separators=(",", ":"))
+
+
+def parse_wish_owner(raw: Any) -> WishCollectionOwner | None:
+    if isinstance(raw, WishCollectionOwner):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(raw, dict):
+        data = raw
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    col_id = str(data.get("collection_id") or "").strip()
+    owner_uid = normalize_emby_user_id(data.get("owner_user_id"))
+    if not col_id or not owner_uid:
+        return None
+    display_name = str(data.get("display_name") or "").strip() or DEFAULT_WISH_DISPLAY_NAME
+    try:
+        updated_at = int(data.get("updated_at") or 0)
+    except (TypeError, ValueError):
+        updated_at = 0
+    return WishCollectionOwner(
+        collection_id=col_id,
+        owner_user_id=owner_uid,
+        display_name=display_name,
+        updated_at=updated_at,
+    )
+
+
+async def publish_wish_owners(
+    owners: list[WishCollectionOwner],
+    *,
+    redis: Any = None,
+) -> bool:
+    """Replace the Redis map of per-user Douban Wish BoxSet owners atomically enough for proxy reads."""
+    if redis is None:
+        from internal.common.redis import get_redis_client
+
+        redis = await get_redis_client()
+    if redis is None:
+        return False
+
+    desired: dict[str, str] = {}
+    for owner in owners:
+        col_id = str(owner.collection_id or "").strip()
+        owner_uid = normalize_emby_user_id(owner.owner_user_id)
+        if not col_id or not owner_uid:
+            continue
+        desired[col_id] = serialize_wish_owner(
+            WishCollectionOwner(
+                collection_id=col_id,
+                owner_user_id=owner_uid,
+                display_name=owner.display_name or DEFAULT_WISH_DISPLAY_NAME,
+                updated_at=owner.updated_at or int(time.time()),
+            )
+        )
+
+    existing = await redis.hgetall(WISH_OWNERS_REDIS_KEY)
+    existing_ids: set[str] = set()
+    if isinstance(existing, dict):
+        for field_id in existing.keys():
+            fid = (
+                field_id.decode("utf-8")
+                if isinstance(field_id, (bytes, bytearray))
+                else str(field_id)
+            )
+            if fid:
+                existing_ids.add(fid)
+
+    for col_id, payload in desired.items():
+        await redis.hset(WISH_OWNERS_REDIS_KEY, col_id, payload)
+
+    stale_ids = sorted(existing_ids - set(desired.keys()))
+    if stale_ids:
+        await redis.hdel(WISH_OWNERS_REDIS_KEY, *stale_ids)
+    return True
+
+
+async def load_all_wish_owners(*, redis: Any = None) -> dict[str, WishCollectionOwner]:
+    """Load all published per-user Douban Wish BoxSet ownership records from Redis."""
+    if redis is None:
+        from internal.common.redis import get_redis_client
+
+        redis = await get_redis_client()
+    if redis is None:
+        return {}
+    raw_map = await redis.hgetall(WISH_OWNERS_REDIS_KEY)
+    if not isinstance(raw_map, dict):
+        return {}
+    result: dict[str, WishCollectionOwner] = {}
+    for field_id, raw_val in raw_map.items():
+        parsed = parse_wish_owner(raw_val)
+        if parsed is None:
+            continue
+        fid = (
+            field_id.decode("utf-8")
+            if isinstance(field_id, (bytes, bytearray))
+            else str(field_id)
+        )
+        key = parsed.collection_id or fid
+        if key:
+            result[key] = parsed
+    return result
+
+
+def extract_wish_owner_from_item(item: Any) -> str | None:
+    """Inspect an Emby item's Tags/TagItems for a sw_wish_owner:<user_id> ownership tag."""
+    if not isinstance(item, dict):
+        return None
+    candidates: list[str] = []
+    for raw in item.get("Tags") or []:
+        if raw:
+            candidates.append(str(raw))
+    for tag_item in item.get("TagItems") or []:
+        if isinstance(tag_item, dict) and tag_item.get("Name"):
+            candidates.append(str(tag_item.get("Name")))
+    for tag in candidates:
+        cleaned = tag.strip()
+        if cleaned.lower().startswith(WISH_OWNER_TAG_PREFIX):
+            owner_uid = normalize_emby_user_id(cleaned[len(WISH_OWNER_TAG_PREFIX) :])
+            if owner_uid:
+                return owner_uid
+    return None
+
+
+def resolve_wish_owner(
+    item: Any,
+    wish_owners: dict[str, WishCollectionOwner],
+) -> tuple[str | None, str]:
+    """Return (owner_user_id, display_name) if item is a user-scoped Douban Wish collection."""
+    if not isinstance(item, dict):
+        return None, ""
+    for key in ("Id", "ItemId"):
+        col_id = str(item.get(key) or "").strip()
+        if col_id and col_id in wish_owners:
+            owner = wish_owners[col_id]
+            return owner.owner_user_id, (owner.display_name or DEFAULT_WISH_DISPLAY_NAME)
+    tag_owner = extract_wish_owner_from_item(item)
+    if tag_owner:
+        return tag_owner, DEFAULT_WISH_DISPLAY_NAME
+    return None, ""
+
+
+def _rewrite_wish_item_name(item: dict[str, Any], display_name: str) -> tuple[dict[str, Any], bool]:
+    changed = False
+    copied = dict(item)
+    if str(copied.get("Name") or "") != display_name:
+        copied["Name"] = display_name
+        changed = True
+    if "SortName" in copied and str(copied.get("SortName") or "") != display_name:
+        copied["SortName"] = display_name
+        changed = True
+    if "ForcedSortName" in copied and str(copied.get("ForcedSortName") or "") != display_name:
+        copied["ForcedSortName"] = display_name
+        changed = True
+    return (copied if changed else item), changed
+
+
+def _filter_and_rewrite_item_list(
+    items: list[Any],
+    *,
+    current_user_id: str,
+    wish_owners: dict[str, WishCollectionOwner],
+) -> tuple[list[Any], bool, int]:
+    kept: list[Any] = []
+    modified = False
+    hidden = 0
+    for item in items:
+        owner_uid, display_name = resolve_wish_owner(item, wish_owners)
+        if owner_uid is None:
+            kept.append(item)
+            continue
+        if owner_uid != current_user_id:
+            hidden += 1
+            modified = True
+            continue
+        rewritten, renamed = _rewrite_wish_item_name(item, display_name)
+        if renamed:
+            modified = True
+        kept.append(rewritten)
+    return kept, modified, hidden
+
+
+def filter_and_rewrite_wish_collections(
+    payload: Any,
+    *,
+    current_user_id: str | None,
+    wish_owners: dict[str, WishCollectionOwner],
+) -> tuple[Any, bool, int]:
+    """Hide other users' Douban Wish collections and normalize the current user's display name."""
+    cur_uid = normalize_emby_user_id(current_user_id)
+    if not cur_uid:
+        return payload, False, 0
+
+    if isinstance(payload, dict):
+        for list_key in ("Items", "SearchHints"):
+            raw_list = payload.get(list_key)
+            if isinstance(raw_list, list):
+                kept, modified, hidden = _filter_and_rewrite_item_list(
+                    raw_list,
+                    current_user_id=cur_uid,
+                    wish_owners=wish_owners,
+                )
+                if not modified:
+                    return payload, False, 0
+                updated = dict(payload)
+                updated[list_key] = kept
+                total = updated.get("TotalRecordCount")
+                if isinstance(total, int):
+                    updated["TotalRecordCount"] = max(len(kept), total - hidden)
+                return updated, True, hidden
+
+        owner_uid, display_name = resolve_wish_owner(payload, wish_owners)
+        if owner_uid is not None and owner_uid == cur_uid:
+            rewritten, renamed = _rewrite_wish_item_name(payload, display_name)
+            return rewritten, renamed, 0
+        return payload, False, 0
+
+    if isinstance(payload, list):
+        kept, modified, hidden = _filter_and_rewrite_item_list(
+            payload,
+            current_user_id=cur_uid,
+            wish_owners=wish_owners,
+        )
+        return (kept if modified else payload), modified, hidden
+
+    return payload, False, 0
+
+
 def normalize_sort_by(query_params: list[tuple[str, str]]) -> str:
     tokens: list[str] = []
     seen: set[str] = set()
@@ -241,6 +517,26 @@ def is_default_collection_sort(query_params: list[tuple[str, str]]) -> bool:
         return False
     sort_by = normalize_sort_by(query_params)
     return sort_by in _DEFAULT_COLLECTION_SORT_BY
+
+
+def should_apply_collection_reorder(
+    query_params: list[tuple[str, str]],
+    rule: OrderedCollectionRule,
+    *,
+    is_latest_endpoint: bool = False,
+) -> bool:
+    """Return True when proxy reordering should be applied for a collection listing request."""
+    if rule.kind == BOXSETS_ROOT_ORDER_KIND:
+        if is_latest_endpoint:
+            return True
+        if is_default_collection_sort(query_params):
+            return True
+        sort_order = normalize_sort_order(query_params)
+        sort_by = normalize_sort_by(query_params)
+        return sort_order == "descending" and sort_by in _BOXSETS_HOME_ROW_SORT_BY
+    if is_latest_endpoint:
+        return False
+    return is_default_collection_sort(query_params)
 
 
 def resolve_item_rank(item: dict[str, Any], rule: OrderedCollectionRule) -> int | None:

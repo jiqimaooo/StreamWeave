@@ -199,17 +199,65 @@ class WatchlistEntry(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class DoubanWishBinding(Base):
+    """Per-Emby-user Douban 'wish' account binding and isolated BoxSet state."""
+
+    __tablename__ = "douban_wish_bindings"
+    __table_args__ = (
+        UniqueConstraint("emby_user_id", name="uq_douban_wish_binding_emby_user"),
+        Index("ix_douban_wish_bindings_douban_user", "douban_user_id"),
+        Index("ix_douban_wish_bindings_collection", "emby_collection_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    emby_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    emby_user_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    douban_user_id: Mapped[Optional[str]] = mapped_column(String(128))
+    douban_nickname: Mapped[Optional[str]] = mapped_column(String(256))
+    douban_cookie_encrypted: Mapped[Optional[str]] = mapped_column(Text)
+    emby_collection_id: Mapped[Optional[str]] = mapped_column(String(64))
+    emby_collection_name: Mapped[Optional[str]] = mapped_column(String(256))
+    auto_subscribe: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
+    sync_removals: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
+    max_items: Mapped[int] = mapped_column(Integer, default=500, server_default="500")
+    last_sync_status: Mapped[Optional[str]] = mapped_column(String(32))
+    last_sync_channel: Mapped[Optional[str]] = mapped_column(String(32))
+    last_sync_error: Mapped[Optional[str]] = mapped_column(Text)
+    last_sync_warnings: Mapped[Optional[str]] = mapped_column(Text)  # JSON list
+    last_sync_summary: Mapped[Optional[str]] = mapped_column(Text)  # JSON dict
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class DoubanWishItem(Base):
     """Synced Douban personal 'wish' entry with cached TMDB and Emby collection state."""
 
     __tablename__ = "douban_wish_items"
     __table_args__ = (
-        UniqueConstraint("douban_user_id", "douban_id", name="uq_douban_wish_user_subject"),
+        UniqueConstraint(
+            "emby_user_id",
+            "douban_user_id",
+            "douban_id",
+            name="uq_douban_wish_emby_user_subject",
+        ),
         Index("ix_douban_wish_user_status", "douban_user_id", "status"),
+        Index("ix_douban_wish_emby_status", "emby_user_id", "status"),
         Index("ix_douban_wish_tmdb", "media_type", "tmdb_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    emby_user_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default="", index=True
+    )
     douban_user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     douban_id: Mapped[str] = mapped_column(String(64), nullable=False)
     title: Mapped[str] = mapped_column(String(512), nullable=False)

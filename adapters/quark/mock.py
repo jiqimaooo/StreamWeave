@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import time
 import uuid
@@ -22,10 +23,13 @@ from adapters.quark.base import (
     TransferStatus,
 )
 from internal.common.logging import get_logger
+from internal.common.paths import ensure_within
 from internal.config.settings import Settings, get_settings
 from internal.media_validation import validate_video_header
+from internal.security.auth import create_mock_stream_signature
 
 logger = get_logger(__name__)
+_SAFE_MOCK_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class MockQuarkAdapter(QuarkTransferAdapter):
@@ -264,9 +268,7 @@ class MockQuarkAdapter(QuarkTransferAdapter):
         f = self._files.get(file_id)
         if not f:
             return PersonalFile(file_id=file_id, name="", path="", exists=False)
-        # verify disk
-        candidates = list(self.cache_root.glob(f"{file_id}_*"))
-        if not candidates:
+        if self.resolve_local_path(file_id) is None:
             f.exists = False
         return f
 
@@ -274,8 +276,10 @@ class MockQuarkAdapter(QuarkTransferAdapter):
         f = await self.get_personal_file(ctx, file_id)
         if not f.exists:
             raise FileNotFoundError(f"Mock personal file missing: {file_id}")
-        # Serve through our API mock stream endpoint (stable, no secrets in STRM)
-        url = f"{self.public_api_base}/api/v1/mock-quark/stream/{file_id}"
+        # Serve through our API mock stream endpoint with a short-lived HMAC signature.
+        secret = f"{self.settings.secret_key}:{self.settings.play_token}"
+        exp, sig = create_mock_stream_signature(file_id, expires_in=300, secret=secret)
+        url = f"{self.public_api_base}/api/v1/mock-quark/stream/{file_id}?exp={exp}&sig={sig}"
         return PlaybackURL(url=url, expires_in=300, content_type="video/mp4")
 
     async def validate_personal_file(
@@ -306,7 +310,7 @@ class MockQuarkAdapter(QuarkTransferAdapter):
 
     async def delete_personal_file(self, ctx: Any, file_id: str) -> None:
         f = self._files.get(file_id)
-        for p in self.cache_root.glob(f"{file_id}_*"):
+        for p in self._iter_matching_paths(file_id):
             p.unlink(missing_ok=True)
         if f:
             f.exists = False
@@ -314,8 +318,35 @@ class MockQuarkAdapter(QuarkTransferAdapter):
         self._save_index()
         logger.info("Mock personal file deleted file_id=%s", file_id)
 
+    def _iter_matching_paths(self, file_id: str) -> list[Path]:
+        if not file_id or not _SAFE_MOCK_FILE_ID_RE.fullmatch(file_id):
+            return []
+        root = self.cache_root.resolve()
+        prefix = f"{file_id}_"
+        matches: list[Path] = []
+        indexed = self._files.get(file_id)
+        if indexed is not None and indexed.name:
+            direct = root / f"{file_id}_{Path(indexed.name).name}"
+            try:
+                resolved = ensure_within(root, direct)
+            except ValueError:
+                resolved = None
+            if resolved is not None and resolved.is_file():
+                matches.append(resolved)
+        if not matches and root.is_dir():
+            for entry in sorted(root.iterdir(), key=lambda p: p.name):
+                if not entry.name.startswith(prefix):
+                    continue
+                try:
+                    resolved = ensure_within(root, entry)
+                except ValueError:
+                    continue
+                if resolved.is_file():
+                    matches.append(resolved)
+        return matches
+
     def resolve_local_path(self, file_id: str) -> Path | None:
-        matches = list(self.cache_root.glob(f"{file_id}_*"))
+        matches = self._iter_matching_paths(file_id)
         return matches[0] if matches else None
 
     def find_by_media_file_id(self, media_file_id: str) -> PersonalFile | None:

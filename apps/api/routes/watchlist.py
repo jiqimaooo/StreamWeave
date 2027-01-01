@@ -6,7 +6,7 @@ from typing import Literal
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, not_, or_, select
 
 from apps.api.deps import AppSettings, CurrentAdmin, DbSession
 from internal.catalog.coordination import catalog_transaction
@@ -31,6 +31,10 @@ async def _entry(db, entry_id: str):
     return row
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @router.get("")
 async def list_watchlist(
     db: DbSession,
@@ -40,20 +44,58 @@ async def list_watchlist(
     status: Literal["all", "waiting", "found", "paused", "stopped"] = "all",
     query: str = "",
 ):
-    rows = (await db.execute(select(WatchlistEntry, CatalogTarget).join(
-        CatalogTarget, WatchlistEntry.target_id == CatalogTarget.id,
-    ).order_by(WatchlistEntry.created_at.desc(), WatchlistEntry.id))).all()
+    found_cond = and_(
+        CatalogTarget.status == CatalogTargetStatus.matched,
+        CatalogTarget.matched_media_item_id.is_not(None),
+        CatalogTarget.matched_media_item_id != "",
+    )
+    stopped_cond = CatalogTarget.status == CatalogTargetStatus.skipped
+    criteria = []
+    if status == "paused":
+        criteria.append(WatchlistEntry.paused.is_(True))
+    elif status == "found":
+        criteria.extend([WatchlistEntry.paused.is_(False), found_cond])
+    elif status == "stopped":
+        criteria.extend([WatchlistEntry.paused.is_(False), not_(found_cond), stopped_cond])
+    elif status == "waiting":
+        criteria.extend(
+            [WatchlistEntry.paused.is_(False), not_(found_cond), not_(stopped_cond)]
+        )
+
     keyword = query.strip().lower()
-    items = []
-    for entry, target in rows:
-        payload = watchlist_payload(entry, target)
-        if status != "all" and payload["status"] != status:
-            continue
-        if keyword and keyword not in payload["title"].lower() and keyword != str(payload["tmdb_id"]).lower():
-            continue
-        items.append(payload)
-    total = len(items)
-    page = items[offset : offset + limit]
+    if keyword:
+        pattern = f"%{_escape_like(keyword)}%"
+        criteria.append(
+            or_(
+                CatalogTarget.title.ilike(pattern, escape="\\"),
+                func.lower(CatalogTarget.tmdb_id) == keyword,
+            )
+        )
+
+    base = (
+        select(WatchlistEntry, CatalogTarget)
+        .join(CatalogTarget, WatchlistEntry.target_id == CatalogTarget.id)
+        .where(*criteria)
+    )
+    total = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(WatchlistEntry)
+                .join(CatalogTarget, WatchlistEntry.target_id == CatalogTarget.id)
+                .where(*criteria)
+            )
+        ).scalar()
+        or 0
+    )
+    rows = (
+        await db.execute(
+            base.order_by(WatchlistEntry.created_at.desc(), WatchlistEntry.id.asc())
+            .offset(offset)
+            .limit(limit)
+        )
+    ).all()
+    page = [watchlist_payload(entry, target) for entry, target in rows]
     # Subscriptions are driven continuously by watchlist_maintenance_loop via the
     # manual-run path regardless of internal catalog_supplement's schedule state.
     return {"items": page, "total": total, "supplement_paused": False}

@@ -47,7 +47,22 @@ class RedisLease:
             raise RuntimeError("Lease instance already owns an acquisition")
         token = secrets.token_urlsafe(24)
         if self.redis is not None:
-            acquired = bool(await self._call("set", self.key, token, nx=True, px=max(1, int(self.ttl * 1000))))
+            try:
+                acquired = bool(
+                    await self._call(
+                        "set",
+                        self.key,
+                        token,
+                        nx=True,
+                        px=max(1, int(self.ttl * 1000)),
+                    )
+                )
+            except BaseException:
+                # If SET succeeded on Redis right before client timeout, release our own token best-effort.
+                with suppress(Exception):
+                    async with asyncio.timeout(1.0):
+                        await self.redis.eval(self._RELEASE, 1, self.key, token)
+                raise
         else:
             self._require_local()
             entry = self._local.get(self.key)
@@ -158,7 +173,21 @@ class ActivityLease(RedisLease):
             raise RuntimeError("Activity lease already acquired")
         token = secrets.token_urlsafe(24)
         if self.redis is not None:
-            await self._call("eval", self._ACQUIRE, 1, self.key, token, max(1, int(self.ttl * 1000)))
+            try:
+                await self._call(
+                    "eval",
+                    self._ACQUIRE,
+                    1,
+                    self.key,
+                    token,
+                    max(1, int(self.ttl * 1000)),
+                )
+            except BaseException:
+                # Clean up a potentially committed ZADD if EVAL timed out before returning.
+                with suppress(Exception):
+                    async with asyncio.timeout(1.0):
+                        await self.redis.zrem(self.key, token)
+                raise
         else:
             self._require_local()
             self._members.setdefault(self.key, {})[token] = time.monotonic() + self.ttl

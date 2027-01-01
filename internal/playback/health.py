@@ -330,133 +330,91 @@ async def deep_probe_personal_file(
     *,
     prefix_bytes: int = 0,
 ) -> dict[str, Any]:
-    """Read bounded samples and run ffprobe, using a seekable local bridge for large VBR files."""
+    """Run bounded ffprobe via a seekable local HTTP bridge without full-size sparse temp files."""
+    from internal.playback.interval_probe import ProbeBridge
+
     raw_size = int(personal.size or media_file.file_size or 0)
     prefix = max(0, int(prefix_bytes or 0))
     size = raw_size - prefix
     if size <= 0:
         raise RuntimeError("文件大小未知，无法执行有边界的深入探测")
     play = await adapter.get_playback_url(None, personal.file_id)
-    sample_size = min(SAMPLE_BYTES, size)
-    starts = sorted(
-        {
-            0,
-            max(0, size // 2 - sample_size // 2),
-            max(0, size - sample_size),
-        }
-    )
-    suffix = Path(media_file.filename).suffix[:12] or ".media"
-    descriptor, sample_path = tempfile.mkstemp(prefix="streamweave-probe-", suffix=suffix)
-    os.close(descriptor)
+    bridge_budget = max(MAX_SAMPLE_BYTES, 32 * 1024 * 1024)
     sampled_bytes = 0
-    try:
-        with open(sample_path, "r+b") as target:
-            target.truncate(size)
-            async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-                for start in starts:
-                    if sampled_bytes >= MAX_SAMPLE_BYTES:
-                        break
-                    end = min(size - 1, start + sample_size - 1)
-                    data = await _read_range(
-                        client,
-                        play.url,
-                        play.headers,
-                        start + prefix,
-                        end + prefix,
-                    )
-                    target.seek(start)
-                    target.write(data)
-                    sampled_bytes += len(data)
-
-        header = await _run_ffprobe(sample_path)
-        duration = _float((header.get("format") or {}).get("duration"))
-        video = next(
-            (
-                row
-                for row in header.get("streams") or []
-                if row.get("codec_type") == "video"
-            ),
-            None,
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as bridge_client:
+        bridge = ProbeBridge(
+            bridge_client,
+            play.url,
+            play.headers,
+            raw_size,
+            limit=bridge_budget,
+            prefix_bytes=prefix,
         )
-        if not video:
-            raise RuntimeError("深入探测未识别到视频轨道")
-        average = _rate(video.get("avg_frame_rate"))
-        real = _rate(video.get("r_frame_rate"))
-        deviation = abs(average - real) * 100 / real if average and real else None
-        starts_seconds = sorted({0.0, duration / 2, max(0.0, duration - 5)}) if duration and duration > 20 else [0.0]
-        windows = []
-        for start_second in starts_seconds:
-            try:
-                windows.append(await _run_ffprobe(sample_path, intervals=f"{start_second:.3f}%+5"))
-            except RuntimeError:
-                windows.append({"packets": []})
-        sample_result = _assess_packet_windows(windows, int(video.get("index", 0)))
-        # For large VBR files, the midpoint timestamp can lie outside the static
-        # byte-midpoint sparse chunk. Fall back to a byte-capped HTTP bridge so
-        # ffprobe seeks directly to the exact container offset for missing windows.
-        if not sample_result["complete"] and size > MAX_SAMPLE_BYTES and len(starts_seconds) > 1:
-            from internal.playback.interval_probe import ProbeBridge
-
-            video_idx = int(video.get("index", 0))
-            bridge_budget = max(MAX_SAMPLE_BYTES, 32 * 1024 * 1024)
-            async with httpx.AsyncClient(timeout=20, follow_redirects=True) as bridge_client:
-                bridge = ProbeBridge(
-                    bridge_client,
-                    play.url,
-                    play.headers,
-                    raw_size,
-                    limit=bridge_budget,
-                    prefix_bytes=prefix,
-                )
-                async with bridge.serve() as bridge_url:
-                    for idx, start_second in enumerate(starts_seconds):
-                        existing_pts = _video_points(windows[idx].get("packets") or [], video_idx)
-                        if len(existing_pts) >= 10 and existing_pts[-1] - existing_pts[0] >= 0.25:
-                            continue
-                        try:
-                            windows[idx] = await _run_ffprobe(
-                                bridge_url, intervals=f"{start_second:.3f}%+5"
-                            )
-                        except RuntimeError:
-                            pass
-                sampled_bytes += bridge.downloaded
-            sample_result = _assess_packet_windows(windows, video_idx)
-        gap_count = sample_result["timestamp_gap_count"]
-        max_gap = sample_result["largest_timestamp_gap_seconds"]
-        reasons = []
-        if deviation is not None and deviation >= 2:
-            reasons.append("frame_rate_mismatch")
-        if gap_count:
-            reasons.append("timestamp_gap")
-        return {
-            "status": "warning" if reasons else "healthy" if sample_result["complete"] else "unknown",
-            "summary": (
-                "抽样检测到帧率或时间戳异常，建议替换片源"
-                if reasons
-                else "视频包抽样检查未发现明显异常" if sample_result["complete"]
-                else "部分探测窗口没有足够的视频包，无法判断媒体健康状态"
-            ),
-            "source": "bounded_ffprobe",
-            "reasons": reasons,
-            "sampled_bytes": sampled_bytes,
-            "sample_limit_bytes": MAX_SAMPLE_BYTES,
-            "sampled_windows": sample_result["sampled_windows"],
-            "requested_windows": sample_result["requested_windows"],
-            "video": {
-                "codec": video.get("codec_name"),
-                "width": video.get("width"),
-                "height": video.get("height"),
-                "average_frame_rate": average,
-                "real_frame_rate": real,
-                "frame_rate_deviation_percent": (
-                    round(deviation, 2) if deviation is not None else None
+        async with bridge.serve() as bridge_url:
+            header = await _run_ffprobe(bridge_url)
+            duration = _float((header.get("format") or {}).get("duration"))
+            video = next(
+                (
+                    row
+                    for row in header.get("streams") or []
+                    if row.get("codec_type") == "video"
                 ),
-            },
-            "timestamp_gap_count": gap_count,
-            "largest_timestamp_gap_seconds": max_gap,
-        }
-    finally:
-        try:
-            os.unlink(sample_path)
-        except FileNotFoundError:
-            pass
+                None,
+            )
+            if not video:
+                raise RuntimeError("深入探测未识别到视频轨道")
+            average = _rate(video.get("avg_frame_rate"))
+            real = _rate(video.get("r_frame_rate"))
+            deviation = abs(average - real) * 100 / real if average and real else None
+            starts_seconds = (
+                sorted({0.0, duration / 2, max(0.0, duration - 5)})
+                if duration and duration > 20
+                else [0.0]
+            )
+            windows = []
+            for start_second in starts_seconds:
+                try:
+                    windows.append(
+                        await _run_ffprobe(
+                            bridge_url, intervals=f"{start_second:.3f}%+5"
+                        )
+                    )
+                except RuntimeError:
+                    windows.append({"packets": []})
+        sampled_bytes = bridge.downloaded
+
+    sample_result = _assess_packet_windows(windows, int(video.get("index", 0)))
+    gap_count = sample_result["timestamp_gap_count"]
+    max_gap = sample_result["largest_timestamp_gap_seconds"]
+    reasons = []
+    if deviation is not None and deviation >= 2:
+        reasons.append("frame_rate_mismatch")
+    if gap_count:
+        reasons.append("timestamp_gap")
+    return {
+        "status": "warning" if reasons else "healthy" if sample_result["complete"] else "unknown",
+        "summary": (
+            "抽样检测到帧率或时间戳异常，建议替换片源"
+            if reasons
+            else "视频包抽样检查未发现明显异常" if sample_result["complete"]
+            else "部分探测窗口没有足够的视频包，无法判断媒体健康状态"
+        ),
+        "source": "bounded_ffprobe",
+        "reasons": reasons,
+        "sampled_bytes": sampled_bytes,
+        "sample_limit_bytes": bridge_budget,
+        "sampled_windows": sample_result["sampled_windows"],
+        "requested_windows": sample_result["requested_windows"],
+        "video": {
+            "codec": video.get("codec_name"),
+            "width": video.get("width"),
+            "height": video.get("height"),
+            "average_frame_rate": average,
+            "real_frame_rate": real,
+            "frame_rate_deviation_percent": (
+                round(deviation, 2) if deviation is not None else None
+            ),
+        },
+        "timestamp_gap_count": gap_count,
+        "largest_timestamp_gap_seconds": max_gap,
+    }

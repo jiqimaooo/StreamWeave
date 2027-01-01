@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 from typing import Literal
 
 from sqlalchemy import or_, select
@@ -193,52 +195,72 @@ async def cleanup_quark_cache(
         ).scalars()
     )
     result.scanned = len(copies)
-    copy_ids = [copy.id for copy in copies]
-    for copy_id in copy_ids:
-        copy = await session.get(PersonalCopy, copy_id, populate_existing=True)
-        if copy is None:
-            continue
-        if candidate_copy_ids is not None and copy.id not in candidate_copy_ids:
-            continue
-        if copy.media_file_id in active_file_ids:
-            _skip(result, "active_transfer")
-            continue
-        if not _inside_cache_root(cache_root, copy.quark_path):
-            if not dry_run and copy.cleanup_pending and copy.status != CopyStatus.ready:
-                copy.cleanup_pending = False
-                await session.commit()
-            _skip(result, "outside_configured_root")
-            continue
-        eligible, reason = _eligible(copy, config, current)
-        if not eligible and not copy.cleanup_pending:
-            _skip(result, reason or "not_eligible")
-            continue
-        shared_preview = await session.scalar(select(PersonalCopy.id).where(
-            PersonalCopy.quark_file_id == copy.quark_file_id,
-            PersonalCopy.id != copy.id, PersonalCopy.status == CopyStatus.ready,
-        ).limit(1))
-        if shared_preview is not None:
-            if not dry_run and copy.cleanup_pending and copy.status != CopyStatus.ready:
-                copy.cleanup_pending = False
-                await session.commit()
-            _skip(result, "shared_copy")
-            continue
-        size = max(0, int(copy.file_size or 0))
-        candidate = CleanupCandidate(
-            copy_id=copy.id,
+    # Build plain-data snapshots and shared-file counters upfront so preview and
+    # pre-filtering require zero per-row DB round-trips and remain immune to
+    # session.rollback() expiring ORM instances mid-loop.
+    ready_counts = Counter(
+        copy.quark_file_id for copy in copies if copy.status == CopyStatus.ready
+    )
+    snapshots = [
+        SimpleNamespace(
+            id=copy.id,
             media_file_id=copy.media_file_id,
             quark_file_id=copy.quark_file_id,
-            quark_path=str(copy.quark_path),
+            quark_path=copy.quark_path,
+            file_size=copy.file_size,
+            created_at=copy.created_at,
+            last_played_at=copy.last_played_at,
+            last_verified_at=copy.last_verified_at,
+            status=copy.status,
+            cleanup_pending=bool(copy.cleanup_pending),
+        )
+        for copy in copies
+    ]
+    for snap in snapshots:
+        if candidate_copy_ids is not None and snap.id not in candidate_copy_ids:
+            continue
+        if snap.media_file_id in active_file_ids:
+            _skip(result, "active_transfer")
+            continue
+        if not _inside_cache_root(cache_root, snap.quark_path):
+            if not dry_run and snap.cleanup_pending and snap.status != CopyStatus.ready:
+                row = await session.get(PersonalCopy, snap.id, populate_existing=True)
+                if row is not None and row.cleanup_pending and row.status != CopyStatus.ready:
+                    row.cleanup_pending = False
+                    await session.commit()
+            _skip(result, "outside_configured_root")
+            continue
+        eligible, reason = _eligible(snap, config, current)
+        if not eligible and not snap.cleanup_pending:
+            _skip(result, reason or "not_eligible")
+            continue
+        other_ready = ready_counts.get(snap.quark_file_id, 0) - (
+            1 if snap.status == CopyStatus.ready else 0
+        )
+        if other_ready > 0:
+            if not dry_run and snap.cleanup_pending and snap.status != CopyStatus.ready:
+                row = await session.get(PersonalCopy, snap.id, populate_existing=True)
+                if row is not None and row.cleanup_pending and row.status != CopyStatus.ready:
+                    row.cleanup_pending = False
+                    await session.commit()
+            _skip(result, "shared_copy")
+            continue
+        size = max(0, int(snap.file_size or 0))
+        candidate = CleanupCandidate(
+            copy_id=snap.id,
+            media_file_id=snap.media_file_id,
+            quark_file_id=snap.quark_file_id,
+            quark_path=str(snap.quark_path),
             file_size=size,
-            created_at=_aware(copy.created_at).isoformat(),
+            created_at=_aware(snap.created_at).isoformat(),
             last_played_at=(
-                _aware(copy.last_played_at).isoformat()
-                if copy.last_played_at
+                _aware(snap.last_played_at).isoformat()
+                if snap.last_played_at
                 else None
             ),
             last_verified_at=(
-                _aware(copy.last_verified_at).isoformat()
-                if copy.last_verified_at
+                _aware(snap.last_verified_at).isoformat()
+                if snap.last_verified_at
                 else None
             ),
         )
@@ -250,15 +272,19 @@ async def cleanup_quark_cache(
         acquired = False
         try:
             await session.commit()
-            acquired = await lock.acquire(copy.media_file_id)
+            acquired = await lock.acquire(snap.media_file_id)
             if not acquired:
                 _skip(result, "resource_busy")
                 continue
-            async with lock.keepalive(copy.media_file_id):
-                activity = ActivityLease(await lock.backend(), f"playback:active:{copy.media_file_id}",
+            async with lock.keepalive(snap.media_file_id):
+                activity = ActivityLease(await lock.backend(), f"playback:active:{snap.media_file_id}",
                                          allow_local=lock.allow_local)
                 if await activity.is_locked():
                     _skip(result, "active_playback")
+                    continue
+                copy = await session.get(PersonalCopy, snap.id, populate_existing=True)
+                if copy is None:
+                    _skip(result, "copy_changed")
                     continue
                 # Direct 302 streams cannot emit heartbeats. Require an observable
                 # Emby session source before deleting previously played direct copies.
@@ -328,6 +354,8 @@ async def cleanup_quark_cache(
                 await session.commit()
                 result.deleted += 1
                 result.actual_release_bytes += size
+                if snap.status == CopyStatus.ready and ready_counts.get(snap.quark_file_id, 0) > 0:
+                    ready_counts[snap.quark_file_id] -= 1
                 if await lock.backend() is not None:
                     # The missing DB state invalidates versioned cache entries
                     # even when this advisory eviction cannot reach Redis.

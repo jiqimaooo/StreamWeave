@@ -28,6 +28,8 @@ FEISHU_MEMBER_INVITE_CODE_TTL_SECONDS = 1800
 SUPPORTED_CHANNELS = {"webhook", "telegram", "feishu", "feishu_app", "wecom"}
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_FEISHU_API_BASE = "https://open.feishu.cn"
+# 首次失败后共 4 次自动重试（总计 5 次投递尝试），累计退避窗口 257 分钟（约 4.3 小时）
+NOTIFICATION_RETRY_BACKOFF_MINUTES: tuple[int, ...] = (2, 15, 60, 180)
 
 
 def _json(value: str | None) -> dict:
@@ -991,8 +993,13 @@ async def deliver_notifications(
         else:
             # Exception URLs can carry webhook/bot credentials; never store them.
             row.notification_error = str(error) if isinstance(error, ValueError) else f"通知请求失败（{type(error).__name__}）"
-            row.notification_status = "failed" if row.notification_attempts >= 5 else "retry"
-            row.next_notification_at = now + timedelta(minutes=min(60, 2 ** row.notification_attempts))
+            if row.notification_attempts > len(NOTIFICATION_RETRY_BACKOFF_MINUTES):
+                row.notification_status = "failed"
+                row.next_notification_at = None
+            else:
+                row.notification_status = "retry"
+                delay_min = NOTIFICATION_RETRY_BACKOFF_MINUTES[max(0, row.notification_attempts - 1)]
+                row.next_notification_at = now + timedelta(minutes=delay_min)
             result["failed"] += 1
     await session.flush()
     return result

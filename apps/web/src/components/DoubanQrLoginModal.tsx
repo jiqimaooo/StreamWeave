@@ -8,6 +8,8 @@ type StartResponse = {
   session_id: string;
   qr_svg_data_url: string;
   expires_in: number;
+  emby_user_id?: string | null;
+  emby_user_name?: string | null;
 };
 
 type PollResponse = {
@@ -15,13 +17,19 @@ type PollResponse = {
   message: string;
   user_id?: string | null;
   nickname?: string | null;
+  emby_user_id?: string | null;
+  emby_user_name?: string | null;
   configured?: boolean;
 };
 
 export function DoubanQrLoginModal({
+  embyUserId,
+  embyUserName,
   onClose,
   onSuccess,
 }: {
+  embyUserId?: string;
+  embyUserName?: string;
   onClose: () => void;
   onSuccess?: (message: string, userId?: string | null) => void;
 }) {
@@ -52,18 +60,30 @@ export function DoubanQrLoginModal({
         method: "POST",
         cache: "no-store",
         signal: controller.signal,
+        ...(embyUserId
+          ? {
+              body: JSON.stringify({
+                emby_user_id: embyUserId,
+                ...(embyUserName ? { emby_user_name: embyUserName } : {}),
+              }),
+            }
+          : {}),
       });
       if (seq !== startSeqRef.current || controller.signal.aborted) return;
       setSession(data);
       setRemaining(data.expires_in || 300);
       setStatus("pending");
-      setMessage("请打开手机「豆瓣 App」首页右上角扫一扫并确认登录");
+      setMessage(
+        embyUserName
+          ? `请使用「${embyUserName}」对应的手机「豆瓣 App」扫一扫并确认登录`
+          : "请打开手机「豆瓣 App」首页右上角扫一扫并确认登录",
+      );
     } catch (error) {
       if (seq !== startSeqRef.current || (error as Error)?.name === "AbortError") return;
       setStatus("error");
       setMessage((error as Error).message || "二维码生成失败，请稍后重试");
     }
-  }, []);
+  }, [embyUserId, embyUserName]);
 
   useEffect(() => {
     void startSession();
@@ -120,6 +140,7 @@ export function DoubanQrLoginModal({
           setMessage(res.message);
           await Promise.all([
             client.invalidateQueries({ queryKey: ["settings"] }),
+            client.invalidateQueries({ queryKey: ["douban-wish-bindings"] }),
             client.invalidateQueries({ queryKey: ["douban-wish-summary"] }),
             client.invalidateQueries({ queryKey: ["douban-wish-items"] }),
             client.invalidateQueries({ queryKey: ["incidents"] }),
@@ -163,12 +184,18 @@ export function DoubanQrLoginModal({
   const secs = remaining % 60;
   const expiredOrCancelled = status === "expired" || status === "cancelled";
 
+  const targetLabel = embyUserName || embyUserId;
+
   return (
     <Modal
       size="sm"
-      eyebrow="豆瓣想看"
-      title="豆瓣 App 扫码登录"
-      desc="扫码确认后自动提取豆瓣用户 ID 并加密保存 Cookie，无需手动抓包。"
+      eyebrow={targetLabel ? `Emby 成员 · ${targetLabel}` : "豆瓣想看"}
+      title={targetLabel ? `为 ${targetLabel} 扫码绑定豆瓣` : "豆瓣 App 扫码登录"}
+      desc={
+        targetLabel
+          ? `扫码确认后将绑定至 Emby 用户「${targetLabel}」，默认开启自动追更并立即排队同步其专属「豆瓣想看」合集。`
+          : "扫码确认后自动提取豆瓣用户 ID 并加密保存 Cookie，无需手动抓包。"
+      }
       onClose={onClose}
       footer={
         <div className="flex items-center justify-between gap-2">
@@ -225,7 +252,7 @@ export function DoubanQrLoginModal({
             dot
           >
             {status === "confirmed"
-              ? "登录成功"
+              ? "绑定成功"
               : status === "scanned"
                 ? "已扫码 · 等待手机确认"
                 : status === "cancelled"

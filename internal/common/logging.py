@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 REDACTED = "***REDACTED***"
 _SECRET_NAME = (
     r"[\w-]*(?:cookie|password|passwd|token|api[_-]?key|secret|authorization|"
-    r"auth[_-]?key|private[_-]?key|credentials)[\w-]*|sign(?:ature)?"
+    r"auth[_-]?key|private[_-]?key|credentials?|access[_-]?key(?:[_-]?id)?|"
+    r"key[_-]?id|signature)[\w-]*|sign(?:ature)?"
 )
 _QUOTED_SECRET = re.compile(
     rf"(?P<prefix>(?<![\w-])[\"']?(?:{_SECRET_NAME})[\"']?\s*[=:]\s*)"
@@ -27,8 +29,42 @@ _BARE_SECRET = re.compile(
 )
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]+:)[^@\s/]+(@)")
 _TELEGRAM_BOT_TOKEN = re.compile(r"(/bot)([^/\s?&#]+)(/)", re.I)
-_QUARK_QUERY_SECRET = re.compile(r"([?&](?:st|stoken|kps|sign|vcode)=)[^&\s\"'\]}]+", re.I)
+_QUARK_QUERY_SECRET = re.compile(r"([?&](?:st|stoken|kps|sign|sig|vcode)=)[^&\s\"'\]}]+", re.I)
 _RECORD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__)
+
+
+def strip_url_query(url: str) -> str:
+    """Return scheme://host/path without query/fragment or embedded credentials."""
+    try:
+        parsed = urlsplit(str(url))
+    except ValueError:
+        return redact_text(str(url))
+    if not parsed.scheme or not parsed.netloc:
+        return redact_text(str(url).split("?", 1)[0])
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    return f"{parsed.scheme}://{netloc}{parsed.path}"
+
+
+def format_exception_safe(exc: BaseException) -> str:
+    """Format an exception cleanly without leaking signed URL query parameters."""
+    try:
+        import httpx
+
+        if isinstance(exc, httpx.HTTPStatusError):
+            req = exc.request
+            safe_url = strip_url_query(str(req.url)) if req is not None else ""
+            code = exc.response.status_code if exc.response is not None else "unknown"
+            return f"HTTPStatusError(status={code}, url={safe_url})"
+        if isinstance(exc, httpx.RequestError):
+            req = exc.request
+            safe_url = strip_url_query(str(req.url)) if req is not None else ""
+            return f"{type(exc).__name__}(url={safe_url})" if safe_url else type(exc).__name__
+    except Exception:  # noqa: BLE001
+        pass
+    return redact_text(str(exc) or type(exc).__name__)
 
 
 def redact_text(text: str) -> str:

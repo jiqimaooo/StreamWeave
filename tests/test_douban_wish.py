@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import json
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -1129,6 +1130,21 @@ async def test_douban_top250_collection_sync_uses_primary_movies_prunes_and_publ
             return httpx.Response(200, json={"Id": "u1", "Configuration": {"OrderedViews": ["674025", "477"]}})
         if path == "/Users/u1/Views":
             return httpx.Response(200, json={"Items": [{"Id": "674025", "Name": "合集", "CollectionType": "boxsets"}]})
+        if path == "/Library/VirtualFolders":
+            return httpx.Response(200, json=[])
+        if path == "/Items" and request.url.params.get("IncludeItemTypes") == "BoxSet":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {
+                            "Id": "col_wish_1",
+                            "Name": col_state["name"],
+                            "Tags": list(col_state["tags"]),
+                        }
+                    ]
+                },
+            )
         if path == "/Users/u1/Items":
             include_types = request.url.params.get("IncludeItemTypes", "")
             parent_id = request.url.params.get("ParentId", "")
@@ -1227,7 +1243,7 @@ async def test_douban_top250_collection_sync_uses_primary_movies_prunes_and_publ
 
 @pytest.mark.asyncio
 async def test_douban_wish_reconcile_publishes_wish_at_desc_order_to_redis(session):
-    from internal.emby.collection_order import load_all_collection_orders
+    from internal.emby.collection_order import load_all_collection_orders, load_all_wish_owners
 
     m_old = await _create_playable_item(session, item_id="qmi_w_old", title="沙丘", media_type=MediaType.movie, tmdb_id="438631", year=2021)
     m_new = await _create_playable_item(session, item_id="qmi_w_new", title="信号", media_type=MediaType.tv, tmdb_id="65770", year=2016)
@@ -1263,6 +1279,8 @@ async def test_douban_wish_reconcile_publishes_wish_at_desc_order_to_redis(sessi
     )
     await session.flush()
 
+    col_state = {"name": "豆瓣想看", "tags": []}
+
     def emby_handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/Users":
@@ -1271,9 +1289,50 @@ async def test_douban_wish_reconcile_publishes_wish_at_desc_order_to_redis(sessi
             return httpx.Response(200, json={"Id": "u1", "Configuration": {"OrderedViews": ["674025"]}})
         if path == "/Users/u1/Views":
             return httpx.Response(200, json={"Items": [{"Id": "674025", "Name": "合集", "CollectionType": "boxsets"}]})
+        if path == "/Library/VirtualFolders":
+            return httpx.Response(200, json=[])
+        if path == "/Items" and request.url.params.get("IncludeItemTypes") == "BoxSet":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {
+                            "Id": "col_wish_1",
+                            "Name": col_state["name"],
+                            "Tags": list(col_state["tags"]),
+                        }
+                    ]
+                },
+            )
+        if path == "/Users/u1/Items/col_wish_1":
+            return httpx.Response(
+                200,
+                json={"Id": "col_wish_1", "Type": "BoxSet", "Name": col_state["name"], "Tags": col_state["tags"]},
+            )
+        if request.method == "POST" and path == "/Items/col_wish_1":
+            body = json.loads(request.content.decode())
+            col_state["name"] = body.get("Name", col_state["name"])
+            return httpx.Response(204)
+        if request.method == "POST" and path == "/Items/col_wish_1/Tags/Add":
+            body = json.loads(request.content.decode())
+            for tag_obj in body.get("Tags") or []:
+                if tag_obj.get("Name") and tag_obj["Name"] not in col_state["tags"]:
+                    col_state["tags"].append(tag_obj["Name"])
+            return httpx.Response(204)
         if path == "/Users/u1/Items":
             if request.url.params.get("IncludeItemTypes") == "BoxSet":
-                return httpx.Response(200, json={"Items": [{"Id": "col_wish_1", "Name": "豆瓣想看"}]})
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": [
+                            {
+                                "Id": "col_wish_1",
+                                "Name": col_state["name"],
+                                "Tags": list(col_state["tags"]),
+                            }
+                        ]
+                    },
+                )
             if request.url.params.get("ParentId") == "col_wish_1":
                 return httpx.Response(200, json={"Items": [{"Id": "emby_old"}, {"Id": "emby_new"}], "TotalRecordCount": 2})
             return httpx.Response(
@@ -1312,14 +1371,529 @@ async def test_douban_wish_reconcile_publishes_wish_at_desc_order_to_redis(sessi
         session, settings, emby=emby, redis=fake_redis, only_if_dirty=False
     )
     assert res["ok"] is True
+    assert col_state["name"] == "豆瓣想看 · admin"
+    assert "sw_wish_owner:u1" in col_state["tags"]
 
     rules = await load_all_collection_orders(redis=fake_redis)
     assert "col_wish_1" in rules
     rule = rules["col_wish_1"]
-    assert rule.kind == "douban_wish"
+    assert rule.kind == "douban_wish:u1"
     assert rule.title_prefix_template == ""
     assert rule.ranks == {"emby_new": 1, "emby_old": 2}
     assert rule.tmdb_ranks == {"tv:65770": 1, "movie:438631": 2}
+
+    owners = await load_all_wish_owners(redis=fake_redis)
+    assert "col_wish_1" in owners
+    assert owners["col_wish_1"].owner_user_id == "u1"
+    assert owners["col_wish_1"].display_name == "豆瓣想看"
+
+
+@pytest.mark.asyncio
+async def test_alembic_migration_0009_creates_bindings_and_emby_user_id(tmp_path: Path):
+    db_file = tmp_path / "migration_0009_test.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    try:
+        await upgrade_database(engine)
+        async with engine.connect() as conn:
+            tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+            binding_cols = await conn.run_sync(
+                lambda c: {col["name"] for col in inspect(c).get_columns("douban_wish_bindings")}
+            )
+            item_cols = await conn.run_sync(
+                lambda c: {col["name"] for col in inspect(c).get_columns("douban_wish_items")}
+            )
+        assert "douban_wish_bindings" in tables
+        assert {
+            "emby_user_id",
+            "emby_user_name",
+            "douban_user_id",
+            "douban_cookie_encrypted",
+            "emby_collection_id",
+            "auto_subscribe",
+            "sync_removals",
+            "max_items",
+        }.issubset(binding_cols)
+        assert "emby_user_id" in item_cols
+    finally:
+        await engine.dispose()
+
+
+def test_douban_wish_default_poster_render_and_fingerprint():
+    import io
+    from PIL import Image
+    from internal.discovery.douban_poster import (
+        compute_wish_default_poster_fingerprint,
+        is_wish_default_poster_fingerprint,
+        render_douban_wish_default_poster,
+    )
+
+    raw = render_douban_wish_default_poster(collection_name="豆瓣想看")
+    assert raw[:2] == b"\xff\xd8"
+    with Image.open(io.BytesIO(raw)) as img:
+        assert img.size == (600, 900)
+
+    fp1 = compute_wish_default_poster_fingerprint("豆瓣想看")
+    fp2 = compute_wish_default_poster_fingerprint("我的想看")
+    assert is_wish_default_poster_fingerprint(fp1) is True
+    assert is_wish_default_poster_fingerprint("other:12345") is False
+    assert is_wish_default_poster_fingerprint(None) is False
+    assert fp1 != fp2
+
+
+@pytest.mark.asyncio
+async def test_douban_wish_multi_user_isolation_default_cover_and_unbind(session):
+    """Two Emby users (admin bound via legacy migration, ajun unbound):
+    - admin claims legacy boxset, gets renamed + tagged + native collage;
+    - ajun gets empty personal boxset + emerald default cover + BlockedTags hiding admin's wish tag;
+    - when ajun later binds and adds a playable movie, default cover is deleted to restore native collage;
+    - when ajun unbinds, collection becomes empty again, default cover is re-uploaded, and library movie stays intact.
+    """
+    from internal.db.models import DoubanWishBinding
+    from internal.discovery.douban_wish import unbind_douban_wish_binding
+    from internal.emby.collection_order import load_all_wish_owners
+
+    m_admin = await _create_playable_item(
+        session, item_id="qmi_mu_admin", title="沙丘", media_type=MediaType.movie, tmdb_id="438631", year=2021
+    )
+    m_ajun = await _create_playable_item(
+        session, item_id="qmi_mu_ajun", title="星际穿越", media_type=MediaType.movie, tmdb_id="157336", year=2014
+    )
+    # Legacy row with emby_user_id="" belonging to old global douban_user_id="160258445".
+    session.add(
+        DoubanWishItem(
+            emby_user_id="",
+            douban_user_id="160258445",
+            douban_id="3001114",
+            title="沙丘",
+            year=2021,
+            douban_type="movie",
+            status="active",
+            tmdb_id="438631",
+            media_type=MediaType.movie,
+            match_status="matched",
+            media_item_id=m_admin.id,
+        )
+    )
+    await session.flush()
+
+    boxsets: dict[str, dict] = {
+        "col_legacy": {"Id": "col_legacy", "Name": "豆瓣想看", "Tags": [], "Items": ["emby_dune"], "HasPrimary": True}
+    }
+    user_policies: dict[str, dict] = {
+        "u_admin": {"IsAdministrator": True, "IsDisabled": False, "BlockedTags": []},
+        "u_ajun": {"IsAdministrator": False, "IsDisabled": False, "BlockedTags": ["keep_custom_tag"]},
+    }
+    uploaded_covers: list[str] = []
+    deleted_covers: list[str] = []
+    next_col_seq = {"n": 1}
+
+    def emby_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/Users":
+            return httpx.Response(
+                200,
+                json=[
+                    {"Id": "u_admin", "Name": "admin", "Policy": dict(user_policies["u_admin"])},
+                    {"Id": "u_ajun", "Name": "ajun", "Policy": dict(user_policies["u_ajun"])},
+                ],
+            )
+        if request.method == "GET" and path in {"/Users/u_admin", "/Users/u_ajun"}:
+            uid = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    "Id": uid,
+                    "Name": "admin" if uid == "u_admin" else "ajun",
+                    "Policy": dict(user_policies[uid]),
+                    "Configuration": {"OrderedViews": ["view_boxsets"]},
+                },
+            )
+        if request.method == "POST" and path.endswith("/Policy") and path.startswith("/Users/"):
+            uid = path.split("/")[2]
+            user_policies[uid] = json.loads(request.content.decode())
+            return httpx.Response(204)
+        if path.endswith("/Views") and path.startswith("/Users/"):
+            return httpx.Response(
+                200,
+                json={"Items": [{"Id": "view_boxsets", "Name": "合集", "CollectionType": "boxsets"}]},
+            )
+        if path == "/Library/VirtualFolders":
+            return httpx.Response(200, json=[])
+        if request.method == "GET" and path == "/Items" and request.url.params.get("IncludeItemTypes") == "BoxSet":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {"Id": c["Id"], "Name": c["Name"], "Tags": list(c["Tags"])}
+                        for c in boxsets.values()
+                    ]
+                },
+            )
+        if request.method == "POST" and path == "/Collections":
+            cid = f"col_new_{next_col_seq['n']}"
+            next_col_seq["n"] += 1
+            raw_ids = [i for i in (request.url.params.get("Ids") or "").split(",") if i]
+            boxsets[cid] = {
+                "Id": cid,
+                "Name": request.url.params.get("Name") or "豆瓣想看",
+                "Tags": [],
+                "Items": raw_ids,
+                "HasPrimary": False,
+            }
+            return httpx.Response(200, json={"Id": cid})
+        if path.startswith("/Collections/") and path.endswith("/Items"):
+            cid = path.split("/")[2]
+            ids = [i for i in (request.url.params.get("Ids") or "").split(",") if i]
+            if request.method == "POST":
+                for i in ids:
+                    if i not in boxsets[cid]["Items"]:
+                        boxsets[cid]["Items"].append(i)
+                return httpx.Response(204)
+            if request.method == "DELETE":
+                boxsets[cid]["Items"] = [i for i in boxsets[cid]["Items"] if i not in ids]
+                return httpx.Response(204)
+        if request.method == "POST" and path.startswith("/Items/") and path.endswith("/Tags/Add"):
+            cid = path.split("/")[2]
+            body = json.loads(request.content.decode())
+            for t in body.get("Tags") or []:
+                if t.get("Name") and t["Name"] not in boxsets[cid]["Tags"]:
+                    boxsets[cid]["Tags"].append(t["Name"])
+            return httpx.Response(204)
+        if request.method == "GET" and path.startswith("/Users/") and "/Items/" in path:
+            cid = path.rsplit("/", 1)[-1]
+            col = boxsets.get(cid)
+            if col is None:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"Id": cid, "Type": "BoxSet", "Name": col["Name"], "Tags": list(col["Tags"])})
+        if request.method == "POST" and path.startswith("/Items/") and path.count("/") == 2:
+            cid = path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode())
+            if cid in boxsets and body.get("Name"):
+                boxsets[cid]["Name"] = body["Name"]
+            return httpx.Response(204)
+        if path.startswith("/Items/") and path.endswith("/Images"):
+            cid = path.split("/")[2]
+            return httpx.Response(
+                200,
+                json=[{"ImageType": "Primary", "Path": "/tmp/p.jpg"}] if boxsets.get(cid, {}).get("HasPrimary") else [],
+            )
+        if request.method == "POST" and path.startswith("/Items/") and path.endswith("/Images/Primary"):
+            cid = path.split("/")[2]
+            uploaded_covers.append(cid)
+            boxsets[cid]["HasPrimary"] = True
+            return httpx.Response(204)
+        if request.method == "DELETE" and path.startswith("/Items/") and path.endswith("/Images/Primary"):
+            cid = path.split("/")[2]
+            deleted_covers.append(cid)
+            boxsets[cid]["HasPrimary"] = False
+            return httpx.Response(204)
+        if request.method == "POST" and path.startswith("/Items/") and path.endswith("/Refresh"):
+            return httpx.Response(204)
+        if request.method == "GET" and path.endswith("/Items") and path.startswith("/Users/"):
+            if request.url.params.get("IncludeItemTypes") == "BoxSet":
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": [
+                            {"Id": c["Id"], "Name": c["Name"], "Tags": list(c["Tags"])}
+                            for c in boxsets.values()
+                        ]
+                    },
+                )
+            pid = request.url.params.get("ParentId")
+            if pid and pid in boxsets:
+                return httpx.Response(
+                    200,
+                    json={"Items": [{"Id": i} for i in boxsets[pid]["Items"]], "TotalRecordCount": len(boxsets[pid]["Items"])},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {
+                            "Id": "emby_dune",
+                            "Type": "Movie",
+                            "Name": "沙丘",
+                            "Path": "/media/STRM/电影/沙丘 (2021)/沙丘.strm",
+                            "ProviderIds": {"Tmdb": "438631", "streamweave": m_admin.id},
+                        },
+                        {
+                            "Id": "emby_interstellar",
+                            "Type": "Movie",
+                            "Name": "星际穿越",
+                            "Path": "/media/STRM/电影/星际穿越 (2014)/星际穿越.strm",
+                            "ProviderIds": {"Tmdb": "157336", "streamweave": m_ajun.id},
+                        },
+                    ],
+                    "TotalRecordCount": 2,
+                },
+            )
+        return httpx.Response(204)
+
+    fake_redis = _FakeRedisHash()
+    settings = _test_settings(douban_user_id="160258445")
+    emby = EmbyClient(settings, transport=httpx.MockTransport(emby_handler))
+
+    # Step 1: Initial reconcile migrates admin and initializes empty boxset + default cover for ajun.
+    res1 = await reconcile_douban_wish_emby_collection(
+        session, settings, emby=emby, redis=fake_redis, only_if_dirty=False
+    )
+    assert res1["ok"] is True
+    assert boxsets["col_legacy"]["Name"] == "豆瓣想看 · admin"
+    assert "sw_wish_owner:u_admin" in boxsets["col_legacy"]["Tags"]
+    assert boxsets["col_legacy"]["Items"] == ["emby_dune"]
+
+    ajun_binding = (
+        await session.execute(select(DoubanWishBinding).where(DoubanWishBinding.emby_user_id == "u_ajun"))
+    ).scalar_one()
+    ajun_col_id = ajun_binding.emby_collection_id
+    assert ajun_col_id is not None and ajun_col_id != "col_legacy"
+    assert boxsets[ajun_col_id]["Name"] == "豆瓣想看 · ajun"
+    assert "sw_wish_owner:u_ajun" in boxsets[ajun_col_id]["Tags"]
+    assert boxsets[ajun_col_id]["Items"] == []
+    assert uploaded_covers == [ajun_col_id]  # default emerald cover uploaded for empty boxset
+    assert "sw_wish_owner:u_admin" in user_policies["u_ajun"]["BlockedTags"]
+    assert "keep_custom_tag" in user_policies["u_ajun"]["BlockedTags"]
+    assert "sw_wish_owner:u_ajun" not in user_policies["u_ajun"]["BlockedTags"]
+
+    owners = await load_all_wish_owners(redis=fake_redis)
+    assert owners["col_legacy"].owner_user_id == "u_admin"
+    assert owners[ajun_col_id].owner_user_id == "u_ajun"
+
+    # Step 2: ajun binds a Douban account with one playable movie -> default cover deleted to restore native collage.
+    ajun_binding.douban_user_id = "99887766"
+    session.add(
+        DoubanWishItem(
+            emby_user_id="u_ajun",
+            douban_user_id="99887766",
+            douban_id="1889243",
+            title="星际穿越",
+            year=2014,
+            douban_type="movie",
+            status="active",
+            tmdb_id="157336",
+            media_type=MediaType.movie,
+            match_status="matched",
+            media_item_id=m_ajun.id,
+        )
+    )
+    await session.flush()
+
+    res2 = await reconcile_douban_wish_emby_collection(
+        session, settings, emby=emby, redis=fake_redis, only_if_dirty=False, emby_user_id="u_ajun"
+    )
+    assert res2["ok"] is True
+    assert boxsets[ajun_col_id]["Items"] == ["emby_interstellar"]
+    assert deleted_covers == [ajun_col_id]
+
+    # Step 3: ajun unbinds -> collection cleared to empty, default cover re-uploaded, library movie preserved.
+    unbind_res = await unbind_douban_wish_binding(
+        session, settings, "u_ajun", emby=emby, redis=fake_redis
+    )
+    assert unbind_res["ok"] is True
+    assert boxsets[ajun_col_id]["Items"] == []
+    assert uploaded_covers == [ajun_col_id, ajun_col_id]
+    assert (await session.get(MediaItem, m_ajun.id)) is not None
+
+
+@pytest.mark.asyncio
+async def test_douban_wish_shared_watchlist_protection_and_trigger_user_attribution(session, monkeypatch):
+    """When two Emby users wish the same uncollected movie:
+    - trigger attribution lists both users;
+    - when user A un-wishes it, user B's shared WatchlistEntry is NOT unsubscribed;
+    - auth failure incident for user B includes user B's name in title and scoped dedup key.
+    """
+    from internal.db.models import DoubanWishBinding, Incident
+    from internal.discovery.douban import DoubanAuthError, DoubanWishEntry, DoubanWishFetchResult
+    from internal.discovery.douban_wish import resolve_wish_trigger_users
+    import internal.discovery.douban_wish as dw_mod
+
+    session.add_all(
+        [
+            DoubanWishBinding(emby_user_id="u_a", emby_user_name="Alice", douban_user_id="1001", auto_subscribe=True),
+            DoubanWishBinding(emby_user_id="u_b", emby_user_name="Bob", douban_user_id="1002", auto_subscribe=True),
+        ]
+    )
+    await session.flush()
+
+    shared_entry = DoubanWishEntry(douban_id="3999999", title="未来大片", year=2026, douban_type="movie")
+    wish_lists: dict[str, list[DoubanWishEntry]] = {"1001": [shared_entry], "1002": [shared_entry]}
+    auth_fail_for: set[str] = set()
+
+    async def fake_wish_list(self, user_id: str, *, cookie: str = "", limit: int = 500):
+        if user_id in auth_fail_for:
+            raise DoubanAuthError("Cookie 已失效")
+        return DoubanWishFetchResult(
+            items=list(wish_lists.get(user_id, [])),
+            total=len(wish_lists.get(user_id, [])),
+            channel="rexxar_cookie",
+            is_complete_snapshot=True,
+        )
+
+    async def fake_resolve_row(tmdb, row, **kwargs):
+        return {"tmdb_id": "990011", "media_type": "movie", "title": row["title"], "year": row["year"]}
+
+    async def fake_details(self, media_type: str, tmdb_id: str):
+        return {"id": int(tmdb_id), "title": "未来大片", "release_date": "2026-06-01"}
+
+    monkeypatch.setattr(DoubanClient, "user_wish_list", fake_wish_list)
+    monkeypatch.setattr(dw_mod, "_resolve_douban_row", fake_resolve_row)
+    monkeypatch.setattr(TMDBClient, "details", fake_details)
+
+    settings = _test_settings(emby_url="", emby_api_key="")
+    res1 = await sync_douban_wish(session, settings)
+    assert res1.skipped is False
+    assert res1.subscribed_new == 1  # shared WatchlistEntry created once
+
+    watch_entries = (await session.execute(select(WatchlistEntry))).scalars().all()
+    assert len(watch_entries) == 1
+    triggers = await resolve_wish_trigger_users(session, watchlist_entry_ids=[watch_entries[0].id])
+    assert set(triggers) == {"Alice", "Bob"}
+
+    # Alice removes the movie from her Douban wish list, Bob still wants it.
+    wish_lists["1001"] = []
+    res2 = await sync_douban_wish(session, settings, emby_user_id="u_a")
+    assert res2.removed == 1
+    assert res2.unsubscribed == 0
+    assert len((await session.execute(select(WatchlistEntry))).scalars().all()) == 1
+    assert await resolve_wish_trigger_users(session, watchlist_entry_ids=[watch_entries[0].id]) == ["Bob"]
+
+    # Bob's cookie expires -> scoped incident with Bob's username in title.
+    auth_fail_for.add("1002")
+    await sync_douban_wish(session, settings, emby_user_id="u_b")
+    inc = (
+        await session.execute(select(Incident).where(Incident.dedup_key == "douban:auth_failed:u_b"))
+    ).scalar_one_or_none()
+    assert inc is not None
+    assert "Bob" in inc.title
+
+
+@pytest.mark.asyncio
+async def test_douban_wish_multi_user_bindings_and_qr_routes(client, auth_headers, session, monkeypatch):
+    from internal.discovery.douban import DoubanWishEntry, DoubanWishFetchResult
+    from internal.discovery.douban_qr import DoubanQRLoginManager
+    import apps.api.routes.settings as settings_route_module
+
+    async def fake_list_users(self):
+        return [
+            {"id": "u_admin", "name": "admin", "is_admin": True, "disabled": False},
+            {"id": "u_ajun", "name": "ajun", "is_admin": False, "disabled": False},
+        ]
+
+    async def fake_wish_list(self, user_id: str, *, cookie: str = "", limit: int = 500):
+        return DoubanWishFetchResult(
+            items=[DoubanWishEntry(douban_id="1292052", title="肖申克的救赎", year=1994, douban_type="movie")],
+            total=3,
+            channel="rexxar_cookie",
+            is_complete_snapshot=True,
+        )
+
+    monkeypatch.setattr(EmbyClient, "list_users", fake_list_users)
+    monkeypatch.setattr(DoubanClient, "user_wish_list", fake_wish_list)
+
+    # Enable Emby in settings so bindings auto-discover active Emby users.
+    await client.patch(
+        "/api/v1/settings",
+        headers=auth_headers,
+        json={"values": {"emby_url": "http://emby.test:8096", "emby_api_key": "emby-k"}},
+    )
+
+    # 1. GET /bindings lists both active users (default auto_subscribe=True, initially unbound).
+    r_list = await client.get("/api/v1/douban-wish/bindings", headers=auth_headers)
+    assert r_list.status_code == 200, r_list.text
+    b_data = r_list.json()
+    assert b_data["total_users"] == 2
+    assert b_data["bound_users"] == 0
+    by_uid = {b["emby_user_id"]: b for b in b_data["bindings"]}
+    assert by_uid["u_admin"]["auto_subscribe"] is True
+    assert by_uid["u_ajun"]["bound"] is False
+
+    # 2. PUT /bindings/u_ajun binds manually and validates connectivity.
+    r_put = await client.put(
+        "/api/v1/douban-wish/bindings/u_ajun",
+        headers=auth_headers,
+        json={
+            "douban_user_id": "https://www.douban.com/people/77889900/",
+            "douban_cookie": 'dbcl2="77889900:secret"',
+            "auto_subscribe": True,
+            "sync_removals": True,
+            "max_items": 200,
+        },
+    )
+    assert r_put.status_code == 200, r_put.text
+    assert r_put.json()["binding"]["douban_user_id"] == "77889900"
+    assert r_put.json()["binding"]["cookie_configured"] is True
+
+    r_val = await client.post(
+        "/api/v1/douban-wish/bindings/u_ajun/validate",
+        headers=auth_headers,
+        json={},
+    )
+    assert r_val.status_code == 200
+    assert r_val.json()["ok"] is True
+    assert "3 部" in r_val.json()["message"]
+
+    # 3. Scoped QR login binds u_admin directly to its DoubanWishBinding and queues targeted sync.
+    def qr_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/passport/login_popup":
+            return httpx.Response(200, text="<html></html>", headers={"Set-Cookie": "bid=b123; Path=/"})
+        if path == "/j/mobile/login/qrlogin_code":
+            return httpx.Response(
+                200,
+                json={"status": "success", "payload": {"code": "qr|ADMIN", "login_url": "https://accounts.douban.com/qr?c=1"}},
+            )
+        if path == "/j/mobile/login/qrlogin_status":
+            return httpx.Response(
+                200,
+                json={"status": "success", "payload": {"login_status": "login"}},
+                headers={"Set-Cookie": 'dbcl2="160258445:tok"; Path=/; Domain=.douban.com'},
+            )
+        if path == "/mine/":
+            return httpx.Response(200, text="<html><title>大帅的豆瓣</title></html>")
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        settings_route_module,
+        "douban_qr_manager",
+        DoubanQRLoginManager(transport=httpx.MockTransport(qr_handler)),
+    )
+    r_qr_start = await client.post(
+        "/api/v1/settings/douban/qr/start",
+        headers=auth_headers,
+        json={"emby_user_id": "u_admin", "emby_user_name": "admin"},
+    )
+    assert r_qr_start.status_code == 200
+    assert r_qr_start.json()["emby_user_id"] == "u_admin"
+    sid = r_qr_start.json()["session_id"]
+
+    r_qr_poll = await client.get(f"/api/v1/settings/douban/qr/{sid}", headers=auth_headers)
+    assert r_qr_poll.status_code == 200
+    poll_json = r_qr_poll.json()
+    assert poll_json["status"] == "confirmed"
+    assert poll_json["emby_user_id"] == "u_admin"
+    assert poll_json["user_id"] == "160258445"
+
+    r_sum_admin = await client.get("/api/v1/douban-wish/summary?emby_user_id=u_admin", headers=auth_headers)
+    assert r_sum_admin.status_code == 200
+    assert r_sum_admin.json()["douban_user_id"] == "160258445"
+    assert r_sum_admin.json()["douban_nickname"] == "大帅的豆瓣"
+
+    # 4. DELETE /bindings/u_ajun unbinds safely (disable Emby call here via stub reconcile).
+    async def fake_reconcile(*args, **kwargs):
+        return {"ok": True, "added": 0, "removed": 0, "in_emby_collection": 0}
+
+    import internal.discovery.douban_wish as dw_mod
+    monkeypatch.setattr(dw_mod, "reconcile_douban_wish_emby_collection", fake_reconcile)
+    r_del = await client.delete("/api/v1/douban-wish/bindings/u_ajun", headers=auth_headers)
+    assert r_del.status_code == 200, r_del.text
+    assert r_del.json()["ok"] is True
+
+    r_list2 = await client.get("/api/v1/douban-wish/bindings", headers=auth_headers)
+    by_uid2 = {b["emby_user_id"]: b for b in r_list2.json()["bindings"]}
+    assert by_uid2["u_ajun"]["bound"] is False
+    assert by_uid2["u_admin"]["bound"] is True
+
 
 
 

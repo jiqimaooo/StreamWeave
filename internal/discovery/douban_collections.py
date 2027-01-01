@@ -77,6 +77,9 @@ _SEASON_STRIP_RE = re.compile(
 _EPILOGUE_STRIP_RE = re.compile(r"\s*(?:终结篇|完结篇|特别篇|前篇|后篇)$")
 
 _sync_lock = asyncio.Lock()
+_FALLBACK_TMDB_MISS_TTL_SECONDS = 24 * 3600
+_FALLBACK_TMDB_MISS_MAX = 2048
+_FALLBACK_TMDB_MISS_CACHE: dict[tuple[Literal["movie", "tv"], str, int | None], float] = {}
 _local_sync_state: dict[str, Any] = {
     "running": False,
     "active_keys": [],
@@ -880,28 +883,79 @@ async def _ensure_chart_targets_queued(
         return {"created": 0, "tagged": 0, "tmdb_resolved": 0}
 
     tmdb_resolved = 0
-    tmdb_client = tmdb
-    if any(not e.tmdb_id for e in missing_entries):
-        tmdb_client = tmdb_client or TMDBClient(settings)
+    # Reuse already-resolved tmdb_id for the same douban_id across charts before hitting TMDB.
+    missing_douban_ids = sorted(
+        {str(e.douban_id).strip() for e in missing_entries if not e.tmdb_id and e.douban_id}
+    )
+    if missing_douban_ids:
+        known_rows = (
+            await session.execute(
+                select(DoubanChartEntry.douban_id, DoubanChartEntry.tmdb_id).where(
+                    DoubanChartEntry.douban_id.in_(missing_douban_ids),
+                    DoubanChartEntry.tmdb_id.is_not(None),
+                    DoubanChartEntry.tmdb_id != "",
+                )
+            )
+        ).all()
+        known_by_douban = {str(did): str(tid) for did, tid in known_rows if did and tid}
+        for entry in missing_entries:
+            if not entry.tmdb_id and entry.douban_id in known_by_douban:
+                entry.tmdb_id = known_by_douban[entry.douban_id]
+                tmdb_resolved += 1
+
+    unresolved = [e for e in missing_entries if not e.tmdb_id]
+    if unresolved:
+        use_neg_cache = tmdb is None
+        tmdb_client = tmdb or TMDBClient(settings)
         if tmdb_client.configured:
-            for entry in missing_entries:
-                if entry.tmdb_id:
-                    continue
+            now_mono = time.monotonic()
+            if use_neg_cache:
+                for cached_key in list(_FALLBACK_TMDB_MISS_CACHE):
+                    if _FALLBACK_TMDB_MISS_CACHE[cached_key] <= now_mono:
+                        _FALLBACK_TMDB_MISS_CACHE.pop(cached_key, None)
+
+            unique_queries: dict[tuple[Literal["movie", "tv"], str, int | None], list[DoubanChartEntry]] = {}
+            for entry in unresolved:
                 spec = DOUBAN_COLLECTION_MAP.get(entry.chart_key)
                 media_kind: Literal["movie", "tv"] = (
                     spec.media_type
                     if spec
                     else ("tv" if entry.media_type == MediaType.tv else "movie")
                 )
-                resolved_tid = await _fallback_tmdb_same_year_match(
-                    tmdb_client,
-                    media_kind=media_kind,
-                    title=entry.title,
-                    year=entry.year,
+                qkey = (media_kind, str(entry.title or "").strip(), entry.year)
+                if use_neg_cache and _FALLBACK_TMDB_MISS_CACHE.get(qkey, 0.0) > now_mono:
+                    continue
+                unique_queries.setdefault(qkey, []).append(entry)
+
+            if unique_queries:
+                sem = asyncio.Semaphore(6)
+
+                async def _lookup_one(
+                    qkey: tuple[Literal["movie", "tv"], str, int | None],
+                ) -> tuple[tuple[Literal["movie", "tv"], str, int | None], str | None]:
+                    mk, title_text, yr = qkey
+                    async with sem:
+                        tid = await _fallback_tmdb_same_year_match(
+                            tmdb_client,
+                            media_kind=mk,
+                            title=title_text,
+                            year=yr,
+                        )
+                        return qkey, tid
+
+                outcomes = await asyncio.gather(
+                    *(_lookup_one(qkey) for qkey in unique_queries)
                 )
-                if resolved_tid:
-                    entry.tmdb_id = resolved_tid
-                    tmdb_resolved += 1
+                for qkey, resolved_tid in outcomes:
+                    if resolved_tid:
+                        for entry in unique_queries[qkey]:
+                            entry.tmdb_id = resolved_tid
+                            tmdb_resolved += 1
+                    elif use_neg_cache:
+                        if len(_FALLBACK_TMDB_MISS_CACHE) >= _FALLBACK_TMDB_MISS_MAX:
+                            oldest = next(iter(_FALLBACK_TMDB_MISS_CACHE))
+                            _FALLBACK_TMDB_MISS_CACHE.pop(oldest, None)
+                        _FALLBACK_TMDB_MISS_CACHE[qkey] = now_mono + _FALLBACK_TMDB_MISS_TTL_SECONDS
 
     all_targets = list((await session.execute(select(CatalogTarget))).scalars().all())
     by_key: dict[tuple[MediaType, str], CatalogTarget] = {
@@ -1001,7 +1055,8 @@ async def sync_douban_collection_data(
             by_title_key=by_title_key,
         )
         if local_item_id and local_tmdb:
-            known_cache[douban_id] = (local_tmdb, default_type)
+            if douban_id:
+                known_cache[douban_id] = (local_tmdb, default_type)
             return local_tmdb, default_type
 
         if not tmdb_ready:
@@ -1046,7 +1101,8 @@ async def sync_douban_collection_data(
                     matched = {"tmdb_id": fallback_tid}
             if matched and matched.get("tmdb_id"):
                 tid = str(matched["tmdb_id"])
-                known_cache[douban_id] = (tid, default_type)
+                if douban_id:
+                    known_cache[douban_id] = (tid, default_type)
                 return tid, default_type
         return local_tmdb, default_type
 
@@ -1062,6 +1118,18 @@ async def sync_douban_collection_data(
         if not raw_rows:
             results[chart_key] = {"ok": False, "fetched": 0, "message": "豆瓣返回空榜单，保留原有缓存"}
             continue
+
+        # Deduplicate by non-empty douban_id before concurrent resolution so
+        # known_cache never experiences redundant lookups for duplicate rows.
+        dedup_raw_rows: list[dict[str, Any]] = []
+        pre_seen_douban: set[str] = set()
+        for row in raw_rows:
+            did = str(row.get("douban_id") or "").strip()
+            if not did or did in pre_seen_douban:
+                continue
+            pre_seen_douban.add(did)
+            dedup_raw_rows.append(row)
+        raw_rows = dedup_raw_rows
 
         resolved_pairs = await asyncio.gather(
             *(_resolve_row(row, spec.media_type) for row in raw_rows)
@@ -1242,7 +1310,11 @@ async def publish_boxsets_root_order(
     if not collections:
         return False
 
+    from internal.emby.client import WISH_OWNER_TAG_PREFIX
+    from internal.emby.collection_order import load_all_wish_owners
+
     wish_name = str(settings.douban_wish_collection_name or "").strip() or "豆瓣想看"
+    wish_prefix = f"{wish_name} · "
     weight_by_name: dict[str, int] = {wish_name: 1}
     for offset, spec in enumerate(
         sorted(DOUBAN_COLLECTION_CATALOG, key=lambda item: item.sort_weight),
@@ -1254,8 +1326,28 @@ async def publish_boxsets_root_order(
     for col in collections:
         col_id = str(col.get("id") or "").strip()
         col_name = str(col.get("name") or "").strip()
-        if col_id and col_name in weight_by_name:
+        if not col_id:
+            continue
+        tags_ci = [str(t or "").strip().lower() for t in (col.get("tags") or [])]
+        is_personal_wish = (
+            any(tag.startswith(WISH_OWNER_TAG_PREFIX) for tag in tags_ci)
+            or col_name == wish_name
+            or col_name.startswith(wish_prefix)
+        )
+        if is_personal_wish:
+            ranks[col_id] = 1
+        elif col_name in weight_by_name:
             ranks[col_id] = weight_by_name[col_name]
+
+    # Include known empty personal Wish BoxSets (Emby 4.9.x omits ChildCount == 0 BoxSets from list_collections).
+    try:
+        known_owners = await load_all_wish_owners(redis=redis)
+        for owner_cid in known_owners:
+            if owner_cid:
+                ranks[owner_cid] = 1
+    except Exception:  # noqa: BLE001
+        pass
+
     if not ranks:
         return False
 

@@ -243,19 +243,22 @@ async def test_select_candidates_respects_library_switches_and_upgrades_in_place
                 status=CatalogTargetStatus.matched,
                 matched_media_item_id=hot_tv.id,
             ),
-            SearchIndexEntry(
-                share_url="https://pan.quark.cn/s/uhd4kmovie",
-                raw_title="星际测试片 2024 4K REMUX 杜比视界",
-                normalized_text="星际测试片20244kremux",
-                status="available",
-            ),
-            SearchIndexEntry(
-                share_url="https://pan.quark.cn/s/uhd4kshow",
-                raw_title="热播测试剧 2025 4K 2160p 全集",
-                normalized_text="热播测试剧20254k2160p",
-                status="available",
-            ),
         ]
+    )
+    from internal.discovery.search_index import SearchCandidate, store_candidates
+
+    await store_candidates(
+        session,
+        [
+            SearchCandidate(
+                share_url="https://pan.quark.cn/s/uhd4kmovie",
+                title="星际测试片 2024 4K REMUX 杜比视界",
+            ),
+            SearchCandidate(
+                share_url="https://pan.quark.cn/s/uhd4kshow",
+                title="热播测试剧 2025 4K 2160p 全集",
+            ),
+        ],
     )
     await session.commit()
 

@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from internal.common.logging import setup_logging
 from internal.common.redis import close_redis_client, get_redis_client
 from adapters.quark.factory import shutdown_quark_adapters
-from internal.config.settings import get_settings
+from internal.config.settings import get_settings, warn_unknown_env_keys
 from internal.db.base import close_db, get_session_factory, init_db
 from internal.db.models import AdminUser
 from internal.security.auth import REFRESHED_TOKEN_HEADER, hash_password
@@ -86,6 +86,8 @@ async def close_playback_clients(app: FastAPI) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from internal.playback.prewarm import shutdown_prewarm_tasks
+    setup_logging()
+    warn_unknown_env_keys()
     async with AsyncExitStack() as stack:
         stack.push_async_callback(close_db)
         stack.push_async_callback(close_redis_client)

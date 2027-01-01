@@ -102,6 +102,9 @@ async def test_excluded_index_entry_is_not_resurrected(session):
 
     # A stale row from an older deployment is invalidated and remains so even
     # when the same URL is seen again with a neutral title.
+    from internal.db.models import SearchIndexTerm
+    from internal.discovery.search_index import index_terms
+
     row = SearchIndexEntry(
         id="stale-book-review",
         share_url=excluded.share_url,
@@ -109,6 +112,7 @@ async def test_excluded_index_entry_is_not_resurrected(session):
         normalized_text="海上钢琴师书评",
         status="available",
     )
+    row.terms = [SearchIndexTerm(term=term) for term in index_terms(excluded.title)]
     session.add(row)
     await session.flush()
     assert await search_local_candidates(session, "海上钢琴师", 1998) == []

@@ -978,3 +978,64 @@ async def test_ensure_chart_targets_queued_backfills_tags_and_resolves_alias(ses
     assert playbook.source == "douban_chart:douban_tv_korean"
     assert playbook.status == CatalogTargetStatus.pending
 
+
+@pytest.mark.asyncio
+async def test_publish_boxsets_root_order_ranks_all_per_user_wish_collections_first():
+    from internal.discovery.douban_collections import publish_boxsets_root_order
+    from internal.emby.collection_order import load_all_collection_orders
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/Users":
+            return httpx.Response(
+                200,
+                json=[{"Id": "u1", "Name": "admin", "Policy": {"IsAdministrator": True, "IsDisabled": False}}],
+            )
+        if path == "/Users/u1/Views":
+            return httpx.Response(
+                200,
+                json={"Items": [{"Id": "view_boxsets", "Name": "合集", "CollectionType": "boxsets"}]},
+            )
+        if path == "/Library/VirtualFolders":
+            return httpx.Response(
+                200,
+                json=[{"Name": "合集", "CollectionType": "boxsets", "ItemId": "view_boxsets"}],
+            )
+        if path == "/Users/u1/Items" and request.url.params.get("IncludeItemTypes") == "BoxSet":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {"Id": "col_top250", "Name": "豆瓣电影Top250", "Tags": []},
+                        {"Id": "col_wish_admin", "Name": "豆瓣想看 · admin", "Tags": ["sw_wish_owner:u1"]},
+                        {"Id": "col_wish_ajun", "Name": "豆瓣想看 · ajun", "Tags": ["sw_wish_owner:u2"]},
+                        {"Id": "col_weekly", "Name": "一周口碑电影榜", "Tags": []},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    class _HashRedis:
+        def __init__(self) -> None:
+            self.hashes: dict[str, dict[str, str]] = {}
+
+        async def hset(self, key: str, field: str, value: str) -> None:
+            self.hashes.setdefault(key, {})[field] = value
+
+        async def hgetall(self, key: str) -> dict[str, str]:
+            return dict(self.hashes.get(key, {}))
+
+    fake_redis = _HashRedis()
+    settings = _test_settings()
+    emby = EmbyClient(settings, transport=httpx.MockTransport(handler))
+    res = await publish_boxsets_root_order(settings, emby=emby, redis=fake_redis)
+    assert res is True
+
+    rules = await load_all_collection_orders(redis=fake_redis)
+    root = rules["view_boxsets"]
+    assert root.ranks["col_wish_admin"] == 1
+    assert root.ranks["col_wish_ajun"] == 1
+    assert root.ranks["col_top250"] == 2
+    assert root.ranks["col_weekly"] > root.ranks["col_top250"]
+
+

@@ -923,13 +923,14 @@ async def import_catalog_snapshot(
     existing_credits = set((await session.scalars(select(MediaCredit.id))).all())
     existing_files = set((await session.scalars(select(MediaFile.id))).all())
     existing_sources = set((await session.scalars(select(MediaSource.id))).all())
-    existing_targets = {
-        (mt.value, tid): target_id
-        for target_id, mt, tid in (
+    existing_targets: set[tuple[str, str]] = {
+        (mt.value, tid)
+        for mt, tid in (
             await session.execute(
-                select(CatalogTarget.id, CatalogTarget.media_type, CatalogTarget.tmdb_id)
+                select(CatalogTarget.media_type, CatalogTarget.tmdb_id)
             )
         ).all()
+        if tid
     }
     existing_index_urls = set(
         (await session.scalars(select(SearchIndexEntry.share_url))).all()
@@ -1177,7 +1178,7 @@ async def import_catalog_snapshot(
                         matched_media_item_id=mapped_item,
                     )
                 )
-                existing_targets[(mtype.value, tmdb_id)] = tmdb_id
+                existing_targets.add((mtype.value, tmdb_id))
                 counts["catalog_target"] += 1
                 await _maybe_flush()
 

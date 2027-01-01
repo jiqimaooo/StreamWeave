@@ -2514,6 +2514,339 @@ async def test_douban_wish_feishu_panel_qr_login_config_and_items(session, monke
     assert (await get_effective_settings(session)).douban_cookie == ""
 
 
+@pytest.mark.asyncio
+async def test_playback_notify_blocks_prewarm_probe_mid_ranges_and_cross_channel_dups(session, monkeypatch):
+    from internal.config.settings import get_settings
+    from internal.emby import playback_monitor as pm
+    from internal.playback import prewarm as prewarm_mod
+
+    _TOKEN_CACHE.clear()
+    pm._LOCAL_DEDUP.clear()
+    pm._LOCAL_DEDUP_TTL.clear()
+    prewarm_mod._suppress_scheduling.clear()
+    prewarm_mod._probe_notify_suppress_until.clear()
+
+    sent_cards: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/tenant_access_token/internal"):
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "t-dedup", "expire": 7200})
+        if "/open-apis/im/v1/messages" in request.url.path:
+            sent_cards.append(json.loads(body["content"]))
+            return httpx.Response(200, json={"code": 0, "data": {"message_id": f"om_dup_{len(sent_cards)}"}})
+        return httpx.Response(404)
+
+    await save_notification_config(
+        session,
+        enabled=True,
+        channel_type="feishu_app",
+        feishu_app_id="cli_dup_test",
+        feishu_app_secret="sec_dup_test_123",
+        feishu_receive_id="ou_dup_user",
+        notify_on_playback_start=True,
+    )
+    show = MediaItem(id="mi_xlz", media_type=MediaType.tv, title="聊斋", year=2026, tmdb_id="77777")
+    ep30 = MediaEpisode(id="ep_xlz_30", media_item_id="mi_xlz", season_number=1, episode_number=30)
+    ep31 = MediaEpisode(id="ep_xlz_31", media_item_id="mi_xlz", season_number=1, episode_number=31)
+    mf30 = MediaFile(
+        id="mf_xlz_30",
+        media_item_id="mi_xlz",
+        episode_id="ep_xlz_30",
+        filename="新聊斋.S01E30.mkv",
+        logical_path="STRM/电视剧/中国/新聊斋 (2026)/Season 1/新聊斋.2026.S01E30.strm",
+        resolution="4K",
+        hdr_type="HDR",
+        codec="HEVC",
+        status=ItemStatus.active,
+    )
+    mf31 = MediaFile(
+        id="mf_xlz_31",
+        media_item_id="mi_xlz",
+        episode_id="ep_xlz_31",
+        filename="新聊斋.S01E31.mkv",
+        logical_path="STRM/电视剧/中国/新聊斋 (2026)/Season 1/新聊斋.2026.S01E31.strm",
+        resolution="4K",
+        hdr_type="HDR",
+        codec="HEVC",
+        status=ItemStatus.active,
+    )
+    movie = MediaItem(id="mi_mv_dup", media_type=MediaType.movie, title="沙丘2", year=2024, tmdb_id="88888")
+    mf_mv = MediaFile(
+        id="mf_mv_dup",
+        media_item_id="mi_mv_dup",
+        filename="Dune.Part.Two.2024.mkv",
+        resolution="4K",
+        codec="HEVC",
+        status=ItemStatus.active,
+    )
+    session.add_all([show, ep30, ep31, mf30, mf31, movie, mf_mv])
+    await session.commit()
+
+    class _FakeEmbyMulti:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.sessions: list[dict] = []
+            self.activities: list[dict] = []
+
+        async def list_sessions(self) -> list[dict]:
+            return list(self.sessions)
+
+        async def list_activity_log(self, *, limit: int = 20) -> list[dict]:
+            return list(self.activities)
+
+    fake_emby = _FakeEmbyMulti()
+    fake_emby.sessions = [
+        {
+            "Id": "sess_atv_1",
+            "UserName": "admin",
+            "Client": "SenPlayer",
+            "DeviceName": "Apple TV",
+            "NowPlayingItem": {
+                "Id": "emby_ep_30",
+                "Type": "Episode",
+                "SeriesName": "新聊斋",
+                "Name": "飞相相公 (三)",
+                "ProductionYear": 2026,
+                "ParentIndexNumber": 1,
+                "IndexNumber": 30,
+                "Path": "/media/STRM/电视剧/中国/新聊斋 (2026)/Season 1/新聊斋.2026.S01E30.strm",
+                "MediaStreams": [
+                    {"Type": "Video", "Width": 3840, "Height": 2160, "Codec": "hevc", "VideoRangeType": "HDR"}
+                ],
+            },
+        }
+    ]
+    fake_emby.activities = [{"Id": 500, "Type": "playback.stop", "Name": "old", "ItemId": "1"}]
+
+    transport = httpx.MockTransport(handler)
+    settings = get_settings()
+    monitor = pm.PlaybackSessionMonitor(repeat_cooldown_seconds=3600)
+    # Seed baseline BEFORE playback starts
+    empty_emby = _FakeEmbyMulti()
+    empty_emby.activities = list(fake_emby.activities)
+    assert await monitor.poll_once(session, settings, emby_client=empty_emby, notify_transport=transport, now_mono=100.0) == 0
+
+    # 1. Real playback of S01E30 starts (DB title "聊斋" vs Emby SeriesName "新聊斋") -> 1 card sent.
+    ok_ep30 = await pm.notify_playback_started_from_stream(
+        "mf_xlz_30",
+        user_agent="SenPlayer/1.0",
+        client_ip="192.168.1.20",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=fake_emby,
+        notify_transport=transport,
+        now_mono=110.0,
+    )
+    assert ok_ep30 is True
+    assert len(sent_cards) == 1
+    assert "S01E30" in sent_cards[0]["header"]["title"]["content"]
+
+    # 2. Worker polls /Sessions + ActivityLog for the same S01E30 -> deduplicated via shared Emby item & title keys!
+    fake_emby.activities.insert(
+        0,
+        {
+            "Id": 501,
+            "Type": "playback.start",
+            "Name": "admin 在 Apple TV 上开始播放 新聊斋 - S1, Ep30 - 飞相相公 (三)",
+            "ItemId": "emby_ep_30",
+        },
+    )
+    assert await monitor.poll_once(session, settings, emby_client=fake_emby, notify_transport=transport, now_mono=115.0) == 0
+    assert len(sent_cards) == 1
+
+    # 3. 15s later: next-episode prewarm probes S01E31 with Lavf UA while S01E30 is still playing.
+    # Even WITHOUT prewarm suppression flag, episode mismatch must prevent S01E30 session hijacking!
+    ok_ep31_probe = await pm.notify_playback_started_from_stream(
+        "mf_xlz_31",
+        user_agent="Lavf/61.7.100",
+        client_ip="172.30.253.1",
+        range_header="bytes=0-8388607",
+        settle_delay=0,
+        emby_client=fake_emby,
+        notify_transport=transport,
+        now_mono=125.0,
+    )
+    assert ok_ep31_probe is False
+    assert len(sent_cards) == 1
+
+    # Also verify prewarm suppression explicitly blocks active prewarm requests (even non-Lavf).
+    prewarm_mod._suppress_scheduling.add("mf_xlz_31")
+    try:
+        assert (
+            await pm.notify_playback_started_from_stream(
+                "mf_xlz_31",
+                user_agent="SenPlayer/1.0",
+                client_ip="192.168.1.20",
+                settle_delay=0,
+                emby_client=fake_emby,
+                notify_transport=transport,
+                now_mono=126.0,
+            )
+            is False
+        )
+    finally:
+        prewarm_mod._suppress_scheduling.discard("mf_xlz_31")
+    assert len(sent_cards) == 1
+
+    # 3b. SenPlayer pre-buffers next episode S01E31 while Emby is still playing S01E30 tail ->
+    # must defer cleanly to PlaybackSessionMonitor (neither duplicate S01E30 nor premature fallback).
+    ok_ep31_prebuffer = await pm.notify_playback_started_from_stream(
+        "mf_xlz_31",
+        user_agent="SenPlayer/1.0",
+        client_ip="192.168.1.20",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=fake_emby,
+        notify_transport=transport,
+        now_mono=127.0,
+    )
+    assert ok_ep31_prebuffer is False
+    assert len(sent_cards) == 1
+
+    # 4. Mid-file proxy chunk / seek Range request (>0) after cooldown must NOT trigger a fake "started playing".
+    ok_mid_range = await pm.notify_playback_started_from_stream(
+        "mf_xlz_30",
+        user_agent="SenPlayer/1.0",
+        client_ip="192.168.1.20",
+        range_header="bytes=268435456-",
+        settle_delay=0,
+        emby_client=fake_emby,
+        notify_transport=transport,
+        now_mono=5000.0,
+    )
+    assert ok_mid_range is False
+    assert len(sent_cards) == 1
+
+    # 5. User genuinely switches to S01E31 (not poisoned by step 3!) -> sends 1 card for S01E31.
+    fake_emby.sessions[0]["NowPlayingItem"] = {
+        "Id": "emby_ep_31",
+        "Type": "Episode",
+        "SeriesName": "新聊斋",
+        "Name": "龙飞相公 (四)",
+        "ProductionYear": 2026,
+        "ParentIndexNumber": 1,
+        "IndexNumber": 31,
+        "Path": "/media/STRM/电视剧/中国/新聊斋 (2026)/Season 1/新聊斋.2026.S01E31.strm",
+    }
+    ok_ep31_real = await pm.notify_playback_started_from_stream(
+        "mf_xlz_31",
+        user_agent="SenPlayer/1.0",
+        client_ip="192.168.1.20",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=fake_emby,
+        notify_transport=transport,
+        now_mono=180.0,
+    )
+    assert ok_ep31_real is True
+    assert len(sent_cards) == 2
+    assert "S01E31" in sent_cards[1]["header"]["title"]["content"]
+
+    # 6. Cross-channel fallback ("直连观众") vs real Emby user ("admin") within 60s -> only 1 notification!
+    # Also simulate two independent processes sharing Redis via FakeRedis.
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+
+        async def exists(self, key: str) -> int:
+            return 1 if key in self.store else 0
+
+        async def set(self, key: str, value: str, *, ex: int | None = None, nx: bool = False):
+            if nx and key in self.store:
+                return False
+            self.store[key] = value
+            return True
+
+        async def delete(self, key: str) -> int:
+            return 1 if self.store.pop(key, None) is not None else 0
+
+    fake_redis = _FakeRedis()
+
+    async def _fake_get_redis():
+        return fake_redis
+
+    monkeypatch.setattr(pm, "get_redis_client", _fake_get_redis)
+
+    # sw-api sees movie play before Emby reports session -> falls back to "直连观众"
+    no_sess_emby = _FakeEmbyMulti()
+    ok_fallback = await pm.notify_playback_started_from_stream(
+        "mf_mv_dup",
+        user_agent="Infuse/7.7",
+        client_ip="192.168.1.50",
+        settle_delay=0,
+        emby_client=no_sess_emby,
+        notify_transport=transport,
+        now_mono=300.0,
+    )
+    assert ok_fallback is True
+    assert len(sent_cards) == 3
+
+    # Clear process-local cache to simulate separate sw-worker container sharing only Redis.
+    pm._LOCAL_DEDUP.clear()
+    pm._LOCAL_DEDUP_TTL.clear()
+
+    # 4s later, sw-worker sees admin playing the same movie on Apple TV -> suppressed by Redis title_fallback!
+    movie_emby = _FakeEmbyMulti()
+    movie_emby.sessions = [
+        {
+            "Id": "sess_mv_admin",
+            "UserName": "admin",
+            "Client": "Infuse",
+            "DeviceName": "Apple TV",
+            "NowPlayingItem": {
+                "Id": "emby_mv_1",
+                "Type": "Movie",
+                "Name": "沙丘2",
+                "ProductionYear": 2024,
+            },
+        }
+    ]
+    assert await monitor.poll_once(session, settings, emby_client=movie_emby, notify_transport=transport, now_mono=304.0) == 0
+    assert len(sent_cards) == 3
+
+    # 7. Distinct real users (admin vs guest) watching the same movie do NOT block each other via title_recent.
+    pm._LOCAL_DEDUP.clear()
+    pm._LOCAL_DEDUP_TTL.clear()
+    fake_redis.store.clear()
+    dual_emby = _FakeEmbyMulti()
+    dual_emby.sessions = [
+        {
+            "Id": "sess_u1",
+            "UserName": "admin",
+            "Client": "Infuse",
+            "DeviceName": "Apple TV",
+            "NowPlayingItem": {"Id": "emby_mv_9", "Type": "Movie", "Name": "沙丘2", "ProductionYear": 2024},
+        }
+    ]
+    assert await monitor.poll_once(session, settings, emby_client=dual_emby, notify_transport=transport, now_mono=400.0) == 1
+    assert len(sent_cards) == 4
+    dual_emby.sessions.append(
+        {
+            "Id": "sess_u2",
+            "UserName": "guest",
+            "Client": "SenPlayer",
+            "DeviceName": "iPhone",
+            "NowPlayingItem": {"Id": "emby_mv_9", "Type": "Movie", "Name": "沙丘2", "ProductionYear": 2024},
+        }
+    )
+    assert await monitor.poll_once(session, settings, emby_client=dual_emby, notify_transport=transport, now_mono=410.0) == 1
+    assert len(sent_cards) == 5
+
+    # 8. Continuous playback heartbeat keeps dedup alive across long movies (>cooldown) without re-notifying.
+    short_monitor = pm.PlaybackSessionMonitor(repeat_cooldown_seconds=120)
+    assert await short_monitor.poll_once(session, settings, emby_client=dual_emby, notify_transport=transport, now_mono=600.0) == 0
+    # Poll at +70s refreshes active TTL; poll at +130s (past original 120s cooldown) still silent.
+    assert await short_monitor.poll_once(session, settings, emby_client=dual_emby, notify_transport=transport, now_mono=670.0) == 0
+    # Simulate brief Emby session drop then resume at +135s -> refreshed dedup still suppresses duplicate!
+    empty_s = _FakeEmbyMulti()
+    assert await short_monitor.poll_once(session, settings, emby_client=empty_s, notify_transport=transport, now_mono=730.0) == 0
+    assert await short_monitor.poll_once(session, settings, emby_client=dual_emby, notify_transport=transport, now_mono=735.0) == 0
+    assert len(sent_cards) == 5
+
+
+
 
 
 

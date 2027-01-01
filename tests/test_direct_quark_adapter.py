@@ -195,6 +195,29 @@ def test_video_header_accepts_normal_matroska_header():
     assert "Matroska" in reason
 
 
+def test_video_header_accepts_cross_container_renames_but_rejects_corrupt_data():
+    # Anti-censorship shares frequently rename a valid MKV to .mp4 (or vice versa).
+    status, reason = validate_video_header(
+        "S01E29 4KHDR60FPS.mp4", b"\x1a\x45\xdf\xa3\x42\x86\x81\x01"
+    )
+    assert status == "valid"
+    assert "Matroska" in reason
+
+    status, reason = validate_video_header(
+        "Movie.mkv", b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00"
+    )
+    assert status == "valid"
+    assert "ISO-BMFF" in reason
+
+    # Non-video / HTML error payload / image headers must still be rejected.
+    status, _ = validate_video_header("S01E29.mp4", b"<html><body>403 Forbidden</body></html>")
+    assert status == "invalid"
+    status, _ = validate_video_header(
+        "S01E29.mp4", b"\x89PNG\r\n\x1a\n\x1a\x45\xdf\xa3\x42\x86\x81\x01"
+    )
+    assert status == "invalid"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retired", [False, True])
 async def test_direct_personal_file_probe_reads_only_a_bounded_prefix(retired):

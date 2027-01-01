@@ -122,11 +122,8 @@ def _cache_path(root: Path) -> Path:
     return root.parent / CATALOG_CACHE_FILENAME
 
 
-def _load_catalog_cache(root: Path) -> tuple[float, str, list[dict], int] | None:
-    global _catalog_cache
+def _read_catalog_cache_file(root: Path) -> tuple[float, str, list[dict], int] | None:
     root_key = str(root.resolve())
-    if _catalog_cache and _catalog_cache[1] == root_key:
-        return _catalog_cache
     try:
         payload = json.loads(_cache_path(root).read_text(encoding="utf-8"))
         categories = payload["categories"]
@@ -134,9 +131,20 @@ def _load_catalog_cache(root: Path) -> tuple[float, str, list[dict], int] | None
         scanned_at = float(payload["scanned_at"])
         if payload["root"] != root_key or not isinstance(categories, list):
             return None
-    except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+    except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError, OSError):
         return None
-    _catalog_cache = (scanned_at, root_key, categories, strm_count)
+    return (scanned_at, root_key, categories, strm_count)
+
+
+async def _load_catalog_cache(root: Path) -> tuple[float, str, list[dict], int] | None:
+    global _catalog_cache
+    root_key = str(root.resolve())
+    if _catalog_cache and _catalog_cache[1] == root_key:
+        return _catalog_cache
+    loaded = await asyncio.to_thread(_read_catalog_cache_file, root)
+    if loaded is None:
+        return None
+    _catalog_cache = loaded
     return _catalog_cache
 
 
@@ -181,7 +189,7 @@ async def _refresh_catalog_cache_in_background(root: Path) -> None:
 
 async def _catalog_stats(root: Path) -> tuple[list[dict], int]:
     global _catalog_refresh_task
-    cached = _load_catalog_cache(root)
+    cached = await _load_catalog_cache(root)
     if cached:
         if (
             time.time() - cached[0] >= CATALOG_CACHE_TTL_SECONDS

@@ -216,7 +216,11 @@ async def update_task_schedule(
 ):
     fields = _validate_schedule_patch(key, payload)
     await ensure_task_states(db)
-    state = await db.get(TaskState, key)
+    state = (
+        await db.execute(
+            select(TaskState).where(TaskState.key == key).with_for_update()
+        )
+    ).scalar_one_or_none()
     assert state is not None
 
     changed = False
@@ -308,7 +312,11 @@ async def _command(
     if key not in TASK_LABELS:
         raise HTTPException(status_code=404, detail="此任务已合并，请使用主任务的阶段重试")
     await ensure_task_states(db)
-    state = await db.get(TaskState, key)
+    state = (
+        await db.execute(
+            select(TaskState).where(TaskState.key == key).with_for_update()
+        )
+    ).scalar_one_or_none()
     assert state is not None
     if command == "pause":
         state.paused = True

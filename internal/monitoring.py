@@ -44,9 +44,12 @@ TASK_DEFINITIONS = {
         TaskDefinition(
             key="catalog_supplement",
             label="资源补库",
-            description="为待处理影视定向搜索可用资源，入库后刷新媒体库。",
+            description="为待处理影视定向搜索可用资源，入库后刷新媒体库（内部事件/工作流驱动任务）。",
             schedule_type="cron",
+            # Retained for legacy TaskState schema compatibility; catalog_supplement is an
+            # internal task triggered by tmdb_sync, resource_availability, watchlist, and repair events.
             default_cron_expression="0 * * * *",
+            default_paused=True,
         ),
         TaskDefinition(
             key="catalog_metadata",

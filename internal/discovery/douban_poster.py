@@ -6,6 +6,7 @@ centering, and Noto Sans / Noto Serif CJK SC fonts for crisp mobile-first covers
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import colorsys
 from dataclasses import dataclass
 from functools import lru_cache
@@ -56,6 +57,8 @@ POSTER_STYLE_OPTIONS: tuple[dict[str, str], ...] = (
 )
 
 POSTER_RENDER_VERSION = "v3.2"
+WISH_DEFAULT_POSTER_VERSION = "v1.0"
+WISH_DEFAULT_POSTER_FINGERPRINT_PREFIX = "wish_default:"
 POSTER_FINGERPRINT_REDIS_KEY = "douban:collections:poster_fingerprints"
 
 POSTER_WIDTH = 600
@@ -64,7 +67,8 @@ _SUPERSAMPLE = 2
 _CANVAS_W = POSTER_WIDTH * _SUPERSAMPLE
 _CANVAS_H = POSTER_HEIGHT * _SUPERSAMPLE
 
-_local_poster_fingerprints: dict[str, str] = {}
+_LOCAL_POSTER_FINGERPRINT_MAX = 512
+_local_poster_fingerprints: OrderedDict[str, str] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -375,6 +379,17 @@ DOUBAN_POSTER_THEMES: dict[str, PosterTheme] = {
         accent=(180, 214, 234),
         dark_bg=(16, 21, 25),
         dark_glow=(68, 96, 118),
+    ),
+    # 四、个人豆瓣想看默认空合集主题
+    "douban_wish": PosterTheme(
+        badge="豆瓣片单 · 个人专属",
+        eyebrow_en="PERSONAL WISHLIST",
+        title="豆瓣想看",
+        subtitle="标记想看 · 自动追更同步",
+        tint=(18, 52, 42),
+        accent=(126, 232, 184),
+        dark_bg=(12, 24, 20),
+        dark_glow=(36, 124, 92),
     ),
 }
 
@@ -1712,6 +1727,314 @@ def compute_poster_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def is_wish_default_poster_fingerprint(fingerprint: str | None) -> bool:
+    """Return True if a stored fingerprint corresponds to the empty Douban Wish default poster."""
+    return str(fingerprint or "").startswith(WISH_DEFAULT_POSTER_FINGERPRINT_PREFIX)
+
+
+def compute_wish_default_poster_fingerprint(collection_name: str = "豆瓣想看") -> str:
+    """Compute a stable prefixed fingerprint for the empty Douban Wish default cover."""
+    cleaned_name = str(collection_name or "").strip() or "豆瓣想看"
+    payload = {
+        "v": WISH_DEFAULT_POSTER_VERSION,
+        "render_v": POSTER_RENDER_VERSION,
+        "kind": "douban_wish_default",
+        "title": cleaned_name,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return f"{WISH_DEFAULT_POSTER_FINGERPRINT_PREFIX}{digest}"
+
+
+def _draw_wish_bookmark_emblem(
+    canvas: Image.Image,
+    cx: float,
+    cy: float,
+    *,
+    glow_rgb: tuple[int, int, int],
+    accent_rgb: tuple[int, int, int],
+) -> Image.Image:
+    """Composite a luminous liquid-glass bookmark & star emblem for empty Wish covers."""
+    emblem_size = 248
+    half = emblem_size // 2
+    ex0, ey0 = int(round(cx - half)), int(round(cy - half))
+    ex1, ey1 = ex0 + emblem_size, ey0 + emblem_size
+
+    # Ambient emerald halo behind the emblem medallion
+    canvas = Image.alpha_composite(
+        canvas,
+        _make_radial_glow(
+            (_CANVAS_W, _CANVAS_H),
+            (cx, cy),
+            260.0,
+            accent_rgb,
+            72,
+        ),
+    )
+    canvas = _composite_liquid_glass_surface(
+        canvas,
+        (ex0, ey0, ex1, ey1),
+        radius=68,
+        tint_rgba=(*_blend_rgb(glow_rgb, (255, 255, 255), 0.16), 72),
+        blur_radius=18,
+        border_alpha=56,
+        top_rim_alpha=138,
+        sheen_alpha=44,
+        brighten=1.16,
+        shadow=True,
+        shadow_alpha=92,
+        shadow_blur=26,
+        shadow_offset_y=14,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+    # Crisp bookmark ribbon silhouette centered in medallion
+    bm_w = 104
+    bm_h = 132
+    bx0 = cx - bm_w / 2.0
+    bx1 = cx + bm_w / 2.0
+    by0 = cy - bm_h / 2.0 + 4
+    by1 = cy + bm_h / 2.0 + 4
+    notch_y = by1 - 30
+    bookmark_pts = [
+        (bx0, by0 + 16),
+        (bx0 + 16, by0),
+        (bx1 - 16, by0),
+        (bx1, by0 + 16),
+        (bx1, by1),
+        (cx, notch_y),
+        (bx0, by1),
+    ]
+    bm_fill = (*_blend_rgb(accent_rgb, (255, 255, 255), 0.18), 52)
+    bm_outline = (*_blend_rgb(accent_rgb, (255, 255, 255), 0.45), 235)
+    draw.polygon(bookmark_pts, fill=bm_fill)
+    draw.line(bookmark_pts + [bookmark_pts[0]], fill=bm_outline, width=6, joint="curve")
+
+    # Five-point star centered inside the bookmark
+    _draw_five_point_star(
+        draw,
+        cx,
+        by0 + 50,
+        24.0,
+        (*_blend_rgb(accent_rgb, (255, 255, 255), 0.50), 248),
+    )
+    return canvas
+
+
+def _render_douban_wish_default_image(collection_name: str = "豆瓣想看") -> Image.Image:
+    """Render a 600x900 emerald liquid-glass default cover for an empty Douban Wish collection."""
+    base_theme = DOUBAN_POSTER_THEMES["douban_wish"]
+    title = str(collection_name or "").strip() or base_theme.title
+    theme = PosterTheme(
+        badge=base_theme.badge,
+        eyebrow_en=base_theme.eyebrow_en,
+        title=title,
+        subtitle=base_theme.subtitle,
+        tint=base_theme.tint,
+        accent=base_theme.accent,
+        dark_bg=base_theme.dark_bg,
+        dark_glow=base_theme.dark_glow,
+        gold_title=base_theme.gold_title,
+    )
+
+    canvas, glow_rgb, accent_rgb = _make_liquid_glass_bg_2x(None, theme)
+    # Extra soft emerald sheen in center-lower quadrant for empty-state balance
+    canvas = Image.alpha_composite(
+        canvas,
+        _make_radial_glow(
+            (_CANVAS_W, _CANVAS_H),
+            (_CANVAS_W * 0.5, _CANVAS_H * 0.60),
+            _CANVAS_W * 0.82,
+            accent_rgb,
+            42,
+        ),
+    )
+
+    pad_x = 64
+    max_content_w = _CANVAS_W - pad_x * 2
+
+    # 1. Top Liquid Glass pill badge
+    badge_size = 52
+    f_badge = _load_font(badge_size, bold=False, family="sans")
+    bx0_t, _, bx1_t, _ = _measure_tracked(theme.badge, f_badge, tracking=2)
+    while (bx1_t - bx0_t) + 76 > max_content_w and badge_size > 36:
+        badge_size -= 2
+        f_badge = _load_font(badge_size, bold=False, family="sans")
+        bx0_t, _, bx1_t, _ = _measure_tracked(theme.badge, f_badge, tracking=2)
+    pill_w = int(round(bx1_t - bx0_t)) + 76
+    pill_h = 92
+    pill_x0, pill_y0 = pad_x, 68
+    pill_tint = (*_blend_rgb(glow_rgb, (255, 255, 255), 0.25), 48)
+    canvas = _composite_liquid_glass_surface(
+        canvas,
+        (pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + pill_h),
+        radius=pill_h // 2,
+        tint_rgba=pill_tint,
+        blur_radius=20,
+        border_alpha=48,
+        top_rim_alpha=128,
+        sheen_alpha=38,
+        brighten=1.15,
+        shadow=True,
+        shadow_alpha=58,
+        shadow_blur=18,
+        shadow_offset_y=8,
+    )
+    draw = ImageDraw.Draw(canvas)
+    badge_text_color = (*_blend_rgb(accent_rgb, (255, 255, 255), 0.45), 248)
+    _draw_optical_centered(
+        draw,
+        pill_x0 + pill_w / 2.0,
+        pill_y0 + pill_h / 2.0,
+        theme.badge,
+        f_badge,
+        badge_text_color,
+        tracking=2,
+        stroke_width=1,
+    )
+
+    # 2. Bold large title + subtitle + glowing accent bar
+    f_title = _fit_title_font(theme.title, 174, max_content_w, min_size=104)
+    title_shadow = Image.new("RGBA", (_CANVAS_W, _CANVAS_H), (0, 0, 0, 0))
+    _draw_optical_left(
+        ImageDraw.Draw(title_shadow),
+        pad_x,
+        282,
+        theme.title,
+        f_title,
+        (0, 0, 0, 88),
+    )
+    title_shadow = title_shadow.filter(ImageFilter.GaussianBlur(radius=14))
+    canvas = Image.alpha_composite(canvas, title_shadow)
+    draw = ImageDraw.Draw(canvas)
+    _draw_optical_left(draw, pad_x, 274, theme.title, f_title, (248, 252, 250, 252))
+
+    sub_size = 60
+    f_sub = _load_font(sub_size, bold=False, family="sans")
+    sx0_t, _, sx1_t, _ = _measure_tracked(theme.subtitle, f_sub, tracking=1)
+    while (sx1_t - sx0_t) > max_content_w and sub_size > 42:
+        sub_size -= 2
+        f_sub = _load_font(sub_size, bold=False, family="sans")
+        sx0_t, _, sx1_t, _ = _measure_tracked(theme.subtitle, f_sub, tracking=1)
+    _draw_optical_left(draw, pad_x + 2, 416, theme.subtitle, f_sub, (226, 242, 236, 176), tracking=1)
+
+    bar_x0, bar_y0, bar_w, bar_h = pad_x + 2, 476, 136, 10
+    bar_glow = Image.new("RGBA", (_CANVAS_W, _CANVAS_H), (0, 0, 0, 0))
+    ImageDraw.Draw(bar_glow).rounded_rectangle(
+        (bar_x0 - 4, bar_y0 - 4, bar_x0 + bar_w + 4, bar_y0 + bar_h + 4),
+        radius=9,
+        fill=(*accent_rgb, 128),
+    )
+    bar_glow = bar_glow.filter(ImageFilter.GaussianBlur(radius=12))
+    canvas = Image.alpha_composite(canvas, bar_glow)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle(
+        (bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + bar_h),
+        radius=bar_h // 2,
+        fill=(*accent_rgb, 246),
+    )
+
+    # 3. Embedded Liquid Glass empty-state card
+    px0, py0, px1, py1 = 44, 536, _CANVAS_W - 44, _CANVAS_H - 44
+    canvas = _composite_liquid_glass_surface(
+        canvas,
+        (px0, py0, px1, py1),
+        radius=52,
+        tint_rgba=(8, 18, 15, 148),
+        blur_radius=30,
+        border_alpha=34,
+        top_rim_alpha=88,
+        sheen_alpha=24,
+        brighten=0.98,
+        shadow=True,
+        shadow_alpha=112,
+        shadow_blur=36,
+        shadow_offset_y=20,
+    )
+
+    cx = _CANVAS_W / 2.0
+    canvas = _draw_wish_bookmark_emblem(
+        canvas,
+        cx,
+        py0 + 324,
+        glow_rgb=glow_rgb,
+        accent_rgb=accent_rgb,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+    f_empty_title = _load_font(74, bold=True, family="sans")
+    f_empty_desc = _load_font(48, bold=False, family="sans")
+    f_eye = _load_font(30, bold=False, family="latin")
+
+    _draw_optical_centered(
+        draw,
+        cx,
+        py0 + 586,
+        "暂无已入库影片",
+        f_empty_title,
+        (246, 252, 249, 242),
+        tracking=2,
+    )
+    _draw_optical_centered(
+        draw,
+        cx,
+        py0 + 706,
+        "在豆瓣标记「想看」后将自动同步",
+        f_empty_desc,
+        (206, 228, 220, 184),
+        tracking=1,
+    )
+    _draw_optical_centered(
+        draw,
+        cx,
+        py0 + 784,
+        "缺片内容将默认加入自动追更",
+        f_empty_desc,
+        (178, 214, 200, 152),
+        tracking=1,
+    )
+
+    canvas = _draw_hairline_divider_2x(canvas, px0 + 130, px1 - 130, py1 - 156, peak_alpha=40)
+    draw = ImageDraw.Draw(canvas)
+    _draw_optical_centered(
+        draw,
+        cx,
+        py1 - 84,
+        theme.eyebrow_en,
+        f_eye,
+        (*_blend_rgb(accent_rgb, (255, 255, 255), 0.35), 178),
+        tracking=10,
+    )
+
+    # Outer subtle glass rim sheen
+    card_rim = Image.new("RGBA", (_CANVAS_W, _CANVAS_H), (0, 0, 0, 0))
+    ImageDraw.Draw(card_rim).rectangle((1, 1, _CANVAS_W - 2, _CANVAS_H - 2), outline=(255, 255, 255, 38), width=2)
+    rim_fade = _vertical_gradient(
+        _CANVAS_W,
+        _CANVAS_H,
+        [
+            (0.0, (255, 255, 255, 255)),
+            (0.22, (255, 255, 255, 92)),
+            (0.60, (255, 255, 255, 24)),
+            (1.0, (255, 255, 255, 0)),
+        ],
+    ).split()[3]
+    card_rim.putalpha(ImageChops.multiply(card_rim.split()[3], rim_fade))
+    canvas = Image.alpha_composite(canvas, card_rim)
+
+    final = _add_film_grain(canvas.convert("RGB"), amount=4, seed=29)
+    return final.resize((POSTER_WIDTH, POSTER_HEIGHT), Image.Resampling.LANCZOS)
+
+
+def render_douban_wish_default_poster(collection_name: str = "豆瓣想看") -> bytes:
+    """Render a 600x900 vertical JPEG default cover for an empty Douban Wish collection."""
+    img = _render_douban_wish_default_image(collection_name=collection_name)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92, optimize=True, progressive=True)
+    return buf.getvalue()
+
+
 async def get_poster_fingerprint(
     collection_id: str,
     *,
@@ -1728,10 +2051,16 @@ async def get_poster_fingerprint(
             client = await get_redis_client()
         raw = await client.hget(POSTER_FINGERPRINT_REDIS_KEY, cid)
         if raw is None:
-            return _local_poster_fingerprints.get(cid)
+            cached = _local_poster_fingerprints.get(cid)
+            if cached is not None:
+                _local_poster_fingerprints.move_to_end(cid)
+            return cached
         return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
     except Exception:  # noqa: BLE001
-        return _local_poster_fingerprints.get(cid)
+        cached = _local_poster_fingerprints.get(cid)
+        if cached is not None:
+            _local_poster_fingerprints.move_to_end(cid)
+        return cached
 
 
 async def set_poster_fingerprint(
@@ -1744,6 +2073,9 @@ async def set_poster_fingerprint(
     if not cid:
         return
     _local_poster_fingerprints[cid] = fingerprint
+    _local_poster_fingerprints.move_to_end(cid)
+    while len(_local_poster_fingerprints) > _LOCAL_POSTER_FINGERPRINT_MAX:
+        _local_poster_fingerprints.popitem(last=False)
     try:
         client = redis
         if client is None:

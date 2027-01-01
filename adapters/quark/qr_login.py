@@ -7,13 +7,17 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
+from internal.common.logging import get_logger
 from internal.common.qrcode_svg import render_qr_svg_data_url
 from internal.common.redis import get_redis_client
 from internal.security.auth import decrypt_secret, encrypt_secret
+
+logger = get_logger(__name__)
 
 QUARK_CAS_BASE = "https://uop.quark.cn"
 QUARK_PAN_BASE = "https://pan.quark.cn"
@@ -117,10 +121,24 @@ class QuarkQRLoginManager:
                 encrypt_secret(payload),
                 ex=ttl,
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to save Quark QR login session to Redis: %s", type(exc).__name__)
 
-    async def _load_session(self, session_id: str) -> QuarkQRSession | None:
+    _STORAGE_ERROR = object()
+
+    @staticmethod
+    def _parse_status_code(payload: Any) -> int | None:
+        if not isinstance(payload, dict):
+            return None
+        raw = payload.get("status")
+        if raw is None or raw == "":
+            return 0
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    async def _load_session(self, session_id: str) -> QuarkQRSession | object | None:
         now_mono = time.monotonic()
         local = self._sessions.get(session_id)
         if local is not None:
@@ -155,8 +173,13 @@ class QuarkQRLoginManager:
             )
             self._sessions[session_id] = session
             return session
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to load Quark QR login session from Redis session_id=%s: %s",
+                session_id,
+                type(exc).__name__,
+            )
+            return self._STORAGE_ERROR
 
     async def _delete_session(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
@@ -167,8 +190,8 @@ class QuarkQRLoginManager:
             return
         try:
             await client.delete(f"{self._REDIS_KEY_PREFIX}{session_id}")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to delete Quark QR login session from Redis: %s", type(exc).__name__)
 
     async def start_session(self) -> QuarkQRSession:
         now = time.monotonic()
@@ -189,14 +212,17 @@ class QuarkQRLoginManager:
                 },
             )
             resp.raise_for_status()
-            payload = resp.json()
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise RuntimeError("夸克二维码接口返回非 JSON 响应，请稍后重试") from exc
             session_cookies: dict[str, str] = {}
             _harvest_cookies(resp.cookies, session_cookies)
             _harvest_cookies(client.cookies, session_cookies)
-        if int(payload.get("status") or 0) != 2000000:
-            raise RuntimeError(
-                f"获取夸克登录二维码失败：{payload.get('message') or payload.get('status')}"
-            )
+        status_code = self._parse_status_code(payload)
+        if status_code != 2000000:
+            msg = payload.get("message") or payload.get("status") if isinstance(payload, dict) else "响应格式异常"
+            raise RuntimeError(f"获取夸克登录二维码失败：{msg}")
         token = str(((payload.get("data") or {}).get("members") or {}).get("token") or "").strip()
         if not token:
             raise RuntimeError("夸克二维码接口未返回有效 token")
@@ -219,7 +245,12 @@ class QuarkQRLoginManager:
     async def poll_session(self, session_id: str) -> QuarkQRPollResult:
         now = time.monotonic()
         session = await self._load_session(session_id)
-        if session is None or now >= session.expires_at:
+        if session is self._STORAGE_ERROR:
+            return QuarkQRPollResult(
+                status="error",
+                message="扫码会话存储暂时不可用，请稍后重试",
+            )
+        if not isinstance(session, QuarkQRSession) or now >= session.expires_at:
             await self._delete_session(session_id)
             return QuarkQRPollResult(status="expired", message="二维码已过期，请点击刷新重新扫码")
 
@@ -242,8 +273,19 @@ class QuarkQRLoginManager:
             resp.raise_for_status()
             _harvest_cookies(resp.cookies, session.cookies)
             _harvest_cookies(client.cookies, session.cookies)
-            payload = resp.json()
-            code = int(payload.get("status") or 0)
+            try:
+                payload = resp.json()
+            except ValueError:
+                return QuarkQRPollResult(
+                    status="error",
+                    message="夸克扫码接口返回非 JSON 响应，请稍后重试",
+                )
+            code = self._parse_status_code(payload)
+            if code is None:
+                return QuarkQRPollResult(
+                    status="error",
+                    message="夸克扫码返回状态格式异常，请稍后重试",
+                )
 
             if code == 50004001:
                 await self._save_session(session)

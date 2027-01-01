@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from difflib import get_close_matches
 from functools import lru_cache
+import logging
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
+from dotenv import dotenv_values
 from pydantic import Field, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -207,6 +210,57 @@ def _is_unsafe_secret(value: str, minimum_length: int) -> bool:
             for marker in ("change-me", "change_me", "changeme", "replace-me", "replace_me")
         )
     )
+
+
+_KNOWN_EXTERNAL_ENV_KEYS = frozenset(
+    {
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_DB",
+        "WEB_PORT",
+        "EMBY_HOST_BIND",
+        "EMBY_UPSTREAM_URL",
+        "EMBY_PROXY_PORT",
+        "EMBY_PROXY_LOG_DEDUP",
+        "EMBY_PROXY_COLLECTION_CACHE_TTL",
+        "EMBY_UID",
+        "EMBY_GID",
+        "EMBY_GIDLIST",
+        "COMPOSE_PROFILES",
+        "COMPOSE_FILE",
+        "FORWARDED_ALLOW_IPS",
+        "API_PROXY_IP",
+        "API_PROXY_SUBNET",
+        "WEB_PROXY_IP",
+        "TZ",
+    }
+)
+
+
+def warn_unknown_env_keys(env_file: Path | str = ".env") -> list[str]:
+    """Warn on unrecognized keys in .env (logging names only, never values) without blocking startup."""
+    path = Path(env_file)
+    if not path.is_file():
+        return []
+    try:
+        parsed = dotenv_values(path)
+    except OSError:
+        return []
+    known_fields = {name.upper() for name in Settings.model_fields}
+    allowed = known_fields | _KNOWN_EXTERNAL_ENV_KEYS
+    unknown = sorted(key for key in parsed if key and key.upper() not in allowed)
+    if unknown:
+        log = logging.getLogger(__name__)
+        suggestions: list[str] = []
+        for key in unknown:
+            matches = get_close_matches(key.upper(), sorted(known_fields), n=1, cutoff=0.75)
+            suggestions.append(f"{key} (did you mean {matches[0]}?)" if matches else key)
+        log.warning(
+            "Unrecognized keys in %s ignored by Settings: %s",
+            path.name,
+            ", ".join(suggestions),
+        )
+    return unknown
 
 
 @lru_cache

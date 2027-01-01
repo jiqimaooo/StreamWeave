@@ -49,6 +49,7 @@ from internal.discovery.tmdb import (
     aired_episode_count,
     aired_episode_limits,
     apply_tmdb_details,
+    business_today,
     hydrate_tmdb_metadata,
     tmdb_media_type,
 )
@@ -729,7 +730,7 @@ async def _search_and_verify_target(
             request_type = tmdb_media_type(target.media_type)
             details = await tmdb.details(request_type, target.tmdb_id)
             if target.media_type == MediaType.movie and not tmdb._movie_is_available(
-                str(details.get("release_date") or ""), today=date.today()
+                str(details.get("release_date") or ""), today=business_today()
             ):
                 return TargetSearchOutcome(
                     target=target, deferred=True, tmdb_details=details

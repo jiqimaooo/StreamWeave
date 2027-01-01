@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 import time
 from pathlib import Path
@@ -43,6 +44,41 @@ FEATURED_CHART_SEGMENTS = (
 )
 COLLECTION_BATCH_SIZE = 50
 COLLECTIONS_VIEW_NAMES = ("合集", "Collections")
+WISH_OWNER_TAG_PREFIX = "sw_wish_owner:"
+
+
+def normalize_emby_user_id(user_id: str | None) -> str:
+    return str(user_id or "").strip().lower()
+
+
+def wish_owner_tag(emby_user_id: str) -> str:
+    uid = normalize_emby_user_id(emby_user_id)
+    if not uid:
+        return ""
+    return f"{WISH_OWNER_TAG_PREFIX}{uid}"
+
+
+def extract_item_tags(row: dict[str, Any] | None) -> list[str]:
+    """Extract normalized tag names from an Emby item payload (Tags and TagItems)."""
+    if not isinstance(row, dict):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in row.get("Tags") or []:
+        text = str(raw or "").strip()
+        lowered = text.lower()
+        if text and lowered not in seen:
+            seen.add(lowered)
+            result.append(text)
+    for item in row.get("TagItems") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("Name") or "").strip()
+        lowered = text.lower()
+        if text and lowered not in seen:
+            seen.add(lowered)
+            result.append(text)
+    return result
 
 
 def _is_collections_view(row: dict[str, Any]) -> bool:
@@ -1465,15 +1501,19 @@ class EmbyClient:
             "total_indexed": total_indexed,
         }
 
-    async def _find_collection_by_name(
+    async def _find_collection(
         self,
         client: httpx.AsyncClient,
-        name: str,
         *,
+        collection_id: str | None = None,
+        owner_tag: str | None = None,
+        name: str | None = None,
         user_id: str | None = None,
     ) -> dict[str, Any] | None:
         url = self.settings.emby_url.rstrip("/")
-        target_name = name.strip()
+        target_id = str(collection_id or "").strip()
+        target_tag = str(owner_tag or "").strip().lower()
+        target_name = str(name or "").strip()
         endpoints = (
             [f"{url}/Users/{user_id}/Items", f"{url}/Items"]
             if user_id
@@ -1486,17 +1526,246 @@ class EmbyClient:
                 params={
                     "Recursive": "true",
                     "IncludeItemTypes": "BoxSet",
-                    "Fields": "Path,ProviderIds",
+                    "Fields": "Path,ProviderIds,Tags,TagItems",
                     "Limit": 500,
                 },
             )
             if idx > 0 and response.status_code >= 400:
                 continue
             response.raise_for_status()
-            for row in response.json().get("Items") or []:
-                if str(row.get("Name") or "").strip() == target_name and row.get("Id"):
+            rows = [
+                row
+                for row in (response.json().get("Items") or [])
+                if isinstance(row, dict) and row.get("Id")
+            ]
+            if target_id:
+                for row in rows:
+                    if str(row.get("Id") or "").strip() == target_id:
+                        return row
+            if target_tag:
+                for row in rows:
+                    tags_ci = {tag.lower() for tag in extract_item_tags(row)}
+                    if target_tag in tags_ci:
+                        return row
+            if target_name:
+                for row in rows:
+                    if str(row.get("Name") or "").strip() != target_name:
+                        continue
+                    if target_tag:
+                        # Never hijack a BoxSet explicitly owned by another Emby user.
+                        other_owner = any(
+                            tag.lower().startswith(WISH_OWNER_TAG_PREFIX)
+                            and tag.lower() != target_tag
+                            for tag in extract_item_tags(row)
+                        )
+                        if other_owner:
+                            continue
                     return row
+        # Emby 4.9.x hides empty (ChildCount == 0) BoxSets from /Items?IncludeItemTypes=BoxSet listings.
+        # Fall back to direct item lookup by collection_id so existing empty personal BoxSets are reused.
+        if target_id and user_id:
+            try:
+                detail_resp = await client.get(
+                    f"{url}/Users/{user_id}/Items/{target_id}",
+                    headers=self._headers(),
+                )
+                if detail_resp.status_code == 200:
+                    detail = detail_resp.json()
+                    if (
+                        isinstance(detail, dict)
+                        and str(detail.get("Id") or "").strip() == target_id
+                        and str(detail.get("Type") or "").strip().lower() == "boxset"
+                    ):
+                        return detail
+            except Exception:  # noqa: BLE001
+                pass
         return None
+
+    async def _find_collection_by_name(
+        self,
+        client: httpx.AsyncClient,
+        name: str,
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        return await self._find_collection(client, name=name, user_id=user_id)
+
+    async def ensure_item_tag(
+        self,
+        item_id: str,
+        tag: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Ensure an Emby item carries a specific tag via Emby's Tags/Add endpoint."""
+        cid = str(item_id or "").strip()
+        cleaned_tag = str(tag or "").strip()
+        if not self.enabled:
+            return {"ok": False, "added": False, "message": "Emby 未配置"}
+        if not cid or not cleaned_tag:
+            return {"ok": False, "added": False, "message": "缺少条目 ID 或标签名称"}
+
+        url = self.settings.emby_url.rstrip("/")
+
+        async def _apply(http: httpx.AsyncClient) -> dict[str, Any]:
+            try:
+                info_resp = await http.get(
+                    f"{url}/Items",
+                    headers=self._headers(),
+                    params={"Ids": cid, "Fields": "Tags,TagItems", "Limit": 1},
+                )
+                if info_resp.status_code == 200:
+                    items = info_resp.json().get("Items") or []
+                    if items and isinstance(items[0], dict):
+                        existing_ci = {t.lower() for t in extract_item_tags(items[0])}
+                        if cleaned_tag.lower() in existing_ci:
+                            return {
+                                "ok": True,
+                                "added": False,
+                                "item_id": cid,
+                                "tag": cleaned_tag,
+                            }
+            except Exception:  # noqa: BLE001
+                pass
+
+            add_resp = await http.post(
+                f"{url}/Items/{cid}/Tags/Add",
+                headers=self._headers(),
+                json={"Tags": [{"Name": cleaned_tag}]},
+            )
+            if add_resp.status_code >= 400:
+                logger.warning(
+                    "Emby tag add returned status=%s item_id=%s tag=%s",
+                    add_resp.status_code,
+                    cid,
+                    cleaned_tag,
+                )
+                return {
+                    "ok": False,
+                    "added": False,
+                    "item_id": cid,
+                    "tag": cleaned_tag,
+                    "status_code": add_resp.status_code,
+                }
+            return {"ok": True, "added": True, "item_id": cid, "tag": cleaned_tag}
+
+        try:
+            if client is not None:
+                return await _apply(client)
+            async with httpx.AsyncClient(timeout=15.0, transport=self.transport) as http:
+                return await _apply(http)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby ensure_item_tag failed item_id=%s tag=%s: %s", cid, cleaned_tag, exc)
+            return {"ok": False, "added": False, "item_id": cid, "tag": cleaned_tag, "message": str(exc)}
+
+    async def rename_collection(
+        self,
+        item_id: str,
+        new_name: str,
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Rename an existing Emby BoxSet while preserving its metadata fields."""
+        cid = str(item_id or "").strip()
+        target_name = str(new_name or "").strip()
+        if not self.enabled:
+            return {"ok": False, "renamed": False, "message": "Emby 未配置"}
+        if not cid or not target_name:
+            return {"ok": False, "renamed": False, "message": "缺少合集 ID 或新名称"}
+
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            uid = str(user_id or "").strip()
+            if not uid:
+                target_user = await self.resolve_target_user("")
+                uid = str((target_user or {}).get("id") or "").strip()
+            if not uid:
+                return {"ok": False, "renamed": False, "message": "未找到可用 Emby 用户"}
+            async with httpx.AsyncClient(timeout=20.0, transport=self.transport) as client:
+                detail_resp = await client.get(
+                    f"{url}/Users/{uid}/Items/{cid}",
+                    headers=self._headers(),
+                )
+                detail_resp.raise_for_status()
+                dto = detail_resp.json()
+                if not isinstance(dto, dict):
+                    return {"ok": False, "renamed": False, "message": "Emby 返回无效合集详情"}
+                if str(dto.get("Name") or "").strip() == target_name:
+                    return {"ok": True, "renamed": False, "item_id": cid, "name": target_name}
+                dto["Name"] = target_name
+                dto["SortName"] = target_name
+                dto["ForcedSortName"] = target_name
+                update_resp = await client.post(
+                    f"{url}/Items/{cid}",
+                    headers=self._headers(),
+                    json=dto,
+                )
+                update_resp.raise_for_status()
+                return {"ok": True, "renamed": True, "item_id": cid, "name": target_name}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby rename_collection failed item_id=%s new_name=%s: %s", cid, target_name, exc)
+            return {"ok": False, "renamed": False, "item_id": cid, "message": str(exc)}
+
+    async def sync_wish_blocked_tags(
+        self,
+        owner_tags_by_user: dict[str, str],
+    ) -> dict[str, Any]:
+        """Keep non-admin Emby users' BlockedTags isolated from other users' Wish collections."""
+        if not self.enabled:
+            return {"ok": False, "updated_users": 0, "message": "Emby 未配置"}
+        normalized_map = {
+            normalize_emby_user_id(uid): str(tag).strip()
+            for uid, tag in (owner_tags_by_user or {}).items()
+            if normalize_emby_user_id(uid) and str(tag or "").strip()
+        }
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=20.0, transport=self.transport) as client:
+                users_resp = await client.get(f"{url}/Users", headers=self._headers())
+                users_resp.raise_for_status()
+                updated = 0
+                for user in users_resp.json() or []:
+                    if not isinstance(user, dict):
+                        continue
+                    policy = dict(user.get("Policy") or {})
+                    if policy.get("IsDisabled") or policy.get("IsAdministrator"):
+                        continue
+                    raw_uid = str(user.get("Id") or "").strip()
+                    uid_norm = normalize_emby_user_id(raw_uid)
+                    if not uid_norm:
+                        continue
+                    existing_blocked = [
+                        str(t).strip()
+                        for t in (policy.get("BlockedTags") or [])
+                        if str(t or "").strip()
+                    ]
+                    custom_tags = [
+                        t
+                        for t in existing_blocked
+                        if not t.lower().startswith(WISH_OWNER_TAG_PREFIX)
+                    ]
+                    other_wish_tags = sorted(
+                        {
+                            tag
+                            for other_uid, tag in normalized_map.items()
+                            if other_uid != uid_norm
+                        }
+                    )
+                    desired = custom_tags + other_wish_tags
+                    if existing_blocked == desired:
+                        continue
+                    policy["BlockedTags"] = desired
+                    resp = await client.post(
+                        f"{url}/Users/{raw_uid}/Policy",
+                        headers=self._headers(),
+                        json=policy,
+                    )
+                    resp.raise_for_status()
+                    updated += 1
+                return {"ok": True, "updated_users": updated}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Emby sync_wish_blocked_tags skipped: %s", exc)
+            return {"ok": False, "updated_users": 0, "message": str(exc)}
 
     async def _list_collection_item_ids(
         self,
@@ -1541,6 +1810,10 @@ class EmbyClient:
         remove_candidate_ids: set[str],
         preferred_user_id: str = "",
         prune_unlisted: bool = False,
+        collection_id: str | None = None,
+        owner_tag: str | None = None,
+        allow_empty: bool = False,
+        bootstrap_item_id: str | None = None,
     ) -> dict[str, Any]:
         """Create/update a named Emby BoxSet collection by diffing managed item IDs."""
         if not self.enabled:
@@ -1549,6 +1822,9 @@ class EmbyClient:
         desired_unique = list(dict.fromkeys(str(i).strip() for i in desired_item_ids if str(i or "").strip()))
         desired_set = set(desired_unique)
         remove_candidates = {str(i).strip() for i in remove_candidate_ids if str(i or "").strip()}
+        cleaned_owner_tag = str(owner_tag or "").strip() or None
+        cleaned_collection_id = str(collection_id or "").strip() or None
+        cleaned_bootstrap_id = str(bootstrap_item_id or "").strip() or None
 
         url = self.settings.emby_url.rstrip("/")
         try:
@@ -1559,13 +1835,19 @@ class EmbyClient:
             user_name = target_user["name"] if target_user else None
 
             async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
-                existing = await self._find_collection_by_name(client, name, user_id=user_id)
+                existing = await self._find_collection(
+                    client,
+                    collection_id=cleaned_collection_id,
+                    owner_tag=cleaned_owner_tag,
+                    name=name,
+                    user_id=user_id,
+                )
                 created = False
                 added = 0
                 removed = 0
 
                 if existing is None:
-                    if not desired_unique:
+                    if not desired_unique and not allow_empty:
                         return {
                             "ok": True,
                             "created": False,
@@ -1580,40 +1862,89 @@ class EmbyClient:
                             "active_item_ids": [],
                             "message": "暂无已入库影片，待首部想看上架后自动创建 Emby 合集",
                         }
-                    first_batch = desired_unique[:COLLECTION_BATCH_SIZE]
-                    create_resp = await client.post(
-                        f"{url}/Collections",
-                        headers=self._headers(),
-                        params={
-                            "Name": name,
-                            "Ids": ",".join(first_batch),
-                            "IsLocked": "false",
-                        },
-                    )
-                    create_resp.raise_for_status()
-                    created_payload = create_resp.json() if create_resp.content else {}
-                    collection_id = str(created_payload.get("Id") or "").strip()
-                    if not collection_id:
-                        refetched = await self._find_collection_by_name(client, name, user_id=user_id)
-                        collection_id = str((refetched or {}).get("Id") or "").strip()
-                    if not collection_id:
-                        return {"ok": False, "message": "Emby 创建合集后未返回有效合集 ID"}
-                    created = True
-                    added += len(first_batch)
-                    for offset in range(COLLECTION_BATCH_SIZE, len(desired_unique), COLLECTION_BATCH_SIZE):
-                        batch = desired_unique[offset : offset + COLLECTION_BATCH_SIZE]
-                        add_resp = await client.post(
-                            f"{url}/Collections/{collection_id}/Items",
+                    if desired_unique:
+                        first_batch = desired_unique[:COLLECTION_BATCH_SIZE]
+                        create_resp = await client.post(
+                            f"{url}/Collections",
                             headers=self._headers(),
-                            params={"Ids": ",".join(batch)},
+                            params={
+                                "Name": name,
+                                "Ids": ",".join(first_batch),
+                                "IsLocked": "false",
+                            },
                         )
-                        add_resp.raise_for_status()
-                        added += len(batch)
-                    current_after = set(desired_unique)
+                        create_resp.raise_for_status()
+                        created_payload = create_resp.json() if create_resp.content else {}
+                        resolved_col_id = str(created_payload.get("Id") or "").strip()
+                        if not resolved_col_id:
+                            refetched = await self._find_collection(
+                                client,
+                                owner_tag=cleaned_owner_tag,
+                                name=name,
+                                user_id=user_id,
+                            )
+                            resolved_col_id = str((refetched or {}).get("Id") or "").strip()
+                        if not resolved_col_id:
+                            return {"ok": False, "message": "Emby 创建合集后未返回有效合集 ID"}
+                        created = True
+                        added += len(first_batch)
+                        for offset in range(COLLECTION_BATCH_SIZE, len(desired_unique), COLLECTION_BATCH_SIZE):
+                            batch = desired_unique[offset : offset + COLLECTION_BATCH_SIZE]
+                            add_resp = await client.post(
+                                f"{url}/Collections/{resolved_col_id}/Items",
+                                headers=self._headers(),
+                                params={"Ids": ",".join(batch)},
+                            )
+                            add_resp.raise_for_status()
+                            added += len(batch)
+                        current_after = set(desired_unique)
+                    else:
+                        # Empty BoxSet creation (Emby 4.9+ accepts POST /Collections without Ids;
+                        # fall back to temporary bootstrap item unlink on older Emby builds).
+                        create_resp = await client.post(
+                            f"{url}/Collections",
+                            headers=self._headers(),
+                            params={"Name": name, "IsLocked": "false"},
+                        )
+                        used_bootstrap = False
+                        if create_resp.status_code >= 400 and cleaned_bootstrap_id:
+                            create_resp = await client.post(
+                                f"{url}/Collections",
+                                headers=self._headers(),
+                                params={
+                                    "Name": name,
+                                    "Ids": cleaned_bootstrap_id,
+                                    "IsLocked": "false",
+                                },
+                            )
+                            used_bootstrap = True
+                        create_resp.raise_for_status()
+                        created_payload = create_resp.json() if create_resp.content else {}
+                        resolved_col_id = str(created_payload.get("Id") or "").strip()
+                        if not resolved_col_id:
+                            refetched = await self._find_collection(
+                                client,
+                                owner_tag=cleaned_owner_tag,
+                                name=name,
+                                user_id=user_id,
+                            )
+                            resolved_col_id = str((refetched or {}).get("Id") or "").strip()
+                        if not resolved_col_id:
+                            return {"ok": False, "message": "Emby 创建空合集后未返回有效合集 ID"}
+                        if used_bootstrap and cleaned_bootstrap_id:
+                            unlink_resp = await client.delete(
+                                f"{url}/Collections/{resolved_col_id}/Items",
+                                headers=self._headers(),
+                                params={"Ids": cleaned_bootstrap_id},
+                            )
+                            if unlink_resp.status_code >= 400 and unlink_resp.status_code != 404:
+                                unlink_resp.raise_for_status()
+                        created = True
+                        current_after = set()
                 else:
-                    collection_id = str(existing["Id"])
+                    resolved_col_id = str(existing["Id"])
                     current_ids = await self._list_collection_item_ids(
-                        client, collection_id, user_id=user_id
+                        client, resolved_col_id, user_id=user_id
                     )
                     to_add = [item_id for item_id in desired_unique if item_id not in current_ids]
                     to_remove = (
@@ -1624,7 +1955,7 @@ class EmbyClient:
                     for offset in range(0, len(to_add), COLLECTION_BATCH_SIZE):
                         batch = to_add[offset : offset + COLLECTION_BATCH_SIZE]
                         add_resp = await client.post(
-                            f"{url}/Collections/{collection_id}/Items",
+                            f"{url}/Collections/{resolved_col_id}/Items",
                             headers=self._headers(),
                             params={"Ids": ",".join(batch)},
                         )
@@ -1633,13 +1964,16 @@ class EmbyClient:
                     for offset in range(0, len(to_remove), COLLECTION_BATCH_SIZE):
                         batch = to_remove[offset : offset + COLLECTION_BATCH_SIZE]
                         del_resp = await client.delete(
-                            f"{url}/Collections/{collection_id}/Items",
+                            f"{url}/Collections/{resolved_col_id}/Items",
                             headers=self._headers(),
                             params={"Ids": ",".join(batch)},
                         )
                         del_resp.raise_for_status()
                         removed += len(batch)
                     current_after = (current_ids | set(to_add)) - set(to_remove)
+
+                if cleaned_owner_tag and resolved_col_id:
+                    await self.ensure_item_tag(resolved_col_id, cleaned_owner_tag, client=client)
 
                 collections_view_visible: bool | None = None
                 if user_id:
@@ -1661,8 +1995,9 @@ class EmbyClient:
                     "ok": True,
                     "created": created,
                     "waiting_first_item": False,
-                    "collection_id": collection_id,
+                    "collection_id": resolved_col_id,
                     "collection_name": name,
+                    "owner_tag": cleaned_owner_tag,
                     "user_id": user_id,
                     "user_name": user_name,
                     "added": added,
@@ -1671,7 +2006,11 @@ class EmbyClient:
                     "active_item_ids": sorted(current_after & desired_set),
                     "collections_view_visible": collections_view_visible,
                     "message": (
-                        f"已创建合集「{name}」并加入 {added} 部影片"
+                        (
+                            f"已创建合集「{name}」并加入 {added} 部影片"
+                            if added > 0
+                            else f"已创建空合集「{name}」"
+                        )
                         if created
                         else f"合集「{name}」同步完成（新增 {added}，移出 {removed}，当前共 {len(current_after)} 部）"
                     ),
@@ -1828,7 +2167,7 @@ class EmbyClient:
                         params={
                             "Recursive": "true",
                             "IncludeItemTypes": "BoxSet",
-                            "Fields": "Path,ProviderIds",
+                            "Fields": "Path,ProviderIds,Tags,TagItems",
                             "Limit": 500,
                         },
                     )
@@ -1840,7 +2179,13 @@ class EmbyClient:
                         col_id = str(row.get("Id") or "").strip()
                         name = str(row.get("Name") or "").strip()
                         if col_id and name:
-                            result.append({"id": col_id, "name": name})
+                            result.append(
+                                {
+                                    "id": col_id,
+                                    "name": name,
+                                    "tags": extract_item_tags(row),
+                                }
+                            )
                     return result
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to list Emby collections: %s", exc)

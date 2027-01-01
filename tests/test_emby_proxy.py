@@ -411,4 +411,469 @@ async def test_proxy_ordered_collection_douban_wish_reorders_without_prefix_and_
             assert r2.status_code == 200
             assert [it["Id"] for it in r2.json()["Items"]] == ["w_old", "w_mid", "w_new"]
 
+            # Non-root collection must not reorder DateLastContentAdded descending queries.
+            r3 = await client.get(
+                "/emby/Users/u1/Items",
+                params={
+                    "ParentId": "col_wish",
+                    "SortBy": "DateLastContentAdded,SortName",
+                    "SortOrder": "Descending",
+                },
+            )
+            assert r3.status_code == 200
+            assert [it["Id"] for it in r3.json()["Items"]] == ["w_old", "w_mid", "w_new"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_boxsets_root_reorders_home_row_and_latest_while_preserving_custom_sorts():
+    from internal.emby.collection_order import BOXSETS_ROOT_ORDER_KIND, OrderedCollectionRule
+
+    captured_requests: list[tuple[str, dict[str, str]]] = []
+    # Upstream returns boxsets ordered by recent content update (Douban Wish pushed down to 4th).
+    upstream_boxsets = [
+        {"Id": "col_weekly", "Type": "BoxSet", "Name": "一周口碑电影榜"},
+        {"Id": "col_tv", "Type": "BoxSet", "Name": "华语口碑剧集榜"},
+        {"Id": "col_top250", "Type": "BoxSet", "Name": "豆瓣电影Top250"},
+        {"Id": "col_wish", "Type": "BoxSet", "Name": "豆瓣想看"},
+        {"Id": "col_other", "Type": "BoxSet", "Name": "未排名的自定义合集"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append((request.url.path, dict(request.url.params)))
+        if request.url.params.get("ParentId") == "view_boxsets":
+            if request.url.path == "/emby/Users/u1/Items/Latest":
+                return httpx.Response(200, json=upstream_boxsets)
+            if request.url.path == "/emby/Users/u1/Items":
+                limit = int(request.url.params.get("Limit", "100"))
+                start = int(request.url.params.get("StartIndex", "0"))
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": upstream_boxsets[start : start + limit],
+                        "TotalRecordCount": len(upstream_boxsets),
+                        "StartIndex": start,
+                    },
+                )
+        return httpx.Response(404)
+
+    root_rule = OrderedCollectionRule(
+        collection_id="view_boxsets",
+        collection_name="合集",
+        kind=BOXSETS_ROOT_ORDER_KIND,
+        title_prefix_template="",
+        ranks={"col_wish": 1, "col_top250": 2, "col_weekly": 3, "col_tv": 4},
+        tmdb_ranks={},
+    )
+
+    async def loader():
+        return {"view_boxsets": root_rule}
+
+    app = create_app(
+        upstream_url="http://emby.test:8096",
+        transport=httpx.MockTransport(handler),
+        collection_order_loader=loader,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            # 1. SenPlayer home-screen horizontal row: DateLastContentAdded,SortName Descending + Limit=3.
+            r_home = await client.get(
+                "/emby/Users/u1/Items",
+                params={
+                    "ParentId": "view_boxsets",
+                    "Recursive": "false",
+                    "StartIndex": "0",
+                    "Limit": "3",
+                    "SortOrder": "Descending",
+                    "SortBy": "DateLastContentAdded,SortName",
+                    "IncludeItemTypes": "Series,Movie,Video,MusicVideo,MusicAlbum",
+                },
+            )
+            assert r_home.status_code == 200
+            d_home = r_home.json()
+            assert d_home["TotalRecordCount"] == 5
+            assert [it["Id"] for it in d_home["Items"]] == ["col_wish", "col_top250", "col_weekly"]
+            assert int(captured_requests[-1][1]["Limit"]) >= 1000
+            assert captured_requests[-1][1]["StartIndex"] == "0"
+
+            # 2. Home-screen variant with DateLastContentAdded,DateCreated,SortName Descending.
+            r_home2 = await client.get(
+                "/emby/Users/u1/Items",
+                params={
+                    "ParentId": "view_boxsets",
+                    "Recursive": "false",
+                    "StartIndex": "0",
+                    "Limit": "4",
+                    "SortOrder": "Descending",
+                    "SortBy": "DateLastContentAdded,DateCreated,SortName",
+                },
+            )
+            assert r_home2.status_code == 200
+            assert [it["Id"] for it in r_home2.json()["Items"]] == [
+                "col_wish",
+                "col_top250",
+                "col_weekly",
+                "col_tv",
+            ]
+
+            # 3. Emby Web / Infuse / VidHub style /Items/Latest row returns JSON list reordered & sliced.
+            r_latest = await client.get(
+                "/emby/Users/u1/Items/Latest",
+                params={"ParentId": "view_boxsets", "Limit": "2"},
+            )
+            assert r_latest.status_code == 200
+            assert [it["Id"] for it in r_latest.json()] == ["col_wish", "col_top250"]
+            assert "StartIndex" not in captured_requests[-1][1]
+            assert int(captured_requests[-1][1]["Limit"]) >= 1000
+
+            # 4. Entering the Collections page (SortBy=SortName Ascending) stays ordered.
+            r_enter = await client.get(
+                "/emby/Users/u1/Items",
+                params={
+                    "ParentId": "view_boxsets",
+                    "Recursive": "false",
+                    "SortBy": "SortName",
+                    "SortOrder": "Ascending",
+                },
+            )
+            assert r_enter.status_code == 200
+            assert [it["Id"] for it in r_enter.json()["Items"]] == [
+                "col_wish",
+                "col_top250",
+                "col_weekly",
+                "col_tv",
+                "col_other",
+            ]
+
+            # 5. User manually choosing DateCreated Descending or SortName Descending bypasses reorder.
+            for custom_sort in ("DateCreated", "SortName"):
+                r_custom = await client.get(
+                    "/emby/Users/u1/Items",
+                    params={
+                        "ParentId": "view_boxsets",
+                        "SortBy": custom_sort,
+                        "SortOrder": "Descending",
+                        "Limit": "3",
+                    },
+                )
+                assert r_custom.status_code == 200
+                assert [it["Id"] for it in r_custom.json()["Items"]] == [
+                    "col_weekly",
+                    "col_tv",
+                    "col_top250",
+                ]
+
+
+@pytest.mark.asyncio
+async def test_proxy_wish_collection_isolation_and_display_name_rewrite():
+    from internal.emby.collection_order import (
+        BOXSETS_ROOT_ORDER_KIND,
+        OrderedCollectionRule,
+        WishCollectionOwner,
+    )
+
+    upstream_boxsets = [
+        {"Id": "col_top250", "Type": "BoxSet", "Name": "豆瓣电影Top250", "Tags": []},
+        {
+            "Id": "col_wish_admin",
+            "Type": "BoxSet",
+            "Name": "豆瓣想看 · admin",
+            "Tags": ["sw_wish_owner:u_admin"],
+        },
+        {
+            "Id": "col_wish_ajun",
+            "Type": "BoxSet",
+            "Name": "豆瓣想看 · ajun",
+            "Tags": ["sw_wish_owner:u_ajun"],
+        },
+        {"Id": "col_weekly", "Type": "BoxSet", "Name": "一周口碑电影榜", "Tags": []},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path in {"/emby/Users/u_admin/Items/col_wish_admin", "/emby/Users/u_ajun/Items/col_wish_admin"}:
+            return httpx.Response(200, json=dict(upstream_boxsets[1]))
+        if path in {"/emby/Users/u_admin/Items/col_wish_ajun", "/emby/Users/u_ajun/Items/col_wish_ajun"}:
+            return httpx.Response(200, json=dict(upstream_boxsets[2]))
+        if path.endswith("/Items/Latest") and request.url.params.get("ParentId") == "view_boxsets":
+            return httpx.Response(200, json=list(upstream_boxsets))
+        if path.endswith("/Items") and request.url.params.get("ParentId") == "view_boxsets":
+            return httpx.Response(
+                200,
+                json={"Items": list(upstream_boxsets), "TotalRecordCount": len(upstream_boxsets), "StartIndex": 0},
+            )
+        if path.endswith("/Items") and request.url.params.get("ParentId") == "col_wish_admin":
+            return httpx.Response(
+                200,
+                json={"Items": [{"Id": "m1", "Name": "沙丘"}], "TotalRecordCount": 1, "StartIndex": 0},
+            )
+        if path.endswith("/Items") and request.url.params.get("IncludeItemTypes") == "BoxSet":
+            return httpx.Response(
+                200,
+                json={"Items": list(upstream_boxsets), "TotalRecordCount": len(upstream_boxsets), "StartIndex": 0},
+            )
+        if path == "/emby/Search/Hints":
+            return httpx.Response(
+                200,
+                json={
+                    "SearchHints": [
+                        {"Id": "col_wish_admin", "ItemId": "col_wish_admin", "Type": "BoxSet", "Name": "豆瓣想看 · admin"},
+                        {"Id": "col_wish_ajun", "ItemId": "col_wish_ajun", "Type": "BoxSet", "Name": "豆瓣想看 · ajun"},
+                        {"Id": "col_top250", "ItemId": "col_top250", "Type": "BoxSet", "Name": "豆瓣电影Top250"},
+                    ],
+                    "TotalRecordCount": 3,
+                },
+            )
+        return httpx.Response(404)
+
+    root_rule = OrderedCollectionRule(
+        collection_id="view_boxsets",
+        collection_name="合集",
+        kind=BOXSETS_ROOT_ORDER_KIND,
+        title_prefix_template="",
+        ranks={"col_wish_admin": 1, "col_wish_ajun": 1, "col_top250": 2, "col_weekly": 3},
+        tmdb_ranks={},
+    )
+    owners_map = {
+        "col_wish_admin": WishCollectionOwner(
+            collection_id="col_wish_admin",
+            owner_user_id="u_admin",
+            display_name="豆瓣想看",
+        ),
+        "col_wish_ajun": WishCollectionOwner(
+            collection_id="col_wish_ajun",
+            owner_user_id="u_ajun",
+            display_name="豆瓣想看",
+        ),
+    }
+
+    async def order_loader():
+        return {"view_boxsets": root_rule}
+
+    async def owner_loader():
+        return owners_map
+
+    app = create_app(
+        upstream_url="http://emby.test:8096",
+        transport=httpx.MockTransport(handler),
+        collection_order_loader=order_loader,
+        wish_owner_loader=owner_loader,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            # 1. Home row for admin: only admin's wish (renamed to 豆瓣想看) at position 1 + public collections.
+            r_admin = await client.get(
+                "/emby/Users/u_admin/Items",
+                params={
+                    "ParentId": "view_boxsets",
+                    "SortBy": "DateLastContentAdded,SortName",
+                    "SortOrder": "Descending",
+                    "Limit": "10",
+                },
+            )
+            assert r_admin.status_code == 200
+            d_admin = r_admin.json()
+            assert d_admin["TotalRecordCount"] == 3
+            assert [it["Id"] for it in d_admin["Items"]] == ["col_wish_admin", "col_top250", "col_weekly"]
+            assert d_admin["Items"][0]["Name"] == "豆瓣想看"
+
+            # 2. Home row for ajun: only ajun's wish (renamed to 豆瓣想看) at position 1 + public collections.
+            r_ajun = await client.get(
+                "/emby/Users/u_ajun/Items",
+                params={
+                    "ParentId": "view_boxsets",
+                    "SortBy": "DateLastContentAdded,SortName",
+                    "SortOrder": "Descending",
+                    "Limit": "10",
+                },
+            )
+            assert r_ajun.status_code == 200
+            d_ajun = r_ajun.json()
+            assert d_ajun["TotalRecordCount"] == 3
+            assert [it["Id"] for it in d_ajun["Items"]] == ["col_wish_ajun", "col_top250", "col_weekly"]
+            assert d_ajun["Items"][0]["Name"] == "豆瓣想看"
+
+            # 3. /Items/Latest for ajun also isolates & puts ajun's wish first.
+            r_latest = await client.get(
+                "/emby/Users/u_ajun/Items/Latest",
+                params={"ParentId": "view_boxsets", "Limit": "5"},
+            )
+            assert r_latest.status_code == 200
+            assert [(it["Id"], it["Name"]) for it in r_latest.json()] == [
+                ("col_wish_ajun", "豆瓣想看"),
+                ("col_top250", "豆瓣电影Top250"),
+                ("col_weekly", "一周口碑电影榜"),
+            ]
+
+            # 4. Detail endpoint: own collection renamed to 豆瓣想看; other user's returns 404.
+            r_own_detail = await client.get("/emby/Users/u_ajun/Items/col_wish_ajun")
+            assert r_own_detail.status_code == 200
+            assert r_own_detail.json()["Name"] == "豆瓣想看"
+
+            r_other_detail = await client.get("/emby/Users/u_ajun/Items/col_wish_admin")
+            assert r_other_detail.status_code == 404
+
+            # 5. Child items of another user's wish collection return empty list for ajun.
+            r_other_children = await client.get(
+                "/emby/Users/u_ajun/Items",
+                params={"ParentId": "col_wish_admin"},
+            )
+            assert r_other_children.status_code == 200
+            assert r_other_children.json()["Items"] == []
+            assert r_other_children.json()["TotalRecordCount"] == 0
+
+            # 6. Search hints filter out other user's wish and rename own wish.
+            r_hints = await client.get(
+                "/emby/Search/Hints",
+                params={"UserId": "u_ajun", "SearchTerm": "豆瓣"},
+            )
+            assert r_hints.status_code == 200
+            hints = r_hints.json()
+            assert hints["TotalRecordCount"] == 2
+            assert [(h["Id"], h["Name"]) for h in hints["SearchHints"]] == [
+                ("col_wish_ajun", "豆瓣想看"),
+                ("col_top250", "豆瓣电影Top250"),
+            ]
+
+            # 7. Global BoxSet query without ParentId filters & renames cleanly.
+            r_global_box = await client.get(
+                "/emby/Users/u_admin/Items",
+                params={"IncludeItemTypes": "BoxSet", "Recursive": "true"},
+            )
+            assert r_global_box.status_code == 200
+            gbox = r_global_box.json()
+            assert gbox["TotalRecordCount"] == 3
+            assert {it["Id"] for it in gbox["Items"]} == {"col_wish_admin", "col_top250", "col_weekly"}
+            wish_item = next(it for it in gbox["Items"] if it["Id"] == "col_wish_admin")
+            assert wish_item["Name"] == "豆瓣想看"
+
+
+@pytest.mark.asyncio
+async def test_proxy_injects_empty_own_wish_boxset_hidden_by_emby():
+    """Emby 4.9.x omits empty (ChildCount == 0) BoxSets from /Items listings; proxy must inject
+    the current user's own empty Wish BoxSet at position 1 with display name '豆瓣想看'."""
+    from internal.emby.collection_order import (
+        BOXSETS_ROOT_ORDER_KIND,
+        OrderedCollectionRule,
+        WishCollectionOwner,
+    )
+
+    # Upstream listing omits col_wish_ajun because ChildCount == 0, while still returning admin's boxset + public ones.
+    upstream_listed = [
+        {"Id": "col_top250", "Type": "BoxSet", "Name": "豆瓣电影Top250", "Tags": []},
+        {
+            "Id": "col_wish_admin",
+            "Type": "BoxSet",
+            "Name": "豆瓣想看 · admin",
+            "Tags": ["sw_wish_owner:u_admin"],
+        },
+        {"Id": "col_weekly", "Type": "BoxSet", "Name": "一周口碑电影榜", "Tags": []},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/Users/u_ajun/Items/col_wish_ajun":
+            return httpx.Response(
+                200,
+                json={
+                    "Id": "col_wish_ajun",
+                    "ServerId": "srv1",
+                    "Type": "BoxSet",
+                    "IsFolder": True,
+                    "Name": "豆瓣想看 · ajun",
+                    "SortName": "豆瓣想看 · ajun",
+                    "ChildCount": 0,
+                    "ImageTags": {"Primary": "emerald_default_tag"},
+                    "BackdropImageTags": [],
+                    "PrimaryImageAspectRatio": 0.6667,
+                },
+            )
+        if path.endswith("/Items") and request.url.params.get("ParentId") == "view_boxsets":
+            return httpx.Response(
+                200,
+                json={"Items": list(upstream_listed), "TotalRecordCount": len(upstream_listed), "StartIndex": 0},
+            )
+        if path.endswith("/Items") and request.url.params.get("IncludeItemTypes") == "BoxSet":
+            return httpx.Response(
+                200,
+                json={"Items": list(upstream_listed), "TotalRecordCount": len(upstream_listed), "StartIndex": 0},
+            )
+        return httpx.Response(404)
+
+    root_rule = OrderedCollectionRule(
+        collection_id="view_boxsets",
+        collection_name="合集",
+        kind=BOXSETS_ROOT_ORDER_KIND,
+        title_prefix_template="",
+        ranks={"col_wish_admin": 1, "col_wish_ajun": 1, "col_top250": 2, "col_weekly": 3},
+        tmdb_ranks={},
+    )
+    owners_map = {
+        "col_wish_admin": WishCollectionOwner(
+            collection_id="col_wish_admin",
+            owner_user_id="u_admin",
+            display_name="豆瓣想看",
+        ),
+        "col_wish_ajun": WishCollectionOwner(
+            collection_id="col_wish_ajun",
+            owner_user_id="u_ajun",
+            display_name="豆瓣想看",
+        ),
+    }
+
+    async def order_loader():
+        return {"view_boxsets": root_rule}
+
+    async def owner_loader():
+        return owners_map
+
+    app = create_app(
+        upstream_url="http://emby.test:8096",
+        transport=httpx.MockTransport(handler),
+        collection_order_loader=order_loader,
+        wish_owner_loader=owner_loader,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            # 1. SenPlayer home row for ajun injects empty col_wish_ajun at rank 1 and hides admin's wish.
+            r_home = await client.get(
+                "/emby/Users/u_ajun/Items",
+                params={
+                    "ParentId": "view_boxsets",
+                    "SortBy": "DateLastContentAdded,SortName",
+                    "SortOrder": "Descending",
+                    "Limit": "10",
+                },
+            )
+            assert r_home.status_code == 200
+            d_home = r_home.json()
+            assert d_home["TotalRecordCount"] == 3
+            assert [it["Id"] for it in d_home["Items"]] == ["col_wish_ajun", "col_top250", "col_weekly"]
+            assert d_home["Items"][0]["Name"] == "豆瓣想看"
+            assert d_home["Items"][0]["ImageTags"]["Primary"] == "emerald_default_tag"
+            assert d_home["Items"][0]["ChildCount"] == 0
+
+            # 2. Global BoxSet listing also injects ajun's empty wish at index 0.
+            r_box = await client.get(
+                "/emby/Users/u_ajun/Items",
+                params={"IncludeItemTypes": "BoxSet", "Recursive": "true"},
+            )
+            assert r_box.status_code == 200
+            d_box = r_box.json()
+            assert d_box["TotalRecordCount"] == 3
+            assert d_box["Items"][0]["Id"] == "col_wish_ajun"
+            assert d_box["Items"][0]["Name"] == "豆瓣想看"
+            assert all(it["Id"] != "col_wish_admin" for it in d_box["Items"])
+
+
+
+
 

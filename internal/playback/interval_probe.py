@@ -124,7 +124,8 @@ class ProbeBridge:
             count = min(BLOCK_BYTES, self.size - start)
             if number not in self.blocks:
                 if self.downloaded + count > self.limit:
-                    self.error = "已达到 512 MiB 探测流量上限，区间未完整检查"
+                    limit_mib = max(1, round(self.limit / (1024 * 1024)))
+                    self.error = f"已达到 {limit_mib} MiB 探测流量上限，区间未完整检查"
                     raise RuntimeError(self.error)
                 # Reserve before I/O: failed and concurrent requests cannot evade the cap.
                 offset = self.downloaded

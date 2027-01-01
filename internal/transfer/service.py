@@ -14,7 +14,7 @@ from sqlalchemy.orm import selectinload
 from adapters.quark.base import MediaValidation, QuarkTransferAdapter, Source
 from adapters.quark.factory import get_quark_adapter
 from adapters.quark.share_guard import QuarkShareUnavailable
-from internal.common.logging import get_logger, redact_text
+from internal.common.logging import format_exception_safe, get_logger, redact_text
 from internal.common.leases import LeaseUnavailable
 from internal.config.settings import Settings, get_settings
 from internal.db.models import (
@@ -31,7 +31,7 @@ from internal.db.models import (
 from internal.discovery.search_index import mark_index_invalid
 from internal.discovery.source_health import is_permanent_source_error
 from internal.failures.registry import FailureRegistry
-from internal.monitoring import request_task_run, wake_task_soon
+from internal.monitoring import request_task_run
 from internal.transfer.locks import TransferLock
 
 logger = get_logger(__name__)
@@ -300,6 +300,11 @@ class TransferService:
             if source.status == SourceStatus.invalid:
                 continue
             max_attempts = 2
+            active_transfer_id: str | None = None
+            active_status: str | None = None
+            active_target_file_id: str | None = None
+            active_target_path: str | None = None
+            active_tx_message: str | None = None
             for attempt in range(max_attempts):
                 job.source_id = source.id
                 job.retry_count += 1
@@ -317,28 +322,45 @@ class TransferService:
                     fingerprint=media_file.id,
                 )
                 try:
-                    logger.info(
-                        "Starting transfer media_file_id=%s source_id=%s priority=%s attempt=%s",
-                        media_file_id,
-                        source.id,
-                        source.priority,
-                        attempt + 1,
-                    )
-                    await self.lock.assert_owned(media_file_id)
-                    await self.session.commit()
-                    tx = await self.adapter.transfer(None, src, target_folder)
-                    await self.lock.assert_owned(media_file_id)
-                    job.external_transfer_id = tx.transfer_id
-                    await self.session.commit()
-
-                    # Poll if pending/running
-                    status = tx.status
-                    target_file_id = tx.target_file_id
-                    target_path = tx.target_path
-                    if status in ("pending", "running"):
-                        status, target_file_id, target_path, err = await self._poll_transfer(
-                            tx.transfer_id
+                    if active_transfer_id is None:
+                        logger.info(
+                            "Starting transfer media_file_id=%s source_id=%s priority=%s attempt=%s",
+                            media_file_id,
+                            source.id,
+                            source.priority,
+                            attempt + 1,
                         )
+                        await self.lock.assert_owned(media_file_id)
+                        await self.session.commit()
+                        tx = await self.adapter.transfer(None, src, target_folder)
+                        await self.lock.assert_owned(media_file_id)
+                        active_transfer_id = tx.transfer_id
+                        active_status = tx.status
+                        active_target_file_id = tx.target_file_id
+                        active_target_path = tx.target_path
+                        active_tx_message = tx.message
+                        job.external_transfer_id = tx.transfer_id
+                        await self.session.commit()
+                    else:
+                        logger.info(
+                            "Resuming in-flight transfer media_file_id=%s source_id=%s transfer_id=%s attempt=%s",
+                            media_file_id,
+                            source.id,
+                            active_transfer_id,
+                            attempt + 1,
+                        )
+
+                    # Poll if pending/running (reusing active_transfer_id without duplicating remote saves)
+                    status = active_status
+                    target_file_id = active_target_file_id
+                    target_path = active_target_path
+                    if status in ("pending", "running") and active_transfer_id:
+                        status, target_file_id, target_path, err = await self._poll_transfer(
+                            active_transfer_id
+                        )
+                        active_status = status
+                        active_target_file_id = target_file_id
+                        active_target_path = target_path
                         if err:
                             last_error = err
                             confirmed_invalid = await self._invalidate_source_if_confirmed(source, src, err)
@@ -349,6 +371,12 @@ class TransferService:
                                 and not is_permanent_source_error(err)
                                 and attempt + 1 < max_attempts
                             ):
+                                # Remote task explicitly ended as failed; clear transfer_id so a fresh retry can run.
+                                if status == "failed":
+                                    active_transfer_id = None
+                                    active_status = None
+                                    active_target_file_id = None
+                                    active_target_path = None
                                 logger.warning(
                                     "Transient transfer poll error media_file_id=%s source_id=%s reason=%s; retrying",
                                     media_file_id,
@@ -436,7 +464,7 @@ class TransferService:
                             pass
                         return job
 
-                    last_error = tx.message or f"source {source.id} failed"
+                    last_error = active_tx_message or f"source {source.id} failed"
                     confirmed_invalid = await self._invalidate_source_if_confirmed(
                         source, src, last_error
                     )
@@ -445,6 +473,10 @@ class TransferService:
                         and not is_permanent_source_error(last_error)
                         and attempt + 1 < max_attempts
                     ):
+                        active_transfer_id = None
+                        active_status = None
+                        active_target_file_id = None
+                        active_target_path = None
                         logger.warning(
                             "Transient transfer failure media_file_id=%s source_id=%s reason=%s; retrying",
                             media_file_id,
@@ -457,28 +489,29 @@ class TransferService:
                 except LeaseUnavailable:
                     raise
                 except QuarkShareUnavailable as exc:
-                    last_error = str(exc)
+                    last_error = format_exception_safe(exc)
                     logger.warning(
                         "Share request failed media_file_id=%s source_id=%s attempt=%s reason=%s",
                         media_file_id,
                         source.id,
                         attempt + 1,
-                        redact_text(last_error),
+                        last_error,
                     )
                     if attempt + 1 < max_attempts:
                         await asyncio.sleep(transient_backoff)
                         continue
                     break
                 except Exception as exc:  # noqa: BLE001
-                    last_error = str(exc)
+                    last_error = format_exception_safe(exc)
                     confirmed_invalid = await self._invalidate_source_if_confirmed(
                         source, src, exc
                     )
-                    logger.exception(
-                        "Transfer attempt failed media_file_id=%s source_id=%s attempt=%s",
+                    logger.error(
+                        "Transfer attempt failed media_file_id=%s source_id=%s attempt=%s error=%s",
                         media_file_id,
                         source.id,
                         attempt + 1,
+                        last_error,
                     )
                     if (
                         not confirmed_invalid
@@ -597,8 +630,7 @@ class TransferService:
         target.status = CatalogTargetStatus.pending
         target.next_search_at = datetime.now(timezone.utc)
         target.matched_media_item_id = item.id
-        if not await wake_task_soon(self.session, "catalog_supplement"):
-            await request_task_run(self.session, "catalog_supplement")
+        await request_task_run(self.session, "catalog_supplement")
         await self.session.flush()
         logger.warning(
             "Queued source repair media_file_id=%s tmdb_id=%s",
@@ -612,9 +644,26 @@ class TransferService:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(1.0, self.settings.transfer_wait_timeout)
         poll_interval = max(0.1, self.settings.transfer_poll_interval)
+        consecutive_errors = 0
         while loop.time() < deadline:
             await self.session.commit()
-            st = await self.adapter.get_transfer_status(None, transfer_id)
+            try:
+                st = await self.adapter.get_transfer_status(None, transfer_id)
+                consecutive_errors = 0
+            except Exception as exc:  # noqa: BLE001
+                if is_permanent_source_error(exc) or isinstance(exc, FileNotFoundError):
+                    raise
+                consecutive_errors += 1
+                if consecutive_errors >= 3 or (loop.time() + poll_interval) >= deadline:
+                    raise
+                logger.warning(
+                    "Transient get_transfer_status error transfer_id=%s attempt=%s error=%s",
+                    transfer_id,
+                    consecutive_errors,
+                    format_exception_safe(exc),
+                )
+                await asyncio.sleep(poll_interval)
+                continue
             if st.status == "success":
                 return "success", st.target_file_id, st.target_path, None
             if st.status == "failed":

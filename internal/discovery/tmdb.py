@@ -7,6 +7,7 @@ import re
 import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import delete, select
@@ -16,6 +17,7 @@ from internal.common.paths import clean_media_title
 from internal.discovery.resource_matching import normalize_resource_text
 from internal.config.settings import Settings
 from internal.db.models import (
+    ItemStatus,
     MediaCredit,
     MediaEpisode,
     MediaItem,
@@ -25,6 +27,12 @@ from internal.db.models import (
 
 
 FULL_METADATA_VERSION = 2
+_BUSINESS_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def business_today() -> date:
+    """Return today's business calendar date in Asia/Shanghai regardless of container TZ."""
+    return datetime.now(_BUSINESS_TZ).date()
 
 
 def _key(value: str) -> str:
@@ -142,7 +150,7 @@ def aired_episode_limits(details: dict) -> dict[int, int]:
     if current_season <= 0:
         # When the latest aired item is missing or an S00 special, fall back to
         # regular seasons whose air_date is already in the past (or non-future).
-        today_str = date.today().isoformat()
+        today_str = business_today().isoformat()
         raw_regular = [
             season
             for season in (details.get("seasons") or [])
@@ -723,7 +731,7 @@ class TMDBClient:
             released = date.fromisoformat(release_date)
         except (TypeError, ValueError):
             return False
-        cutoff = (today or date.today()) - timedelta(
+        cutoff = (today or business_today()) - timedelta(
             days=max(0, self.settings.tmdb_movie_release_delay_days)
         )
         return released <= cutoff
@@ -734,7 +742,7 @@ class TMDBClient:
             first_aired = date.fromisoformat(first_air_date)
         except (TypeError, ValueError):
             return False
-        return first_aired <= (today or date.today())
+        return first_aired <= (today or business_today())
 
     async def trending(self, media_type: str, *, pages: int = 1) -> list[dict]:
         if media_type not in {"movie", "tv"}:
@@ -1081,11 +1089,17 @@ async def match_trending_catalog(
             if title and _key(title):
                 lookup.setdefault(_key(title), []).append(row)
 
-    items = (await session.execute(select(MediaItem))).scalars().all()
+    items = (
+        await session.execute(
+            select(MediaItem).where(
+                MediaItem.tmdb_id.is_(None),
+                MediaItem.status != ItemStatus.invalid,
+            )
+        )
+    ).scalars().all()
     result = MatchResult(trending=len(trending))
+    matched_items: list[MediaItem] = []
     for item in items:
-        if item.tmdb_id:
-            continue
         candidates = lookup.get(_key(clean_media_title(item.title, item.year))) or []
         candidates = [row for row in candidates
                       if tmdb_media_type(row["media_type"]) == tmdb_media_type(item.media_type)]
@@ -1100,7 +1114,26 @@ async def match_trending_catalog(
         item.original_title = row.get("original_title")
         item.year = row.get("year") or item.year
         item.overview = row.get("overview") or item.overview
-        await hydrate_tmdb_metadata(session, client, item)
-        result.matched += 1
+        matched_items.append(item)
+
+    if matched_items:
+        prefetched: dict[tuple[str, str], dict | Exception] = {}
+        details_many_fn = getattr(client, "details_many", None)
+        if callable(details_many_fn):
+            unique_keys = list(
+                dict.fromkeys(
+                    (tmdb_media_type(item.media_type), str(item.tmdb_id))
+                    for item in matched_items
+                )
+            )
+            prefetched = await details_many_fn(unique_keys, concurrency=8)
+        for item in matched_items:
+            dkey = (tmdb_media_type(item.media_type), str(item.tmdb_id))
+            resolved = prefetched.get(dkey)
+            if isinstance(resolved, dict) and resolved:
+                await hydrate_tmdb_metadata(session, client, item, details=resolved)
+            elif not isinstance(resolved, Exception):
+                await hydrate_tmdb_metadata(session, client, item)
+            result.matched += 1
     await session.flush()
     return result

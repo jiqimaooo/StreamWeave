@@ -38,10 +38,15 @@ _EP_CODE_RE = re.compile(r"S(\d{1,2})E(\d{1,3})", re.I)
 
 # Cooldown per (user, title+ep) or media_file_id to prevent duplicate pings across
 # /api/v1/play, Emby /Sessions, and Emby ActivityLog.
-DEFAULT_REPEAT_COOLDOWN_SECONDS = 600.0
+DEFAULT_REPEAT_COOLDOWN_SECONDS = 3600.0
+_CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS = 60.0
+_CLAIM_LEASE_SECONDS = 90
+_ACTIVE_REFRESH_INTERVAL_SECONDS = 60.0
 _RECENT_EMBY_USER_WINDOW_SECONDS = 90.0
+_RANGE_START_RE = re.compile(r"^\s*bytes\s*=\s*(\d+)\s*-", re.I)
 
 _LOCAL_DEDUP: dict[str, float] = {}
+_LOCAL_DEDUP_TTL: dict[str, float] = {}
 _INFLIGHT_STREAM_TASKS: set[asyncio.Task] = set()
 _INFLIGHT_MEDIA_FILE_IDS: set[str] = set()
 _HARD_PROBE_UA_MARKERS = (
@@ -55,6 +60,76 @@ _HARD_PROBE_UA_MARKERS = (
     "python-urllib",
 )
 _AMBIGUOUS_PROBE_UA_MARKERS = ("lavf/", "ffmpeg")
+
+
+def _is_non_initial_range(range_header: str | None) -> bool:
+    """Return True for mid-file byte-range requests (proxy chunks, seeks, reconnects)."""
+    if not range_header:
+        return False
+    match = _RANGE_START_RE.match(str(range_header))
+    if not match:
+        return False
+    try:
+        return int(match.group(1)) > 0
+    except ValueError:
+        return False
+
+
+def _is_prewarm_suppressed(media_file_id: str, user_agent: str | None) -> bool:
+    """Skip stream-start notifications caused by background next-episode prewarm probes."""
+    try:
+        from internal.playback.prewarm import is_prewarming_media_file
+    except Exception:  # noqa: BLE001
+        return False
+    ua_low = str(user_agent or "").lower()
+    is_probe_ua = any(
+        marker in ua_low
+        for marker in (*_HARD_PROBE_UA_MARKERS, *_AMBIGUOUS_PROBE_UA_MARKERS)
+    )
+    return is_prewarming_media_file(
+        media_file_id,
+        include_recent_probe=is_probe_ua,
+    )
+
+
+def _unique_dedup_keys(keys: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    seen: set[tuple[str, str]] = set()
+    unique: list[tuple[str, str]] = []
+    for scope, raw_key in keys:
+        if not scope or not raw_key:
+            continue
+        pair = (scope, raw_key)
+        if pair not in seen:
+            seen.add(pair)
+            unique.append(pair)
+    return unique
+
+
+def _prune_local_dedup(now_mono: float, *, default_cooldown: float) -> None:
+    if not _LOCAL_DEDUP:
+        if _LOCAL_DEDUP_TTL:
+            _LOCAL_DEDUP_TTL.clear()
+        return
+    if len(_LOCAL_DEDUP) <= 512:
+        return
+    for key, ts in list(_LOCAL_DEDUP.items()):
+        ttl = _LOCAL_DEDUP_TTL.get(key, default_cooldown)
+        if (now_mono - ts) >= max(ttl, 60.0):
+            _LOCAL_DEDUP.pop(key, None)
+            _LOCAL_DEDUP_TTL.pop(key, None)
+
+
+def _local_key_is_active(scope: str, raw_key: str, *, cooldown: float, now_mono: float) -> bool:
+    lk = f"{scope}:{raw_key}"
+    ts = _LOCAL_DEDUP.get(lk)
+    if ts is None:
+        return False
+    effective_ttl = min(cooldown, _LOCAL_DEDUP_TTL.get(lk, cooldown))
+    if (now_mono - ts) < effective_ttl:
+        return True
+    _LOCAL_DEDUP.pop(lk, None)
+    _LOCAL_DEDUP_TTL.pop(lk, None)
+    return False
 
 
 def _normalize_dedup_token(text: str) -> str:
@@ -76,18 +151,22 @@ def _dedup_redis_key(scope: str, raw_key: str) -> str:
     return f"playback:notify:{scope}:{digest}"
 
 
-async def _is_recently_notified(keys: list[tuple[str, str]], *, cooldown: float, now_mono: float) -> bool:
-    if len(_LOCAL_DEDUP) > 512:
-        cutoff = now_mono - max(cooldown, 60.0)
-        for k, ts in list(_LOCAL_DEDUP.items()):
-            if ts < cutoff:
-                _LOCAL_DEDUP.pop(k, None)
-    for scope, raw_key in keys:
-        if not raw_key:
-            continue
-        lk = f"{scope}:{raw_key}"
-        ts = _LOCAL_DEDUP.get(lk)
-        if ts is not None and (now_mono - ts) < cooldown:
+async def _is_recently_notified(
+    keys: list[tuple[str, str]],
+    *,
+    cooldown: float,
+    now_mono: float,
+    short_keys: list[tuple[str, str]] | None = None,
+    short_cooldown: float = _CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS,
+) -> bool:
+    _prune_local_dedup(now_mono, default_cooldown=cooldown)
+    primary = _unique_dedup_keys(keys)
+    secondary = _unique_dedup_keys(short_keys or [])
+    for scope, raw_key in primary:
+        if _local_key_is_active(scope, raw_key, cooldown=cooldown, now_mono=now_mono):
+            return True
+    for scope, raw_key in secondary:
+        if _local_key_is_active(scope, raw_key, cooldown=short_cooldown, now_mono=now_mono):
             return True
     redis = None
     try:
@@ -95,9 +174,7 @@ async def _is_recently_notified(keys: list[tuple[str, str]], *, cooldown: float,
     except Exception:  # noqa: BLE001
         redis = None
     if redis is not None:
-        for scope, raw_key in keys:
-            if not raw_key:
-                continue
+        for scope, raw_key in [*primary, *secondary]:
             try:
                 if await redis.exists(_dedup_redis_key(scope, raw_key)):
                     return True
@@ -106,23 +183,166 @@ async def _is_recently_notified(keys: list[tuple[str, str]], *, cooldown: float,
     return False
 
 
-async def _mark_notified(keys: list[tuple[str, str]], *, cooldown: float, now_mono: float) -> None:
+async def _mark_notified(
+    keys: list[tuple[str, str]],
+    *,
+    cooldown: float,
+    now_mono: float,
+    short_keys: list[tuple[str, str]] | None = None,
+    short_cooldown: float = _CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS,
+) -> None:
     ttl = max(30, int(cooldown))
-    for scope, raw_key in keys:
-        if not raw_key:
-            continue
-        _LOCAL_DEDUP[f"{scope}:{raw_key}"] = now_mono
+    short_ttl = max(15, int(min(short_cooldown, cooldown)))
+    primary = _unique_dedup_keys(keys)
+    secondary = _unique_dedup_keys(short_keys or [])
+    for scope, raw_key in primary:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP[lk] = now_mono
+        _LOCAL_DEDUP_TTL[lk] = float(ttl)
+    for scope, raw_key in secondary:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP[lk] = now_mono
+        _LOCAL_DEDUP_TTL[lk] = float(short_ttl)
     redis = None
     try:
         redis = await get_redis_client()
     except Exception:  # noqa: BLE001
         redis = None
     if redis is not None:
-        for scope, raw_key in keys:
-            if not raw_key:
-                continue
+        for scope, raw_key in primary:
             try:
                 await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=ttl)
+            except Exception:  # noqa: BLE001
+                pass
+        for scope, raw_key in secondary:
+            try:
+                await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=short_ttl)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _claim_notified(
+    keys: list[tuple[str, str]],
+    *,
+    cooldown: float,
+    now_mono: float,
+    check_short_keys: list[tuple[str, str]] | None = None,
+    write_short_keys: list[tuple[str, str]] | None = None,
+    short_cooldown: float = _CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]] | None:
+    """Atomically claim notification keys before external I/O to eliminate cross-process races."""
+    _prune_local_dedup(now_mono, default_cooldown=cooldown)
+    primary = _unique_dedup_keys(keys)
+    check_short = _unique_dedup_keys(check_short_keys or [])
+    write_short = _unique_dedup_keys(write_short_keys or [])
+    # Only fallback keys require mutual exclusion; title_recent is a shared advisory
+    # marker so two distinct real users watching the same title never block each other.
+    exclusive_short = [(s, k) for s, k in write_short if s == "title_fallback"]
+    advisory_short = [(s, k) for s, k in write_short if s != "title_fallback"]
+
+    for scope, raw_key in primary:
+        if _local_key_is_active(scope, raw_key, cooldown=cooldown, now_mono=now_mono):
+            return None
+    for scope, raw_key in _unique_dedup_keys([*check_short, *exclusive_short]):
+        if _local_key_is_active(scope, raw_key, cooldown=short_cooldown, now_mono=now_mono):
+            return None
+
+    claim_ttl = max(30, min(int(cooldown), _CLAIM_LEASE_SECONDS))
+    short_claim_ttl = max(15, min(int(short_cooldown), _CLAIM_LEASE_SECONDS))
+    claimed_redis_keys: list[str] = []
+
+    redis = None
+    try:
+        redis = await get_redis_client()
+    except Exception:  # noqa: BLE001
+        redis = None
+
+    if redis is not None:
+        # Check cross-channel short keys first so a real-user event yields to a recent fallback ping.
+        for scope, raw_key in check_short:
+            try:
+                if await redis.exists(_dedup_redis_key(scope, raw_key)):
+                    return None
+            except Exception:  # noqa: BLE001
+                pass
+        # Atomically claim primary + exclusive fallback keys via SET NX.
+        claim_targets: list[tuple[str, int]] = [
+            (_dedup_redis_key(scope, raw_key), claim_ttl) for scope, raw_key in primary
+        ] + [
+            (_dedup_redis_key(scope, raw_key), short_claim_ttl) for scope, raw_key in exclusive_short
+        ]
+        seen_rkeys: set[str] = set()
+        for rkey, rttl in claim_targets:
+            if rkey in seen_rkeys:
+                continue
+            seen_rkeys.add(rkey)
+            try:
+                acquired = await redis.set(rkey, "1", ex=rttl, nx=True)
+            except Exception:  # noqa: BLE001
+                continue
+            if not acquired:
+                for prev in claimed_redis_keys:
+                    try:
+                        await redis.delete(prev)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return None
+            claimed_redis_keys.append(rkey)
+        # Double-check cross-channel short keys after acquiring our claim so a fallback
+        # notification yields cleanly even under same-millisecond races with a real user.
+        exclusive_short_set = set(exclusive_short)
+        for scope, raw_key in check_short:
+            if (scope, raw_key) in exclusive_short_set:
+                continue
+            try:
+                if await redis.exists(_dedup_redis_key(scope, raw_key)):
+                    for prev in claimed_redis_keys:
+                        try:
+                            await redis.delete(prev)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return None
+            except Exception:  # noqa: BLE001
+                pass
+        # Write advisory short keys (e.g. title_recent) non-exclusively so concurrent
+        # fallback pings immediately see a real user is already notifying.
+        for scope, raw_key in advisory_short:
+            try:
+                await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=short_claim_ttl)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # Mark in-process local claim immediately after Redis NX succeeds.
+    for scope, raw_key in primary:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP[lk] = now_mono
+        _LOCAL_DEDUP_TTL[lk] = float(claim_ttl)
+    for scope, raw_key in write_short:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP[lk] = now_mono
+        _LOCAL_DEDUP_TTL[lk] = float(short_claim_ttl)
+    return primary, write_short, claimed_redis_keys
+
+
+async def _release_claimed_notified(
+    primary: list[tuple[str, str]],
+    write_short: list[tuple[str, str]],
+    claimed_redis_keys: list[str],
+) -> None:
+    for scope, raw_key in [*primary, *write_short]:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP.pop(lk, None)
+        _LOCAL_DEDUP_TTL.pop(lk, None)
+    if not claimed_redis_keys:
+        return
+    try:
+        redis = await get_redis_client()
+    except Exception:  # noqa: BLE001
+        redis = None
+    if redis is not None:
+        for rkey in claimed_redis_keys:
+            try:
+                await redis.delete(rkey)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -142,25 +362,85 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
+def _normalize_media_rel_path(path: str | None) -> str:
+    raw = str(path or "").replace("\\", "/").strip()
+    if not raw:
+        return ""
+    marker = "/strm/"
+    low = raw.lower()
+    idx = low.find(marker)
+    if idx != -1:
+        return raw[idx + 1 :].lower()
+    if low.startswith("strm/"):
+        return raw.lower()
+    if low.startswith("/media/"):
+        return raw[len("/media/") :].lstrip("/").lower()
+    return raw.lstrip("/").lower()
+
+
+def _emby_path_matches(item_path: str | None, expected_logical_path: str | None) -> bool | None:
+    """Compare an Emby NowPlayingItem.Path against MediaFile.logical_path.
+
+    Returns True on match, False on definite mismatch, or None if either side lacks a path.
+    """
+    a = _normalize_media_rel_path(item_path)
+    b = _normalize_media_rel_path(expected_logical_path)
+    if not a or not b:
+        return None
+    if a == b:
+        return True
+    return a.rsplit("/", 1)[-1] == b.rsplit("/", 1)[-1]
+
+
 def _pick_recent_emby_session(
     sessions: list[dict[str, Any]],
     *,
     expected_title: str = "",
+    expected_season: int | None = None,
+    expected_episode: int | None = None,
+    expected_logical_path: str | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any] | None:
     """Find the active playing session or most recently active real user session in Emby."""
     now = now_utc or datetime.now(timezone.utc)
     norm_expected = _normalize_dedup_token(expected_title)
 
-    # 1. Exact NowPlayingItem match only; never attribute someone else's unrelated movie.
+    # 1. Exact NowPlayingItem match only; never attribute someone else's unrelated movie
+    # or a different episode of the same series (e.g. next-episode prewarm / pre-buffer).
     for sess in sessions:
         if not isinstance(sess, dict) or not sess.get("UserName"):
             continue
         item = sess.get("NowPlayingItem")
         if isinstance(item, dict):
-            item_title = _normalize_dedup_token(str(item.get("SeriesName") or item.get("Name") or ""))
-            if norm_expected and item_title and (norm_expected in item_title or item_title in norm_expected):
+            path_match = _emby_path_matches(item.get("Path"), expected_logical_path)
+            if path_match is True:
                 return sess
+            if path_match is False:
+                continue
+            item_title = _normalize_dedup_token(str(item.get("SeriesName") or item.get("Name") or ""))
+            if not (norm_expected and item_title and (norm_expected in item_title or item_title in norm_expected)):
+                continue
+            item_type = str(item.get("Type") or "").strip().lower()
+            item_season = item.get("ParentIndexNumber")
+            item_episode = item.get("IndexNumber")
+            if expected_season is not None or expected_episode is not None:
+                if item_type == "episode" or item_season is not None or item_episode is not None:
+                    try:
+                        if (
+                            expected_season is not None
+                            and item_season is not None
+                            and int(item_season) != int(expected_season)
+                        ):
+                            continue
+                        if (
+                            expected_episode is not None
+                            and item_episode is not None
+                            and int(item_episode) != int(expected_episode)
+                        ):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+            return sess
 
     # 2. Most recently active real user session within 90s without a conflicting NowPlayingItem
     # (e.g., iPhone SenPlayer which fetched PlaybackInfo right before opening /api/v1/play).
@@ -179,6 +459,52 @@ def _pick_recent_emby_session(
             best_age = age
             best_sess = sess
     return best_sess
+
+
+def _has_other_episode_playing_in_series(
+    sessions: list[dict[str, Any]],
+    *,
+    expected_title: str,
+    expected_season: int | None = None,
+    expected_episode: int | None = None,
+    expected_logical_path: str | None = None,
+) -> bool:
+    """Return True if an Emby session is actively playing a different episode of the same show."""
+    norm_expected = _normalize_dedup_token(expected_title)
+    if not norm_expected:
+        return False
+    for sess in sessions:
+        if not isinstance(sess, dict) or not sess.get("UserName"):
+            continue
+        item = sess.get("NowPlayingItem")
+        if not isinstance(item, dict):
+            continue
+        item_title = _normalize_dedup_token(str(item.get("SeriesName") or item.get("Name") or ""))
+        if not (item_title and (norm_expected in item_title or item_title in norm_expected)):
+            continue
+        path_match = _emby_path_matches(item.get("Path"), expected_logical_path)
+        if path_match is False:
+            return True
+        if path_match is True:
+            continue
+        item_season = item.get("ParentIndexNumber")
+        item_episode = item.get("IndexNumber")
+        try:
+            if (
+                expected_season is not None
+                and item_season is not None
+                and int(item_season) != int(expected_season)
+            ):
+                return True
+            if (
+                expected_episode is not None
+                and item_episode is not None
+                and int(item_episode) != int(expected_episode)
+            ):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def format_emby_playing_item(item: dict[str, Any]) -> tuple[str, str]:
@@ -326,6 +652,7 @@ async def notify_playback_started_from_stream(
     *,
     user_agent: str | None = None,
     client_ip: str | None = None,
+    range_header: str | None = None,
     settle_delay: float = 1.5,
     emby_client: EmbyClient | None = None,
     notify_transport=None,
@@ -335,6 +662,10 @@ async def notify_playback_started_from_stream(
     """Fast-path playback-start push triggered by /api/v1/play GET success."""
     ua_low = str(user_agent or "").lower()
     if any(marker in ua_low for marker in _HARD_PROBE_UA_MARKERS):
+        return False
+    if _is_non_initial_range(range_header):
+        return False
+    if _is_prewarm_suppressed(media_file_id, user_agent):
         return False
     is_ambiguous_probe = any(marker in ua_low for marker in _AMBIGUOUS_PROBE_UA_MARKERS)
 
@@ -348,6 +679,8 @@ async def notify_playback_started_from_stream(
     try:
         if settle_delay > 0:
             await asyncio.sleep(settle_delay)
+        if _is_prewarm_suppressed(media_file_id, user_agent):
+            return False
 
         async with get_session_factory()() as db:
             config = await notification_config(db)
@@ -372,12 +705,20 @@ async def notify_playback_started_from_stream(
 
             settings = await get_effective_settings(db)
             client = emby_client or EmbyClient(settings)
+            sessions: list[dict[str, Any]] = []
             matched_session: dict[str, Any] | None = None
             if client.enabled:
                 try:
                     sessions = await client.list_sessions()
-                    matched_session = _pick_recent_emby_session(sessions, expected_title=title)
+                    matched_session = _pick_recent_emby_session(
+                        sessions,
+                        expected_title=title,
+                        expected_season=ep.season_number if ep is not None else None,
+                        expected_episode=ep.episode_number if ep is not None else None,
+                        expected_logical_path=mf.logical_path,
+                    )
                 except Exception:  # noqa: BLE001
+                    sessions = []
                     matched_session = None
 
             # Avoid false positives from Emby's background STRM ffprobe scans (Lavf/ffmpeg)
@@ -385,6 +726,20 @@ async def notify_playback_started_from_stream(
             if is_ambiguous_probe and matched_session is None:
                 return False
 
+            # When a player pre-buffers the next episode while Emby is still playing the
+            # previous episode of the same show, defer cleanly to PlaybackSessionMonitor so
+            # we neither misreport the previous episode nor emit a premature "直连观众" card.
+            if matched_session is None and sessions and _has_other_episode_playing_in_series(
+                sessions,
+                expected_title=title,
+                expected_season=ep.season_number if ep is not None else None,
+                expected_episode=ep.episode_number if ep is not None else None,
+                expected_logical_path=mf.logical_path,
+            ):
+                return False
+
+            extra_emby_keys: list[tuple[str, str]] = []
+            title_tokens: list[str] = []
             if matched_session is not None:
                 user_name = str(matched_session.get("UserName") or "未知用户").strip()
                 device_label = format_device_label(matched_session)
@@ -395,6 +750,19 @@ async def notify_playback_started_from_stream(
                         media_label = emby_label
                     if emby_spec:
                         spec_label = emby_spec
+                    emby_item_id = str(now_item.get("Id") or "").strip()
+                    norm_user = _normalize_dedup_token(user_name)
+                    if emby_item_id:
+                        extra_emby_keys.append(("emby_item", f"{norm_user}:{emby_item_id}"))
+                        extra_emby_keys.append(("session_item", f"{user_name}|{device_label}|{emby_item_id}"))
+                    emby_title = str(now_item.get("SeriesName") or now_item.get("Name") or "").strip()
+                    emby_is_ep = str(now_item.get("Type") or "").lower() == "episode"
+                    emby_season = now_item.get("ParentIndexNumber") if emby_is_ep else None
+                    emby_ep = now_item.get("IndexNumber") if emby_is_ep else None
+                    if emby_title:
+                        emby_title_key = _extract_title_ep_key(emby_title, emby_season, emby_ep)
+                        extra_emby_keys.append(("title", f"{norm_user}:{emby_title_key}"))
+                        title_tokens.append(emby_title_key)
             else:
                 user_name = "直连观众"
                 device_label = _humanize_user_agent(user_agent, client_ip)
@@ -404,34 +772,65 @@ async def notify_playback_started_from_stream(
                 ep.season_number if ep is not None else None,
                 ep.episode_number if ep is not None else None,
             )
-            dedup_keys = [
+            title_tokens.append(title_ep_key)
+            dedup_keys = _unique_dedup_keys([
                 ("mf", media_file_id),
                 ("title", f"{_normalize_dedup_token(user_name)}:{title_ep_key}"),
-            ]
+                *extra_emby_keys,
+            ])
+            fallback_short_keys = _unique_dedup_keys([("title_fallback", tok) for tok in title_tokens])
+            recent_short_keys = _unique_dedup_keys([("title_recent", tok) for tok in title_tokens])
+
             now_m2 = time.monotonic() if now_mono is None else float(now_mono)
-            if await _is_recently_notified(dedup_keys, cooldown=cooldown_seconds, now_mono=now_m2):
+            if matched_session is None:
+                check_short = recent_short_keys
+                write_short = fallback_short_keys
+            else:
+                check_short = fallback_short_keys
+                write_short = recent_short_keys
+            claimed = await _claim_notified(
+                dedup_keys,
+                cooldown=cooldown_seconds,
+                now_mono=now_m2,
+                check_short_keys=check_short,
+                write_short_keys=write_short,
+            )
+            if claimed is None:
                 return False
+            claimed_primary, claimed_short, claimed_rkeys = claimed
 
             started_str = datetime.now(_CN_TZ).strftime("%H:%M:%S")
-            ok = await send_playback_start_notification(
-                db,
-                user_name=user_name,
-                media_label=media_label,
-                device_label=device_label,
-                spec_label=spec_label,
-                started_at_text=started_str,
-                context={
-                    "media_file_id": media_file_id,
-                    "media_item_id": item.id if item else None,
-                    "poster_path": item.poster_path if item else None,
-                    "user_name": user_name,
-                    "device": device_label,
-                    "title": title,
-                },
-                transport=notify_transport,
-            )
+            ok = False
+            try:
+                ok = await send_playback_start_notification(
+                    db,
+                    user_name=user_name,
+                    media_label=media_label,
+                    device_label=device_label,
+                    spec_label=spec_label,
+                    started_at_text=started_str,
+                    context={
+                        "media_file_id": media_file_id,
+                        "media_item_id": item.id if item else None,
+                        "poster_path": item.poster_path if item else None,
+                        "user_name": user_name,
+                        "device": device_label,
+                        "title": title,
+                    },
+                    transport=notify_transport,
+                )
+            except Exception:
+                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
+                raise
             if ok:
-                await _mark_notified(dedup_keys, cooldown=cooldown_seconds, now_mono=now_m2)
+                await _mark_notified(
+                    claimed_primary,
+                    cooldown=cooldown_seconds,
+                    now_mono=now_m2,
+                    short_keys=claimed_short,
+                )
+            else:
+                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
             return ok
     finally:
         _INFLIGHT_MEDIA_FILE_IDS.discard(media_file_id)
@@ -442,17 +841,21 @@ def schedule_stream_playback_notification(
     *,
     user_agent: str | None = None,
     client_ip: str | None = None,
+    range_header: str | None = None,
 ) -> None:
     """Fire-and-forget non-blocking stream playback notification hook for /api/v1/play."""
     ua_low = str(user_agent or "").lower()
     if any(marker in ua_low for marker in _HARD_PROBE_UA_MARKERS):
         return
+    if _is_non_initial_range(range_header):
+        return
+    if _is_prewarm_suppressed(media_file_id, user_agent):
+        return
     # Fast local short-circuit for hot Range requests.
     if media_file_id in _INFLIGHT_MEDIA_FILE_IDS:
         return
     now_m = time.monotonic()
-    local_ts = _LOCAL_DEDUP.get(f"mf:{media_file_id}")
-    if local_ts is not None and (now_m - local_ts) < DEFAULT_REPEAT_COOLDOWN_SECONDS:
+    if _local_key_is_active("mf", media_file_id, cooldown=DEFAULT_REPEAT_COOLDOWN_SECONDS, now_mono=now_m):
         return
     try:
         loop = asyncio.get_running_loop()
@@ -465,6 +868,7 @@ def schedule_stream_playback_notification(
                 media_file_id,
                 user_agent=user_agent,
                 client_ip=client_ip,
+                range_header=range_header,
             )
         except Exception:  # noqa: BLE001
             logger.debug("stream playback notification failed mf=%s", media_file_id, exc_info=True)
@@ -481,11 +885,13 @@ class PlaybackSessionMonitor:
         self._repeat_cooldown = float(repeat_cooldown_seconds)
         self._seeded = False
         self._active: dict[str, str] = {}
+        self._active_refreshed_at: dict[str, float] = {}
         self._last_activity_id: int | None = None
 
     def reset(self) -> None:
         self._seeded = False
         self._active.clear()
+        self._active_refreshed_at.clear()
         self._last_activity_id = None
 
     async def poll_once(
@@ -541,19 +947,45 @@ class PlaybackSessionMonitor:
             title = str(item.get("SeriesName") or item.get("Name") or "")
             season_num = item.get("ParentIndexNumber") if str(item.get("Type") or "").lower() == "episode" else None
             ep_num = item.get("IndexNumber") if str(item.get("Type") or "").lower() == "episode" else None
-            dedup_keys = [
+            norm_user = _normalize_dedup_token(user_name)
+            title_ep_key = _extract_title_ep_key(title, season_num, ep_num)
+            dedup_keys = _unique_dedup_keys([
                 ("session_item", f"{user_name}|{device_label}|{item_id}"),
-                ("title", f"{_normalize_dedup_token(user_name)}:{_extract_title_ep_key(title, season_num, ep_num)}"),
-            ]
+                ("emby_item", f"{norm_user}:{item_id}"),
+                ("title", f"{norm_user}:{title_ep_key}"),
+            ])
+            check_short_keys = _unique_dedup_keys([("title_fallback", title_ep_key)])
+            write_short_keys = _unique_dedup_keys([("title_recent", title_ep_key)])
 
             if not self._seeded:
-                await _mark_notified(dedup_keys, cooldown=self._repeat_cooldown, now_mono=now_m)
+                await _mark_notified(
+                    dedup_keys,
+                    cooldown=self._repeat_cooldown,
+                    now_mono=now_m,
+                    short_keys=write_short_keys,
+                )
+                self._active_refreshed_at[sess_key] = now_m
                 continue
 
             if self._active.get(sess_key) == item_id:
+                last_ref = self._active_refreshed_at.get(sess_key, 0.0)
+                if (now_m - last_ref) >= _ACTIVE_REFRESH_INTERVAL_SECONDS:
+                    await _mark_notified(
+                        dedup_keys,
+                        cooldown=self._repeat_cooldown,
+                        now_mono=now_m,
+                        short_keys=write_short_keys,
+                    )
+                    self._active_refreshed_at[sess_key] = now_m
                 continue
 
-            if await _is_recently_notified(dedup_keys, cooldown=self._repeat_cooldown, now_mono=now_m):
+            if await _is_recently_notified(
+                dedup_keys,
+                cooldown=self._repeat_cooldown,
+                now_mono=now_m,
+                short_keys=check_short_keys,
+            ):
+                self._active_refreshed_at[sess_key] = now_m
                 continue
 
             media_label, spec_label = format_emby_playing_item(item)
@@ -564,6 +996,9 @@ class PlaybackSessionMonitor:
                     "device_label": device_label,
                     "spec_label": spec_label,
                     "dedup_keys": dedup_keys,
+                    "check_short_keys": check_short_keys,
+                    "write_short_keys": write_short_keys,
+                    "sess_key": sess_key,
                     "context": {
                         "emby_item_id": item_id,
                         "user_name": user_name,
@@ -600,7 +1035,15 @@ class PlaybackSessionMonitor:
             ]
             if parsed.get("item_id"):
                 dedup_keys.append(("emby_item", f"{_normalize_dedup_token(user_name)}:{parsed['item_id']}"))
-            if await _is_recently_notified(dedup_keys, cooldown=self._repeat_cooldown, now_mono=now_m):
+            dedup_keys = _unique_dedup_keys(dedup_keys)
+            check_short_keys = _unique_dedup_keys([("title_fallback", parsed["dedup_title_key"])])
+            write_short_keys = _unique_dedup_keys([("title_recent", parsed["dedup_title_key"])])
+            if await _is_recently_notified(
+                dedup_keys,
+                cooldown=self._repeat_cooldown,
+                now_mono=now_m,
+                short_keys=check_short_keys,
+            ):
                 continue
             # Also match DeviceName with a Session Client name if available (e.g. iPhone -> iPhone · SenPlayer)
             dev = parsed["device_label"]
@@ -619,6 +1062,8 @@ class PlaybackSessionMonitor:
                     "device_label": dev,
                     "spec_label": "",
                     "dedup_keys": dedup_keys,
+                    "check_short_keys": check_short_keys,
+                    "write_short_keys": write_short_keys,
                     "activity_id": act_id,
                     "context": {
                         "emby_item_id": parsed.get("item_id") or "",
@@ -630,6 +1075,9 @@ class PlaybackSessionMonitor:
             )
 
         self._active = current_active
+        for stale_key in list(self._active_refreshed_at):
+            if stale_key not in current_active:
+                self._active_refreshed_at.pop(stale_key, None)
         was_seeded = self._seeded
         self._seeded = True
 
@@ -637,8 +1085,16 @@ class PlaybackSessionMonitor:
         failed_activity_id: int | None = None
         started_str = datetime.now(_CN_TZ).strftime("%H:%M:%S")
         for ev in new_events:
-            if await _is_recently_notified(ev["dedup_keys"], cooldown=self._repeat_cooldown, now_mono=now_m):
+            claimed = await _claim_notified(
+                ev["dedup_keys"],
+                cooldown=self._repeat_cooldown,
+                now_mono=now_m,
+                check_short_keys=ev.get("check_short_keys") or [],
+                write_short_keys=ev.get("write_short_keys") or [],
+            )
+            if claimed is None:
                 continue
+            claimed_primary, claimed_short, claimed_rkeys = claimed
             ev_ctx = dict(ev["context"])
             ev_title = str(ev_ctx.get("title") or "").strip()
             if ev_title and not ev_ctx.get("media_item_id"):
@@ -659,21 +1115,35 @@ class PlaybackSessionMonitor:
                             ev_ctx["poster_path"] = matched_mi.poster_path
                 except Exception:  # noqa: BLE001
                     pass
-            ok = await send_playback_start_notification(
-                db,
-                user_name=ev["user_name"],
-                media_label=ev["media_label"],
-                device_label=ev["device_label"],
-                spec_label=ev["spec_label"],
-                started_at_text=started_str,
-                context=ev_ctx,
-                transport=notify_transport,
-            )
+            ok = False
+            try:
+                ok = await send_playback_start_notification(
+                    db,
+                    user_name=ev["user_name"],
+                    media_label=ev["media_label"],
+                    device_label=ev["device_label"],
+                    spec_label=ev["spec_label"],
+                    started_at_text=started_str,
+                    context=ev_ctx,
+                    transport=notify_transport,
+                )
+            except Exception:
+                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
+                raise
             if ok:
-                await _mark_notified(ev["dedup_keys"], cooldown=self._repeat_cooldown, now_mono=now_m)
+                await _mark_notified(
+                    claimed_primary,
+                    cooldown=self._repeat_cooldown,
+                    now_mono=now_m,
+                    short_keys=claimed_short,
+                )
+                if ev.get("sess_key"):
+                    self._active_refreshed_at[str(ev["sess_key"])] = now_m
                 sent_count += 1
-            elif ev.get("activity_id") is not None and failed_activity_id is None:
-                failed_activity_id = int(ev["activity_id"])
+            else:
+                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
+                if ev.get("activity_id") is not None and failed_activity_id is None:
+                    failed_activity_id = int(ev["activity_id"])
         if max_seen_id > 0:
             if not was_seeded or failed_activity_id is None:
                 self._last_activity_id = max_seen_id

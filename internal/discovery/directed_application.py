@@ -490,8 +490,7 @@ async def _switch_episode(session, row, settings, redis):
         await _checkpoint(session, row)
 
 
-async def _publish(session, row, settings):
-    from internal.emby.client import EmbyClient
+async def _generate(session, row, settings):
     from internal.generator.catalog_generator import CatalogGenerator
 
     state = discovery._json_object(row.state)
@@ -504,31 +503,67 @@ async def _publish(session, row, settings):
         if generated.strm_files <= 0:
             raise ApplicationDeferred("所选资源尚未生成可发布的 STRM，等待重试")
         state.update(paths=list(generated.paths), generated=generated.strm_files)
+        if state.get("scope") == "episode":
+            file_obj = await session.get(MediaFile, state["canonical_file_id"])
+            item_obj = await session.get(MediaItem, state["media_item_id"])
+            if file_obj is not None and item_obj is not None:
+                state["canonical_file_found"] = True
+                state["canonical_logical_path"] = file_obj.logical_path
+                state["media_title"] = item_obj.title
+            else:
+                state["canonical_file_found"] = False
         row.state = json.dumps(state)
         row.phase = "refresh"
         await _checkpoint(session, row)
-    if row.phase == "refresh":
-        paths = state.get("paths", [])
-        await _checkpoint(session, row)
-        client = EmbyClient(settings)
-        if not getattr(client, "enabled", True):
-            refresh = {"ok": True, "skipped": True, "message": "Emby 未配置"}
-        elif paths:
-            refresh = await client.notify_media_updated(paths)
+
+
+async def _refresh(session, row, settings):
+    """Run Emby notifications outside the global catalog:write lease and without holding an open DB transaction."""
+    from internal.emby.client import EmbyClient
+
+    state = discovery._json_object(row.state)
+    if row.phase != "refresh":
+        return
+    paths = state.get("paths", [])
+    canonical_file_found = state.get("canonical_file_found")
+    canonical_logical_path = state.get("canonical_logical_path")
+    media_title = state.get("media_title")
+    if state.get("scope") == "episode" and canonical_file_found is None:
+        file_obj = await session.get(MediaFile, state["canonical_file_id"])
+        item_obj = await session.get(MediaItem, state["media_item_id"])
+        if file_obj is not None and item_obj is not None:
+            canonical_file_found = True
+            canonical_logical_path = file_obj.logical_path
+            media_title = item_obj.title
         else:
-            refresh = {"ok": True, "updated": 0}
-        if not refresh.get("ok"):
-            raise ApplicationDeferred("目录已更新，Emby 刷新未确认，等待重试")
-        if state.get("scope") == "episode" and getattr(client, "enabled", False):
-            file = await session.get(MediaFile, state["canonical_file_id"])
-            item = await session.get(MediaItem, state["media_item_id"])
-            stream_refresh = await client.refresh_stream_info(file.logical_path, item.title)
+            canonical_file_found = False
+    # Commit/close any read transaction before long-running Emby HTTP requests.
+    await _checkpoint(session, row)
+    client = EmbyClient(settings)
+    if not getattr(client, "enabled", True):
+        refresh = {"ok": True, "skipped": True, "message": "Emby 未配置"}
+    elif paths:
+        refresh = await client.notify_media_updated(paths)
+    else:
+        refresh = {"ok": True, "updated": 0}
+    if not refresh.get("ok"):
+        raise ApplicationDeferred("目录已更新，Emby 刷新未确认，等待重试")
+    if state.get("scope") == "episode" and getattr(client, "enabled", False):
+        if canonical_file_found:
+            stream_refresh = await client.refresh_stream_info(
+                canonical_logical_path, media_title
+            )
             if not stream_refresh.get("ok"):
                 raise ApplicationDeferred("目录已更新，等待 Emby 更新码流信息重试")
-        state["emby_refresh"] = safe_dict(refresh)
-        row.state = json.dumps(state)
-        row.phase = "cleanup"
-        await _checkpoint(session, row)
+    state["emby_refresh"] = safe_dict(refresh)
+    row.state = json.dumps(state)
+    row.phase = "cleanup"
+    await _checkpoint(session, row)
+
+
+async def _publish(session, row, settings):
+    await _generate(session, row, settings)
+    await _refresh(session, row, settings)
 
 
 async def _cleanup(session, row, settings, adapter, redis):
@@ -645,8 +680,12 @@ async def run_application(application_id: str, settings: Settings):
                             else:
                                 await _apply_item_catalog(session, row, job, results, settings, adapter, redis)
                     await lease.assert_owned()
-                    async with _catalog_phase(session, row):
-                        await _publish(session, row, settings)
+                    if row.phase == "generate":
+                        async with _catalog_phase(session, row):
+                            await _generate(session, row, settings)
+                    if row.phase == "refresh":
+                        await lease.assert_owned()
+                        await _refresh(session, row, settings)
                     if row.phase == "cleanup":
                         async with _catalog_phase(session, row):
                             await _cleanup(session, row, settings, adapter, redis)

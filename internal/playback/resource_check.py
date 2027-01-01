@@ -48,16 +48,24 @@ async def _inspect_share(adapter, sources):
         return [], None
     source = Source(share_url=sources[0]["share_url"], share_id=sources[0]["share_id"],
                     share_password=next((x["share_password"] for x in sources if x["share_password"]), None))
+    async def _list_bounded():
+        try:
+            return await adapter.list_share_video_files(
+                source, max_files=None, max_requests=32
+            )
+        except TypeError:
+            return await adapter.list_share_video_files(source, max_files=None)
+
     try:
         async with asyncio.timeout(60):
             try:
-                videos = await adapter.list_share_video_files(source, max_files=None)
+                videos = await _list_bounded()
             except Exception as first:
                 if not _confirmed_expiry(first):
                     raise
-                # A second complete lookup must also confirm expiry.
+                # Two independent confirmations prevent transient provider errors from invalidating live sources.
                 try:
-                    videos = await adapter.list_share_video_files(source, max_files=None)
+                    videos = await _list_bounded()
                 except Exception as second:
                     if _confirmed_expiry(second):
                         return sources, None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -168,11 +169,79 @@ def decode_access_token(token: str) -> dict[str, Any]:
     )
 
 
-def verify_play_token(token: str | None) -> bool:
+def create_scoped_play_token(
+    media_file_id: str,
+    *,
+    play_token: str | None = None,
+) -> str:
+    """Derive a per-file HMAC play token so leaking one .strm cannot unlock other files or the master play_token."""
+    secret = play_token if play_token is not None else get_settings().play_token
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        f"play:v1:{media_file_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return digest[:32]
+
+
+def verify_play_token(
+    token: str | None,
+    *,
+    media_file_id: str | None = None,
+) -> bool:
     if not token:
         return False
     settings = get_settings()
-    return secrets.compare_digest(token, settings.play_token)
+    if secrets.compare_digest(token, settings.play_token):
+        return True
+    if media_file_id:
+        expected = create_scoped_play_token(media_file_id, play_token=settings.play_token)
+        if secrets.compare_digest(token, expected):
+            return True
+    return False
+
+
+def create_mock_stream_signature(
+    file_id: str,
+    *,
+    expires_in: int = 300,
+    secret: str | None = None,
+) -> tuple[int, str]:
+    """Sign a short-lived query token for /api/v1/mock-quark/stream/{file_id}."""
+    settings = get_settings()
+    key = secret if secret is not None else f"{settings.secret_key}:{settings.play_token}"
+    exp = int(time.time()) + max(10, int(expires_in))
+    sig = hmac.new(
+        key.encode("utf-8"),
+        f"mock-stream:v1:{file_id}:{exp}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return exp, sig
+
+
+def verify_mock_stream_signature(
+    file_id: str,
+    exp: str | int | None,
+    sig: str | None,
+    *,
+    secret: str | None = None,
+) -> bool:
+    if not file_id or exp is None or not sig:
+        return False
+    try:
+        exp_ts = int(exp)
+    except (TypeError, ValueError):
+        return False
+    if exp_ts < int(time.time()):
+        return False
+    settings = get_settings()
+    key = secret if secret is not None else f"{settings.secret_key}:{settings.play_token}"
+    expected = hmac.new(
+        key.encode("utf-8"),
+        f"mock-stream:v1:{file_id}:{exp_ts}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return hmac.compare_digest(str(sig), expected)
 
 
 def _fernet() -> Fernet:

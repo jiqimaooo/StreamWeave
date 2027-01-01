@@ -161,12 +161,38 @@ async def sync_watchlist(session: AsyncSession) -> int:
             continue
         if entry.last_notified_item_id == target.matched_media_item_id:
             continue
+        from internal.discovery.douban_wish import resolve_wish_trigger_users
+
+        trigger_users = await resolve_wish_trigger_users(
+            session,
+            media_item_ids=[target.matched_media_item_id],
+            watchlist_entry_ids=[entry.id],
+        )
+        if trigger_users:
+            source_text = f"豆瓣想看（{'、'.join(trigger_users)}）"
+            inc_title = f"已找到资源：{target.title}（来源：{source_text}）"
+            inc_message = f"由 {source_text} 触发自动追更，已找到资源并入库，可以打开媒体详情检查或播放。"
+            inc_context = {
+                "watchlist_id": entry.id,
+                "media_item_id": target.matched_media_item_id,
+                "trigger_source": source_text,
+                "trigger_users": trigger_users,
+            }
+        else:
+            source_text = "手动追更清单"
+            inc_title = f"已找到资源：{target.title}"
+            inc_message = "由手动追更清单触发持续搜索，已找到资源并入库，可以打开媒体详情检查或播放。"
+            inc_context = {
+                "watchlist_id": entry.id,
+                "media_item_id": target.matched_media_item_id,
+                "trigger_source": source_text,
+            }
         await record_incident(
             session, kind="watchlist_found", dedup_key=f"watchlist:{entry.id}",
             fingerprint=target.matched_media_item_id, severity="info",
-            title=f"已找到资源：{target.title}",
-            message="持续搜索已找到资源并入库，可以打开媒体详情检查或播放。",
-            context={"watchlist_id": entry.id, "media_item_id": target.matched_media_item_id},
+            title=inc_title,
+            message=inc_message,
+            context=inc_context,
             action_path=f"/media?item={target.matched_media_item_id}",
         )
         entry.last_notified_item_id = target.matched_media_item_id

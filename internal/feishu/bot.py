@@ -337,15 +337,35 @@ class FeishuBotDispatcher:
         task.add_done_callback(_done)
         return task
 
+    _SEEN_EVENT_TTL_SECONDS = 600.0
+    _SEEN_EVENT_MAX = 512
+
     def _is_duplicate(self, dedup_id: str) -> bool:
         if not dedup_id:
             return False
+        now = time.monotonic()
+        cutoff = now - self._SEEN_EVENT_TTL_SECONDS
+        while self._seen_events:
+            _, first_ts = next(iter(self._seen_events.items()))
+            if first_ts <= cutoff:
+                self._seen_events.popitem(last=False)
+            else:
+                break
         if dedup_id in self._seen_events:
             return True
-        self._seen_events[dedup_id] = datetime.now(timezone.utc).timestamp()
-        while len(self._seen_events) > 512:
+        self._seen_events[dedup_id] = now
+        while len(self._seen_events) > self._SEEN_EVENT_MAX:
             self._seen_events.popitem(last=False)
         return False
+
+    async def shutdown(self) -> None:
+        tasks = list(self._background_tasks) + list(self._douban_qr_tasks.values())
+        self._douban_qr_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _load_config_and_client(self) -> tuple[dict[str, Any], FeishuAppClient]:
         async with get_session_factory()() as db:

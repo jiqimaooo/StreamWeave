@@ -136,94 +136,112 @@ async def import_catalog_payload(
 
     for raw in items:
         try:
-            media_id = raw.get("id") or raw.get("media_id")
-            media_type_str = raw.get("media_type", "movie")
-            try:
-                media_type = MediaType(media_type_str)
-            except ValueError:
-                media_type = MediaType.movie
+            async with session.begin_nested():
+                media_id = raw.get("id") or raw.get("media_id")
+                media_type_str = raw.get("media_type", "movie")
+                try:
+                    media_type = MediaType(media_type_str)
+                except ValueError:
+                    media_type = MediaType.movie
 
-            is_demo = (
-                demo_data
-                if demo_data is not None
-                else bool(raw.get("demo_data", False))
-            )
-            status = _parse_status(raw.get("status"))
-
-            item = MediaItem(
-                id=media_id,
-                media_type=media_type,
-                title=raw["title"],
-                original_title=raw.get("original_title"),
-                year=raw.get("year"),
-                overview=raw.get("overview"),
-                poster_path=raw.get("poster_path"),
-                backdrop_path=raw.get("backdrop_path"),
-                tmdb_id=str(raw["tmdb_id"]) if raw.get("tmdb_id") else None,
-                status=status,
-                demo_data=is_demo,
-                extra_meta=json.dumps(raw.get("metadata") or {}, ensure_ascii=False),
-            )
-            session.add(item)
-            await session.flush()
-            result.items_created += 1
-            result.media_ids.append(item.id)
-
-            episode_map: dict[tuple[int, int], MediaEpisode] = {}
-            for ep in raw.get("episodes") or []:
-                episode = MediaEpisode(
-                    id=ep.get("id"),
-                    media_item_id=item.id,
-                    season_number=int(ep["season_number"]),
-                    episode_number=int(ep["episode_number"]),
-                    title=ep.get("title"),
-                    overview=ep.get("overview"),
+                is_demo = (
+                    demo_data
+                    if demo_data is not None
+                    else bool(raw.get("demo_data", False))
                 )
-                session.add(episode)
-                await session.flush()
-                episode_map[(episode.season_number, episode.episode_number)] = episode
-                result.episodes_created += 1
+                status = _parse_status(raw.get("status"))
 
-            for f in raw.get("files") or []:
-                ep_id = f.get("episode_id")
-                if not ep_id and f.get("season_number") is not None:
-                    key = (int(f["season_number"]), int(f["episode_number"]))
-                    if key in episode_map:
-                        ep_id = episode_map[key].id
-
-                media_file = MediaFile(
-                    id=f.get("id") or f.get("media_file_id"),
-                    media_item_id=item.id,
-                    episode_id=ep_id,
-                    filename=f.get("filename") or f.get("file_name") or "unknown.mkv",
-                    logical_path=f.get("logical_path"),
-                    file_size=f.get("file_size"),
-                    resolution=f.get("resolution"),
-                    codec=f.get("codec"),
-                    hdr_type=f.get("hdr_type"),
-                    status=_parse_status(f.get("status"), status),
+                item = MediaItem(
+                    id=media_id,
+                    media_type=media_type,
+                    title=raw["title"],
+                    original_title=raw.get("original_title"),
+                    year=raw.get("year"),
+                    overview=raw.get("overview"),
+                    poster_path=raw.get("poster_path"),
+                    backdrop_path=raw.get("backdrop_path"),
+                    tmdb_id=str(raw["tmdb_id"]) if raw.get("tmdb_id") else None,
+                    status=status,
                     demo_data=is_demo,
+                    extra_meta=json.dumps(raw.get("metadata") or {}, ensure_ascii=False),
                 )
-                session.add(media_file)
+                session.add(item)
                 await session.flush()
-                result.files_created += 1
 
-                for s in f.get("sources") or []:
-                    source = MediaSource(
-                        id=s.get("id"),
-                        media_file_id=media_file.id,
-                        provider=s.get("provider", "quark"),
-                        share_url=s.get("share_url"),
-                        share_id=s.get("share_id"),
-                        share_file_id=s.get("share_file_id"),
-                        share_parent_id=s.get("share_parent_id"),
-                        share_password=s.get("share_password"),
-                        priority=int(s.get("priority", 100)),
-                        status=_parse_source_status(s.get("status")),
+                ep_created = 0
+                files_created = 0
+                sources_created = 0
+                episode_map: dict[tuple[int, int], MediaEpisode] = {}
+                for ep in raw.get("episodes") or []:
+                    ep_key = (int(ep["season_number"]), int(ep["episode_number"]))
+                    if ep_key in episode_map:
+                        logger.warning(
+                            "Skipping duplicate episode S%02dE%02d while importing %s",
+                            ep_key[0],
+                            ep_key[1],
+                            raw.get("title"),
+                        )
+                        continue
+                    episode = MediaEpisode(
+                        id=ep.get("id"),
+                        media_item_id=item.id,
+                        season_number=ep_key[0],
+                        episode_number=ep_key[1],
+                        title=ep.get("title"),
+                        overview=ep.get("overview"),
+                    )
+                    session.add(episode)
+                    await session.flush()
+                    episode_map[ep_key] = episode
+                    ep_created += 1
+
+                for f in raw.get("files") or []:
+                    ep_id = f.get("episode_id")
+                    if not ep_id and f.get("season_number") is not None:
+                        key = (int(f["season_number"]), int(f["episode_number"]))
+                        if key in episode_map:
+                            ep_id = episode_map[key].id
+
+                    media_file = MediaFile(
+                        id=f.get("id") or f.get("media_file_id"),
+                        media_item_id=item.id,
+                        episode_id=ep_id,
+                        filename=f.get("filename") or f.get("file_name") or "unknown.mkv",
+                        logical_path=f.get("logical_path"),
+                        file_size=f.get("file_size"),
+                        resolution=f.get("resolution"),
+                        codec=f.get("codec"),
+                        hdr_type=f.get("hdr_type"),
+                        status=_parse_status(f.get("status"), status),
                         demo_data=is_demo,
                     )
-                    session.add(source)
-                    result.sources_created += 1
+                    session.add(media_file)
+                    await session.flush()
+                    files_created += 1
+
+                    for s in f.get("sources") or []:
+                        source = MediaSource(
+                            id=s.get("id"),
+                            media_file_id=media_file.id,
+                            provider=s.get("provider", "quark"),
+                            share_url=s.get("share_url"),
+                            share_id=s.get("share_id"),
+                            share_file_id=s.get("share_file_id"),
+                            share_parent_id=s.get("share_parent_id"),
+                            share_password=s.get("share_password"),
+                            priority=int(s.get("priority", 100)),
+                            status=_parse_source_status(s.get("status")),
+                            demo_data=is_demo,
+                        )
+                        session.add(source)
+                        sources_created += 1
+
+                await session.flush()
+            result.items_created += 1
+            result.media_ids.append(item.id)
+            result.episodes_created += ep_created
+            result.files_created += files_created
+            result.sources_created += sources_created
         except Exception as exc:  # noqa: BLE001
             logger.exception("Failed to import item %s", raw.get("title"))
             result.errors.append(f"{raw.get('title', '?')}: {exc}")

@@ -60,6 +60,8 @@ class DoubanQRSession:
     created_at: float
     expires_at: float
     cookies: dict[str, str]
+    emby_user_id: str | None = None
+    emby_user_name: str | None = None
 
 
 @dataclass
@@ -69,6 +71,8 @@ class DoubanQRPollResult:
     cookie: str | None = None
     user_id: str | None = None
     nickname: str | None = None
+    emby_user_id: str | None = None
+    emby_user_name: str | None = None
 
 
 class DoubanQRLoginManager:
@@ -105,6 +109,8 @@ class DoubanQRLoginManager:
                 "created_at_wall": now_wall,
                 "expires_at_wall": now_wall + ttl,
                 "cookies": session.cookies,
+                "emby_user_id": session.emby_user_id,
+                "emby_user_name": session.emby_user_name,
             },
             ensure_ascii=False,
         )
@@ -150,6 +156,8 @@ class DoubanQRLoginManager:
                 created_at=now_mono - age,
                 expires_at=now_mono + remaining,
                 cookies=dict(data.get("cookies") or {}),
+                emby_user_id=(str(data.get("emby_user_id") or "").strip() or None),
+                emby_user_name=(str(data.get("emby_user_name") or "").strip() or None),
             )
             self._sessions[session_id] = session
             return session
@@ -168,9 +176,16 @@ class DoubanQRLoginManager:
         except Exception:  # noqa: BLE001
             pass
 
-    async def start_session(self) -> DoubanQRSession:
+    async def start_session(
+        self,
+        *,
+        emby_user_id: str | None = None,
+        emby_user_name: str | None = None,
+    ) -> DoubanQRSession:
         now = time.monotonic()
         self._prune(now)
+        target_uid = str(emby_user_id or "").strip() or None
+        target_uname = str(emby_user_name or "").strip() or None
         session_cookies: dict[str, str] = {}
         async with httpx.AsyncClient(
             headers=_BROWSER_HEADERS,
@@ -220,6 +235,8 @@ class DoubanQRLoginManager:
             created_at=now,
             expires_at=now + DOUBAN_QR_TTL_SECONDS,
             cookies=session_cookies,
+            emby_user_id=target_uid,
+            emby_user_name=target_uname,
         )
         await self._save_session(session)
         return session
@@ -267,6 +284,8 @@ class DoubanQRLoginManager:
                 return DoubanQRPollResult(
                     status="pending",
                     message="请使用手机「豆瓣 App」扫一扫并确认登录…",
+                    emby_user_id=session.emby_user_id,
+                    emby_user_name=session.emby_user_name,
                 )
             if login_status in {"scan", "scanned"}:
                 session.cookies = cookie_jar
@@ -274,18 +293,24 @@ class DoubanQRLoginManager:
                 return DoubanQRPollResult(
                     status="scanned",
                     message="手机已扫码，请在豆瓣 App 中点击「确认登录」",
+                    emby_user_id=session.emby_user_id,
+                    emby_user_name=session.emby_user_name,
                 )
             if login_status == "cancel":
                 await self._delete_session(session_id)
                 return DoubanQRPollResult(
                     status="cancelled",
                     message="已在手机端取消登录，请点击刷新重新扫码",
+                    emby_user_id=session.emby_user_id,
+                    emby_user_name=session.emby_user_name,
                 )
             if login_status in {"invalid", "expired"}:
                 await self._delete_session(session_id)
                 return DoubanQRPollResult(
                     status="expired",
                     message="二维码已失效，请点击刷新重新生成",
+                    emby_user_id=session.emby_user_id,
+                    emby_user_name=session.emby_user_name,
                 )
             if login_status not in {"login", "success", "confirmed"}:
                 session.cookies = cookie_jar
@@ -293,6 +318,8 @@ class DoubanQRLoginManager:
                 return DoubanQRPollResult(
                     status="pending",
                     message="正在等待豆瓣 App 确认登录…",
+                    emby_user_id=session.emby_user_id,
+                    emby_user_name=session.emby_user_name,
                 )
 
             # Confirmed! Follow /mine/ to ensure ck/bid cookies are populated and capture UID & nickname.
@@ -337,6 +364,8 @@ class DoubanQRLoginManager:
                 cookie=cookie_str,
                 user_id=user_id,
                 nickname=nickname,
+                emby_user_id=session.emby_user_id,
+                emby_user_name=session.emby_user_name,
             )
 
 

@@ -26,6 +26,9 @@ from internal.security.auth import (
 from internal.security.rate_limit import check_login_rate, verify_password_async
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+# Precomputed valid bcrypt hash (cost 12) used when the username does not exist or is inactive
+# so login responses have consistent timing and do not leak username existence.
+_DUMMY_PASSWORD_HASH = "$2b$12$Utv9Eoa35KqCDDrLwxq.CuXfuAPMg1ipZrD5PUZYSaBim.n/hG.xO"
 
 
 class LoginRequest(BaseModel):
@@ -55,7 +58,9 @@ async def login(body: LoginRequest, db: DbSession, request: Request):
     result = await db.execute(select(AdminUser).where(AdminUser.username == body.username))
     user = result.scalar_one_or_none()
     await db.commit()
-    if not user or not user.is_active or not await verify_password_async(body.password, user.password_hash):
+    password_hash = user.password_hash if user and user.password_hash else _DUMMY_PASSWORD_HASH
+    password_ok = await verify_password_async(body.password, password_hash)
+    if not user or not user.is_active or not password_ok:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
     token = create_access_token(user.username)
     return LoginResponse(access_token=token, username=user.username)

@@ -16,9 +16,9 @@ from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
 from apps.api.deps import DbSession, get_redis
-from internal.common.logging import get_logger, redact_text
+from internal.common.logging import format_exception_safe, get_logger, redact_text
 from internal.common.leases import ActivityLease, LeaseUnavailable
-from internal.security.auth import verify_play_token
+from internal.security.auth import verify_mock_stream_signature, verify_play_token
 from internal.transfer.locks import TransferLock
 from internal.config.settings import get_settings
 from internal.config.runtime import get_effective_settings
@@ -469,7 +469,10 @@ async def play(
     token: Optional[str] = None,
     redis=Depends(get_redis),
 ):
-    if not verify_play_token(token or request.query_params.get("token")):
+    if not verify_play_token(
+        token or request.query_params.get("token"),
+        media_file_id=media_file_id,
+    ):
         return JSONResponse(status_code=401, content={"detail": "Invalid play token"})
     lock = None
     activity = None
@@ -503,6 +506,7 @@ async def play(
                     media_file_id,
                     user_agent=request.headers.get("user-agent"),
                     client_ip=request.client.host if request.client else None,
+                    range_header=request.headers.get("range"),
                 )
             cleanup = _PlaybackResponseCleanup(response)
         return _ActivePlaybackResponse(response, activity, cleanup)
@@ -515,7 +519,11 @@ async def play(
         return JSONResponse(status_code=503, content={"detail": "Playback coordination unavailable"},
                             headers={"Retry-After": "5"})
     except Exception as exc:
-        logger.exception("Playback request failed media_file_id=%s", media_file_id)
+        logger.error(
+            "Playback request failed media_file_id=%s error=%s",
+            media_file_id,
+            format_exception_safe(exc),
+        )
         if cleanup is not None:
             await cleanup()
         if activity is not None:
@@ -750,10 +758,14 @@ async def _play_response(media_file_id, request, db, token, redis):
                         )
                         await asyncio.sleep(delay)
 
-                    resolver.invalidate_playback_cache(
-                        media_file_id,
-                        reset_auth=not should_backoff,
-                    )
+                    try:
+                        resolver.invalidate_playback_cache(
+                            media_file_id,
+                            quark_file_id=current_result.quark_file_id,
+                            reset_auth=not should_backoff,
+                        )
+                    except TypeError:
+                        resolver.invalidate_playback_cache(media_file_id)
                     refreshed = await resolver.resolve(
                         media_file_id, token, client_ip=client_ip
                     )
@@ -1178,7 +1190,14 @@ async def _play_response(media_file_id, request, db, token, redis):
                 return "error", None
 
             async def refresh_parallel_source() -> bool:
-                resolver.invalidate_playback_cache(media_file_id)
+                try:
+                    resolver.invalidate_playback_cache(
+                        media_file_id,
+                        quark_file_id=result.quark_file_id,
+                        reset_auth=True,
+                    )
+                except TypeError:
+                    resolver.invalidate_playback_cache(media_file_id)
                 async with get_session_factory()() as refresh_db:
                     refresh_settings = await get_effective_settings(refresh_db)
                     refresh_resolver = PlaybackResolver(
@@ -1562,11 +1581,53 @@ async def _play_response(media_file_id, request, db, token, redis):
     )
 
 
+_MOCK_RANGE_RE = re.compile(r"^bytes=(?:(\d+)-(\d*)|-(\d+))$", re.I)
+
+
+def _parse_mock_byte_range(
+    range_header: str | None,
+    file_size: int,
+) -> tuple[str, int, int]:
+    """Parse a single HTTP byte Range header for mock streaming.
+
+    Returns (kind, start, end) where kind is 'none', 'range', or 'unsatisfiable'.
+    """
+    if not range_header:
+        return ("none", 0, max(0, file_size - 1))
+    raw = range_header.strip()
+    if not raw.lower().startswith("bytes="):
+        return ("none", 0, max(0, file_size - 1))
+    # Multi-range requests fall back to 200 full body per RFC 9110 compatibility.
+    if "," in raw:
+        return ("none", 0, max(0, file_size - 1))
+    match = _MOCK_RANGE_RE.fullmatch(raw)
+    if not match:
+        return ("unsatisfiable", 0, 0)
+    if file_size <= 0:
+        return ("unsatisfiable", 0, 0)
+    start_s, end_s, suffix_s = match.groups()
+    if suffix_s is not None:
+        suffix = int(suffix_s)
+        if suffix <= 0:
+            return ("unsatisfiable", 0, 0)
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+        return ("range", start, end)
+    start = int(start_s)
+    end = int(end_s) if end_s else file_size - 1
+    if start < 0 or start >= file_size:
+        return ("unsatisfiable", 0, 0)
+    end = min(end, file_size - 1)
+    if start > end:
+        return ("unsatisfiable", 0, 0)
+    return ("range", start, end)
+
+
 @router.api_route(
     "/mock-quark/stream/{file_id}", methods=["GET", "HEAD"], include_in_schema=False
 )
 async def mock_quark_stream(file_id: str, request: Request):
-    """Serve local development media with Range support."""
+    """Serve local development media with signed auth and RFC-compliant Range support."""
     settings = get_settings()
     if (settings.quark_adapter_mode or "mock").strip().lower() != "mock":
         return JSONResponse(status_code=404, content={"detail": "Not in mock mode"})
@@ -1574,15 +1635,43 @@ async def mock_quark_stream(file_id: str, request: Request):
     if not isinstance(adapter, MockQuarkAdapter):
         return JSONResponse(status_code=404, content={"detail": "Not in mock mode"})
 
+    exp = request.query_params.get("exp")
+    sig = request.query_params.get("sig")
+    secret = f"{settings.secret_key}:{settings.play_token}"
+    if not verify_mock_stream_signature(file_id, exp, sig, secret=secret):
+        return JSONResponse(status_code=401, content={"detail": "Invalid or expired mock stream signature"})
+
     path = adapter.resolve_local_path(file_id)
-    if not path or not path.exists():
+    if not path or not path.is_file():
         return JSONResponse(status_code=404, content={"detail": "Mock file not found"})
 
     file_size = path.stat().st_size
     range_header = request.headers.get("range")
     content_type = "video/mp4"
 
+    range_kind, start, end = _parse_mock_byte_range(range_header, file_size)
+    if range_kind == "unsatisfiable":
+        return Response(
+            status_code=416,
+            headers={
+                "Content-Range": f"bytes */{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": "0",
+            },
+        )
+
     if request.method == "HEAD":
+        if range_kind == "range":
+            length = end - start + 1
+            return Response(
+                status_code=206,
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Content-Length": str(length),
+                    "Content-Type": content_type,
+                    "Accept-Ranges": "bytes",
+                },
+            )
         return Response(
             status_code=200,
             headers={
@@ -1592,39 +1681,31 @@ async def mock_quark_stream(file_id: str, request: Request):
             },
         )
 
-    if range_header and range_header.startswith("bytes="):
-        try:
-            rng = range_header.replace("bytes=", "")
-            start_s, end_s = (rng.split("-") + [""])[:2]
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else file_size - 1
-            end = min(end, file_size - 1)
-            length = end - start + 1
+    if range_kind == "range":
+        length = end - start + 1
 
-            def iter_range():
-                with path.open("rb") as f:
-                    f.seek(start)
-                    remaining = length
-                    chunk = 64 * 1024
-                    while remaining > 0:
-                        data = f.read(min(chunk, remaining))
-                        if not data:
-                            break
-                        remaining -= len(data)
-                        yield data
+        def iter_range():
+            with path.open("rb") as f:
+                f.seek(start)
+                remaining = length
+                chunk = 64 * 1024
+                while remaining > 0:
+                    data = f.read(min(chunk, remaining))
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
 
-            return StreamingResponse(
-                iter_range(),
-                status_code=206,
-                media_type=content_type,
-                headers={
-                    "Content-Range": f"bytes {start}-{end}/{file_size}",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(length),
-                },
-            )
-        except Exception:
-            pass
+        return StreamingResponse(
+            iter_range(),
+            status_code=206,
+            media_type=content_type,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(length),
+            },
+        )
 
     return FileResponse(
         path,

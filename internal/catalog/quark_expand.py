@@ -672,17 +672,22 @@ async def expand_quark_shares(
         item, placeholder, source = entry
         try:
             async with semaphore:
-                videos = await asyncio.wait_for(
-                    adapter.list_share_video_files(
-                        Source(
-                            share_id=source.share_id,
-                            share_url=source.share_url,
-                            share_parent_id=source.share_parent_id,
-                            share_password=source.share_password,
-                        )
-                    ),
-                    timeout=max(1, timeout_seconds),
+                share_source = Source(
+                    share_id=source.share_id,
+                    share_url=source.share_url,
+                    share_parent_id=source.share_parent_id,
+                    share_password=source.share_password,
                 )
+                try:
+                    videos = await asyncio.wait_for(
+                        adapter.list_share_video_files(share_source, max_requests=120),
+                        timeout=max(1, timeout_seconds),
+                    )
+                except TypeError:
+                    videos = await asyncio.wait_for(
+                        adapter.list_share_video_files(share_source),
+                        timeout=max(1, timeout_seconds),
+                    )
             if not videos:
                 raise FileNotFoundError("No video files found in share")
             return item, placeholder, source, videos, None

@@ -632,38 +632,74 @@ async def _audit_title(session, row, file, item, settings, lease):
     await session.commit()
     adapter = DirectQuarkAdapter(settings, authenticated=False)
     listings, unknown = {}, []
+    confirmed_expired_shares: set[str] = set()
     semaphore = asyncio.Semaphore(4)
 
     async def inspect(url):
         async with semaphore:
             try:
                 async with asyncio.timeout(60):
-                    listings[url] = await adapter.list_share_video_files(adapter_sources[url], max_files=None)
+                    try:
+                        listings[url] = await adapter.list_share_video_files(
+                            adapter_sources[url], max_files=None, max_requests=32
+                        )
+                    except TypeError:
+                        listings[url] = await adapter.list_share_video_files(
+                            adapter_sources[url], max_files=None
+                        )
             except Exception as exc:
                 if is_permanent_source_error(exc):
                     check = await adapter.check_share_file(None, adapter_sources[url])
                     if not check.available and is_permanent_source_error(check.message):
                         listings[url] = []
+                        confirmed_expired_shares.add(url)
                         return
                 unknown.append(url)
+    bad_sources, wrong_identity = set(), set()
     try:
         await asyncio.gather(*(inspect(url) for url in sorted(urls)))
+        for entry in files:
+            for source in entry.sources:
+                if source.status != SourceStatus.available or source.share_url not in listings:
+                    continue
+                video = next(
+                    (v for v in listings[source.share_url] if v.get("fid") == source.share_file_id),
+                    None,
+                )
+                if video is None:
+                    if source.share_url in confirmed_expired_shares or not source.share_file_id:
+                        bad_sources.add(source.id)
+                        continue
+                    # Bounded traversal may omit deep folders; confirm per-file before marking invalid.
+                    try:
+                        async with asyncio.timeout(25):
+                            checked = await adapter.check_share_file(
+                                None,
+                                Source(
+                                    share_url=source.share_url,
+                                    share_id=source.share_id,
+                                    share_password=source.share_password,
+                                    share_file_id=source.share_file_id,
+                                    share_parent_id=source.share_parent_id,
+                                ),
+                            )
+                    except Exception:  # noqa: BLE001
+                        unknown.append(source.share_url)
+                        continue
+                    if checked.available:
+                        continue
+                    if is_permanent_source_error(checked.message):
+                        bad_sources.add(source.id)
+                    else:
+                        unknown.append(source.share_url)
+                elif not _matches(item, details, titles.get(source.share_url) or "", video, entry.episode):
+                    if source.share_url not in titles:
+                        unknown.append(source.share_url)  # No source heading is not proof of a wrong identity.
+                        continue
+                    bad_sources.add(source.id)
+                    wrong_identity.add(source.id)
     finally:
         await adapter.aclose()
-    bad_sources, wrong_identity = set(), set()
-    for entry in files:
-        for source in entry.sources:
-            if source.status != SourceStatus.available or source.share_url not in listings:
-                continue
-            video = next((v for v in listings[source.share_url] if v.get("fid") == source.share_file_id), None)
-            if video is None:
-                bad_sources.add(source.id)
-            elif not _matches(item, details, titles.get(source.share_url) or "", video, entry.episode):
-                if source.share_url not in titles:
-                    unknown.append(source.share_url)  # No source heading is not proof of a wrong identity.
-                    continue
-                bad_sources.add(source.id)
-                wrong_identity.add(source.id)
     affected = [entry for entry in files if not any(
         source.status == SourceStatus.available and source.id not in bad_sources
         for source in entry.sources

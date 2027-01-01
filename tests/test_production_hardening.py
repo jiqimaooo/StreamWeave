@@ -43,10 +43,12 @@ async def test_share_guard_sliding_window_opens_circuit_despite_intermittent_suc
     monkeypatch.setattr(share_guard, "THROTTLE_WINDOW_LIMIT", 5)
     monkeypatch.setattr(share_guard, "CIRCUIT_OPEN_SECONDS", 120.0)
     try:
-        # Alternate 403 and 200/404 success four times: consecutive resets, but window accumulates.
+        # Alternate 403 and post-cooldown success four times: consecutive resets, but window accumulates.
         for _ in range(4):
             assert share_guard.record_share_throttle(403) is False
             assert share_guard.current_request_interval() >= 1.5
+            # Simulate cooldown elapsing before the next successful probe.
+            share_guard._state()["cooldown_until"] = 0.0
             share_guard.record_share_success()
             assert share_guard.is_share_circuit_open() is False
 
@@ -55,7 +57,13 @@ async def test_share_guard_sliding_window_opens_circuit_despite_intermittent_suc
         assert share_guard.is_share_circuit_open() is True
         assert share_guard.share_circuit_remaining_seconds() > 60.0
 
-        # After recovery, sustained successes gradually decay adaptive_interval back toward REQUEST_INTERVAL.
+        # During open circuit, an in-flight success must NOT clear it early.
+        share_guard.record_share_success()
+        assert share_guard.is_share_circuit_open() is True
+
+        # After cooldown/circuit expires, sustained successes gradually decay adaptive_interval.
+        share_guard._state()["circuit_until"] = 0.0
+        share_guard._state()["cooldown_until"] = 0.0
         share_guard.record_share_success()
         high_interval = share_guard.current_request_interval()
         assert high_interval > share_guard.REQUEST_INTERVAL

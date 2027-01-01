@@ -1445,7 +1445,7 @@ async def test_proxy_refreshes_expired_url_once_and_resumes_parallel_range(
     monkeypatch.setattr(
         PlaybackResolver,
         "invalidate_playback_cache",
-        lambda self, media_file_id: None,
+        lambda self, media_file_id, **kwargs: None,
     )
     monkeypatch.setattr(playback, "_PARALLEL_SEGMENT_SIZE", 4)
     monkeypatch.setattr(playback, "_PARALLEL_CONNECTIONS", 4)
@@ -1523,7 +1523,7 @@ async def test_proxy_stops_when_refreshed_url_is_still_expired(client, monkeypat
     monkeypatch.setattr(
         PlaybackResolver,
         "invalidate_playback_cache",
-        lambda self, media_file_id: None,
+        lambda self, media_file_id, **kwargs: None,
     )
     monkeypatch.setattr(playback, "_PARALLEL_SEGMENT_SIZE", 4)
     monkeypatch.setattr(playback, "_PARALLEL_CONNECTIONS", 4)

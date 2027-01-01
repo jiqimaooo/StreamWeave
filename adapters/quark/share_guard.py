@@ -140,6 +140,11 @@ def record_share_success() -> None:
         state = _state()
     except RuntimeError:
         return
+    now = time.monotonic()
+    # Never let an in-flight 200 or unrelated response clear an active cooldown
+    # or open circuit breaker before its deadline actually elapses.
+    if now < float(state["circuit_until"]) or now < float(state["cooldown_until"]):
+        return
     state["consecutive_throttles"] = 0
     state["cooldown_until"] = 0.0
     state["circuit_until"] = 0.0

@@ -24,11 +24,52 @@ logger = get_logger(__name__)
 
 _scheduled: set[str] = set()
 _suppress_scheduling: set[str] = set()
+_probe_notify_suppress_until: dict[str, float] = {}
 _tasks: set[asyncio.Task] = set()
 _completed_until: dict[str, float] = {}
 _PREWARM_COOLDOWN_SECONDS = 600
+_PREWARM_NOTIFY_SUPPRESS_SECONDS = 20.0
 _PREWARM_TIMEOUT_SECONDS = 300
 _MAX_PREWARM_TASKS = 4
+_MAX_PREWARM_STATE_ENTRIES = 512
+
+
+def _prune_prewarm_state(now: float | None = None) -> None:
+    current = monotonic() if now is None else now
+    for key in list(_probe_notify_suppress_until):
+        if _probe_notify_suppress_until[key] <= current:
+            _probe_notify_suppress_until.pop(key, None)
+    if len(_probe_notify_suppress_until) > _MAX_PREWARM_STATE_ENTRIES:
+        excess = len(_probe_notify_suppress_until) - _MAX_PREWARM_STATE_ENTRIES
+        for key, _ in sorted(_probe_notify_suppress_until.items(), key=lambda kv: kv[1])[:excess]:
+            _probe_notify_suppress_until.pop(key, None)
+
+    for key in list(_completed_until):
+        if _completed_until[key] <= current:
+            _completed_until.pop(key, None)
+            _scheduled.discard(key)
+    if len(_completed_until) > _MAX_PREWARM_STATE_ENTRIES:
+        excess = len(_completed_until) - _MAX_PREWARM_STATE_ENTRIES
+        for key, _ in sorted(_completed_until.items(), key=lambda kv: kv[1])[:excess]:
+            _completed_until.pop(key, None)
+            _scheduled.discard(key)
+
+
+def is_prewarming_media_file(
+    media_file_id: str,
+    *,
+    include_recent_probe: bool = False,
+) -> bool:
+    """Return True while a media file is actively being prewarmed (or just probed by Emby)."""
+    if not media_file_id:
+        return False
+    if media_file_id in _suppress_scheduling:
+        return True
+    if not include_recent_probe:
+        return False
+    now = monotonic()
+    _prune_prewarm_state(now)
+    return _probe_notify_suppress_until.get(media_file_id, 0.0) > now
 
 
 @dataclass
@@ -292,6 +333,11 @@ async def prewarm_next_episode(
             return False
 
         _suppress_scheduling.add(episode.media_file_id)
+        now_probe = monotonic()
+        _prune_prewarm_state(now_probe)
+        _probe_notify_suppress_until[episode.media_file_id] = (
+            now_probe + _PREWARM_NOTIFY_SUPPRESS_SECONDS
+        )
         try:
             emby_ready = await _warm_emby(
                 settings,
@@ -300,6 +346,11 @@ async def prewarm_next_episode(
             )
         finally:
             _suppress_scheduling.discard(episode.media_file_id)
+            now_done = monotonic()
+            _prune_prewarm_state(now_done)
+            _probe_notify_suppress_until[episode.media_file_id] = (
+                now_done + _PREWARM_NOTIFY_SUPPRESS_SECONDS
+            )
         if not emby_ready:
             return False
 
@@ -349,10 +400,7 @@ async def _delayed_prewarm(media_file_id: str) -> bool:
 
 def schedule_next_episode_prewarm(media_file_id: str) -> None:
     now = monotonic()
-    for key in list(_completed_until):
-        if _completed_until[key] <= now:
-            _completed_until.pop(key, None)
-            _scheduled.discard(key)
+    _prune_prewarm_state(now)
     if (
         media_file_id in _scheduled
         or bool(_suppress_scheduling)
@@ -397,3 +445,4 @@ async def shutdown_prewarm_tasks() -> None:
     _scheduled.clear()
     _completed_until.clear()
     _suppress_scheduling.clear()
+    _probe_notify_suppress_until.clear()

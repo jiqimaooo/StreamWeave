@@ -8,7 +8,8 @@ catalog, STRM and Emby layers.
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
+from email.utils import parsedate_to_datetime
 import re
 import time
 from contextlib import asynccontextmanager
@@ -89,6 +90,11 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         }
     )
     _DEFAULT_BOUNDED_MAX_REQUESTS = 24
+    _MAX_SESSION_COOKIES = 64
+    _MAX_DOWNLOAD_CACHE = 512
+    _CORE_COOKIE_NAMES: frozenset[str] = frozenset(
+        {"__puus", "__pus", "__uid", "__kp", "__kps", "__kt", "__wpkreporterwid_"}
+    )
 
     def __init__(
         self,
@@ -108,9 +114,10 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         self._client_users = 0
         self._client_idle = asyncio.Event()
         self._client_idle.set()
-        self._session_cookies: dict[str, str] = {}
-        self._download_cache: dict[str, tuple[float, dict[str, Any], str]] = {}
-        self._download_locks: dict[str, asyncio.Lock] = {}
+        self._session_cookies: OrderedDict[str, str] = OrderedDict()
+        self._session_cookie_expiries: dict[str, float] = {}
+        self._download_cache: OrderedDict[str, tuple[float, dict[str, Any], str]] = OrderedDict()
+        self._download_locks: dict[str, list[Any]] = {}
         self._fresh_auth_lock = asyncio.Lock()
         self._force_fresh_download: bool = False
 
@@ -203,20 +210,86 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             if not self._client_users:
                 self._client_idle.set()
 
+    def _prune_session_cookies(self, now: float | None = None) -> None:
+        current = time.time() if now is None else now
+        for name in list(self._session_cookie_expiries):
+            if self._session_cookie_expiries[name] <= current:
+                self._session_cookie_expiries.pop(name, None)
+                self._session_cookies.pop(name, None)
+        while len(self._session_cookies) > self._MAX_SESSION_COOKIES:
+            evicted = False
+            for candidate in list(self._session_cookies):
+                if candidate not in self._CORE_COOKIE_NAMES:
+                    self._session_cookies.pop(candidate, None)
+                    self._session_cookie_expiries.pop(candidate, None)
+                    evicted = True
+                    break
+            if not evicted:
+                old_name, _ = self._session_cookies.popitem(last=False)
+                self._session_cookie_expiries.pop(old_name, None)
+
     def _record_response_cookies(self, response: httpx.Response) -> None:
         if not self.authenticated:
             return
+        now = time.time()
+        handled_header_names: set[str] = set()
         for raw in response.headers.get_list("set-cookie"):
-            first_segment = raw.split(";", 1)[0].strip()
-            if not first_segment or "=" not in first_segment:
+            segments = [seg.strip() for seg in raw.split(";") if seg.strip()]
+            if not segments or "=" not in segments[0]:
                 continue
-            name, value = first_segment.split("=", 1)
+            name, value = segments[0].split("=", 1)
             name = name.strip()
-            if name:
-                self._session_cookies[name] = value.strip()
-        for name, value in response.cookies.items():
-            if name:
-                self._session_cookies[str(name).strip()] = str(value).strip()
+            if not name:
+                continue
+            handled_header_names.add(name)
+            expired = False
+            expiry_ts: float | None = None
+            for attr in segments[1:]:
+                if "=" not in attr:
+                    continue
+                k, v = attr.split("=", 1)
+                lk = k.strip().lower()
+                val = v.strip()
+                if lk == "max-age":
+                    try:
+                        max_age = int(val)
+                        if max_age <= 0:
+                            expired = True
+                        else:
+                            expiry_ts = now + max_age
+                    except ValueError:
+                        pass
+                elif lk == "expires" and expiry_ts is None and not expired:
+                    try:
+                        dt = parsedate_to_datetime(val)
+                        exp_epoch = dt.timestamp()
+                        if exp_epoch <= now:
+                            expired = True
+                        else:
+                            expiry_ts = exp_epoch
+                    except (TypeError, ValueError):
+                        pass
+            if expired:
+                self._session_cookies.pop(name, None)
+                self._session_cookie_expiries.pop(name, None)
+                continue
+            self._session_cookies[name] = value.strip()
+            self._session_cookies.move_to_end(name)
+            if expiry_ts is not None:
+                self._session_cookie_expiries[name] = expiry_ts
+            else:
+                self._session_cookie_expiries.pop(name, None)
+        try:
+            cookie_items = list(response.cookies.items())
+        except RuntimeError:
+            # httpx.Response.cookies raises if no request instance was bound (e.g. unit-test stubs).
+            cookie_items = []
+        for name, value in cookie_items:
+            clean_name = str(name).strip()
+            if clean_name and clean_name not in handled_header_names:
+                self._session_cookies[clean_name] = str(value).strip()
+                self._session_cookies.move_to_end(clean_name)
+        self._prune_session_cookies(now)
 
     def invalidate_download_session(
         self,
@@ -224,28 +297,32 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         *,
         reset_auth: bool = False,
     ) -> None:
-        """Drop short-lived /file/download cache; only clear shared session cookies on global auth reset."""
+        """Drop short-lived /file/download cache; only clear shared session cookies on explicit auth reset."""
         if file_id is None:
             self._download_cache.clear()
-            reset_auth = True
         else:
             self._download_cache.pop(file_id, None)
         if reset_auth:
             self._session_cookies.clear()
+            self._session_cookie_expiries.clear()
             if self._shared_client is not None:
                 self._shared_client.cookies.clear()
             self._force_fresh_download = True
 
-    def _download_lock(self, file_id: str) -> asyncio.Lock:
-        lock = self._download_locks.get(file_id)
-        if lock is None:
-            if len(self._download_locks) > 512:
-                idle = [k for k, v in self._download_locks.items() if not v.locked()]
-                for k in idle[:256]:
-                    self._download_locks.pop(k, None)
-            lock = asyncio.Lock()
-            self._download_locks[file_id] = lock
-        return lock
+    @asynccontextmanager
+    async def _download_lock(self, file_id: str):
+        entry = self._download_locks.get(file_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._download_locks[file_id] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._download_locks.get(file_id) is entry:
+                self._download_locks.pop(file_id, None)
 
     async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
         from adapters.quark.share_guard import (
@@ -258,6 +335,8 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             share_request,
         )
 
+        if self.authenticated and self._session_cookies:
+            self._prune_session_cookies()
         if self.authenticated and self._session_cookies:
             headers = dict(kwargs.get("headers") or {})
             if "Cookie" not in headers and "cookie" not in headers:
@@ -282,9 +361,8 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                         parsed_body = None
                     if is_quark_share_permanent_response(response.status_code, parsed_body):
                         # A single link's permanent business error (e.g. 403 code=41031
-                        # sharer banned, 404 code=41010/41011/41012) means the API itself
-                        # is healthy. Never trigger global throttle backoff/circuit breaker.
-                        record_share_success()
+                        # sharer banned, 404 code=41010/41011/41012) must neither trigger
+                        # global throttle backoff nor be counted as a recovery signal.
                         raw_code = parsed_body.get("code") if isinstance(parsed_body, dict) else None
                         code_val = (
                             int(raw_code)
@@ -423,6 +501,7 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 pwd_id,
                 stoken,
                 root_fid="0",
+                max_requests=32,
             )
             if source.share_file_id:
                 selected = next(
@@ -791,11 +870,14 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
 
             rows = data.get("data")
             if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("download_url"):
-                if len(self._download_cache) > 512:
+                if len(self._download_cache) >= self._MAX_DOWNLOAD_CACHE:
                     expired = [k for k, (exp, _, _) in self._download_cache.items() if exp <= now]
                     for k in expired:
                         self._download_cache.pop(k, None)
+                    while len(self._download_cache) >= self._MAX_DOWNLOAD_CACHE:
+                        self._download_cache.popitem(last=False)
                 self._download_cache[file_id] = (now + 15.0, data, playback_cookie)
+                self._download_cache.move_to_end(file_id)
             return data, playback_cookie
 
     async def get_personal_file(self, ctx: Any, file_id: str) -> PersonalFile:

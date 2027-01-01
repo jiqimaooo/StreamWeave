@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
 import logging
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Body, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -16,13 +18,29 @@ from apps.api.deps import CurrentAdmin, DbSession
 from apps.api.routes.dashboard import invalidate_service_probe_cache
 from internal.common.logging import redact_text
 from internal.config.runtime import EDITABLE_KEYS, SECRET_KEYS, get_effective_settings
-from internal.db.models import CopyStatus, PersonalCopy, SystemSetting
+from internal.db.models import (
+    CatalogTarget,
+    CatalogTargetStatus,
+    CopyStatus,
+    DoubanWishBinding,
+    DoubanWishItem,
+    PersonalCopy,
+    SystemSetting,
+    TaskState,
+    WatchlistEntry,
+)
+from internal.discovery.douban_wish import (
+    _can_unsubscribe_wish_entry,
+    auth_incident_key,
+    encrypt_binding_cookie,
+)
 from internal.emby.client import EmbyClient
 from internal.incidents import resolve_incident
-from internal.monitoring import add_event
+from internal.monitoring import add_event, ensure_task_states, request_task_run
 from internal.openlist.client import OpenListClient
 from internal.security.audit import record_audit_log
 from internal.security.auth import decrypt_secret, encrypt_secret
+from internal.watchlist import unsubscribe
 
 logger = logging.getLogger("streamweave.settings")
 
@@ -69,6 +87,11 @@ class ValidateRequest(BaseModel):
     target: Literal["quark", "tmdb", "douban_wish", "emby", "openlist"]
     values: dict[str, Any] = {}
     clear_keys: list[str] = []
+
+
+class DoubanQrStartRequest(BaseModel):
+    emby_user_id: str | None = None
+    emby_user_name: str | None = None
 
 
 
@@ -457,16 +480,36 @@ async def poll_quark_qr_login(
 
 
 @router.post("/douban/qr/start")
-async def start_douban_qr_login(response: Response, admin: CurrentAdmin):
+async def start_douban_qr_login(
+    response: Response,
+    db: DbSession,
+    admin: CurrentAdmin,
+    payload: DoubanQrStartRequest | None = Body(default=None),
+):
     response.headers["Cache-Control"] = "no-store, private"
+    emby_user_id = str(payload.emby_user_id or "").strip() if payload else ""
+    emby_user_name = str(payload.emby_user_name or "").strip() if payload else ""
+    if emby_user_id and not emby_user_name:
+        existing = (
+            await db.execute(
+                select(DoubanWishBinding).where(DoubanWishBinding.emby_user_id == emby_user_id)
+            )
+        ).scalar_one_or_none()
+        if existing is not None and existing.emby_user_name:
+            emby_user_name = existing.emby_user_name
     try:
-        session = await douban_qr_manager.start_session()
+        session = await douban_qr_manager.start_session(
+            emby_user_id=emby_user_id or None,
+            emby_user_name=emby_user_name or None,
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=_safe_validation_error(exc)) from exc
     return {
         "session_id": session.session_id,
         "qr_svg_data_url": session.qr_svg_data_url,
         "expires_in": DOUBAN_QR_TTL_SECONDS,
+        "emby_user_id": session.emby_user_id,
+        "emby_user_name": session.emby_user_name,
     }
 
 
@@ -484,6 +527,111 @@ async def poll_douban_qr_login(
         return {"status": "error", "message": f"轮询豆瓣扫码状态失败：{_safe_validation_error(exc)}"}
 
     if poll.status == "confirmed" and poll.cookie:
+        target_uid = str(poll.emby_user_id or "").strip()
+        if target_uid:
+            settings = await get_effective_settings(db)
+            binding = (
+                await db.execute(
+                    select(DoubanWishBinding).where(DoubanWishBinding.emby_user_id == target_uid)
+                )
+            ).scalar_one_or_none()
+            if binding is None:
+                binding = DoubanWishBinding(
+                    emby_user_id=target_uid,
+                    emby_user_name=str(poll.emby_user_name or target_uid).strip() or target_uid,
+                    auto_subscribe=True,
+                    sync_removals=True,
+                    max_items=int(settings.douban_wish_max_items or 500),
+                )
+                db.add(binding)
+            elif poll.emby_user_name and binding.emby_user_name != poll.emby_user_name:
+                binding.emby_user_name = poll.emby_user_name
+
+            old_douban_uid = str(binding.douban_user_id or "").strip()
+            new_douban_uid = str(poll.user_id or "").strip()
+            if old_douban_uid and new_douban_uid and old_douban_uid != new_douban_uid:
+                now = datetime.now(timezone.utc)
+                stale_rows = list(
+                    (
+                        await db.execute(
+                            select(DoubanWishItem).where(
+                                DoubanWishItem.emby_user_id == target_uid,
+                                DoubanWishItem.douban_user_id == old_douban_uid,
+                                DoubanWishItem.status == "active",
+                            )
+                        )
+                    ).scalars().all()
+                )
+                for stale in stale_rows:
+                    stale.status = "removed"
+                    stale.removed_at = now
+                    stale.in_emby_collection = False
+                    if stale.managed_watchlist and stale.watchlist_entry_id:
+                        if await _can_unsubscribe_wish_entry(
+                            db, stale.watchlist_entry_id, excluding_wish_id=stale.id
+                        ):
+                            entry = await db.get(WatchlistEntry, stale.watchlist_entry_id)
+                            if entry is not None:
+                                target = await db.get(CatalogTarget, entry.target_id)
+                                if target is not None and target.status != CatalogTargetStatus.matched:
+                                    await unsubscribe(db, entry, target)
+                        stale.managed_watchlist = False
+                        stale.watchlist_entry_id = None
+
+            if new_douban_uid:
+                binding.douban_user_id = new_douban_uid
+            if poll.nickname:
+                binding.douban_nickname = poll.nickname
+            binding.douban_cookie_encrypted = encrypt_binding_cookie(poll.cookie)
+            binding.last_sync_error = None
+
+            await resolve_incident(db, auth_incident_key(target_uid), reset_fingerprint=True)
+            await resolve_incident(db, "douban:auth_failed", reset_fingerprint=True)
+
+            emby_label = binding.emby_user_name or target_uid
+            detail = {
+                "emby_user_id": target_uid,
+                "emby_user_name": emby_label,
+                **({"user_id": poll.user_id} if poll.user_id else {}),
+                **({"nickname": poll.nickname} if poll.nickname else {}),
+            }
+            await record_audit_log(
+                db,
+                actor=admin.username,
+                action="douban.qr_login_succeeded",
+                detail=detail,
+            )
+            await add_event(
+                db,
+                level="info",
+                module="douban_wish",
+                event_type="douban.qr_login_succeeded",
+                message=(
+                    f"通过豆瓣 App 为 Emby 用户「{emby_label}」扫码绑定豆瓣账号（{poll.nickname or poll.user_id}）"
+                    if (poll.nickname or poll.user_id)
+                    else f"通过豆瓣 App 为 Emby 用户「{emby_label}」扫码更新豆瓣凭据"
+                ),
+                detail=detail,
+            )
+            await ensure_task_states(db)
+            task_state = await db.get(TaskState, "douban_wish_sync")
+            if task_state is not None:
+                task_state.run_payload = json.dumps({"emby_user_id": target_uid}, ensure_ascii=False)
+            await request_task_run(db, "douban_wish_sync")
+            await db.flush()
+            invalidate_service_probe_cache()
+            label_parts = [p for p in (poll.nickname, f"ID: {poll.user_id}" if poll.user_id else None) if p]
+            account_label = f"（{' · '.join(label_parts)}）" if label_parts else ""
+            return {
+                "status": "confirmed",
+                "message": f"已为「{emby_label}」绑定豆瓣账号{account_label}，已自动排队同步想看与个人合集！",
+                "user_id": poll.user_id,
+                "nickname": poll.nickname,
+                "emby_user_id": target_uid,
+                "emby_user_name": emby_label,
+                "configured": True,
+            }
+
         cookie_row = await db.get(SystemSetting, "douban_cookie")
         if cookie_row is None:
             cookie_row = SystemSetting(key="douban_cookie")
@@ -498,6 +646,24 @@ async def poll_douban_qr_login(
                 db.add(uid_row)
             uid_row.is_secret = False
             uid_row.value = poll.user_id
+
+            # Keep matching per-user binding credentials fresh if already migrated.
+            matched_bindings = list(
+                (
+                    await db.execute(
+                        select(DoubanWishBinding).where(
+                            DoubanWishBinding.douban_user_id == poll.user_id
+                        )
+                    )
+                ).scalars().all()
+            )
+            for bound in matched_bindings:
+                bound.douban_cookie_encrypted = encrypt_binding_cookie(poll.cookie)
+                if poll.nickname:
+                    bound.douban_nickname = poll.nickname
+                await resolve_incident(
+                    db, auth_incident_key(bound.emby_user_id), reset_fingerprint=True
+                )
 
         await resolve_incident(db, "douban:auth_failed", reset_fingerprint=True)
         detail = {
@@ -529,6 +695,8 @@ async def poll_douban_qr_login(
             "message": poll.message,
             "user_id": poll.user_id,
             "nickname": poll.nickname,
+            "emby_user_id": None,
+            "emby_user_name": None,
             "configured": True,
         }
 
@@ -537,5 +705,7 @@ async def poll_douban_qr_login(
         "message": poll.message,
         "user_id": poll.user_id,
         "nickname": poll.nickname,
+        "emby_user_id": poll.emby_user_id,
+        "emby_user_name": poll.emby_user_name,
         "configured": False,
     }

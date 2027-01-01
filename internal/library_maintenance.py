@@ -11,7 +11,17 @@ from sqlalchemy.orm import selectinload
 
 from internal.catalog.coordination import catalog_transaction
 from internal.common.leases import LeaseUnavailable
-from internal.common.logging import redact_text, safe_dict
+from internal.common.logging import get_logger, redact_text, safe_dict
+
+logger = get_logger(__name__)
+
+
+def _json_dict(raw: str | None) -> dict:
+    try:
+        parsed = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 from internal.db.base import get_session_factory
 from internal.db.models import (
     CatalogTarget, CatalogTargetStatus, MediaFile, MediaItem, PlaybackRepairJob,
@@ -35,7 +45,7 @@ WORKFLOW_STAGES = {
 async def _save(key, workflow, phase):
     async with get_session_factory()() as session:
         state = await update_task_progress(session, key, phase=phase)
-        detail = json.loads(state.result_detail or "{}")
+        detail = _json_dict(state.result_detail)
         detail["_workflow"] = workflow
         state.result_detail = json.dumps(detail, ensure_ascii=False)
         if workflow.get("complete") and state.status == "partial" and all(
@@ -71,15 +81,22 @@ async def _run_workflow(key, operations, *, continue_on_partial_stages: set[str]
     allow_continue = continue_on_partial_stages or set()
     async with get_session_factory()() as session:
         state = await session.get(TaskState, key)
-        previous = json.loads(state.result_detail or "{}")
-        workflow = previous.get("_workflow") or {}
-        payload = json.loads(state.run_payload or "{}")
-        state.run_payload = None
+        previous = _json_dict(state.result_detail if state else None)
+        workflow = previous.get("_workflow")
+        if not isinstance(workflow, dict):
+            workflow = {}
+        payload = _json_dict(state.run_payload if state else None)
+        if state is not None:
+            state.run_payload = None
         await session.commit()
     retry_stage = payload.get("stage")
+    if retry_stage is not None and retry_stage not in operations:
+        logger.warning("Ignoring unknown workflow retry stage=%r for task=%s", retry_stage, key)
+        retry_stage = None
     if workflow.get("complete") and retry_stage is None:
         workflow = {}
-    workflow.setdefault("stages", {})
+    if not isinstance(workflow.get("stages"), dict):
+        workflow["stages"] = {}
     workflow.setdefault("started_at", datetime.now(timezone.utc).isoformat())
     if retry_stage:
         keys = list(operations)
@@ -212,7 +229,9 @@ async def _publication(settings, *, item_ids=None, cleanup_hot=False):
 async def _refresh(settings, key="resource_availability"):
     async with get_session_factory()() as session:
         state = await session.get(TaskState, key)
-        workflow = json.loads(state.result_detail or "{}").get("_workflow", {})
+        workflow = _json_dict(state.result_detail if state else None).get("_workflow", {})
+        if not isinstance(workflow, dict):
+            workflow = {}
         paths = list(workflow.get("stages", {}).get("publication", {}).get("result", {}).get("paths", []))
     client = EmbyClient(settings)
     if not client.enabled:
@@ -261,7 +280,8 @@ async def run_catalog_update(settings, *, synchronize, prefetch, supplement):
     async def publish_updates():
         async with get_session_factory()() as session:
             state = await session.get(TaskState, "tmdb_sync")
-            stages = json.loads(state.result_detail or "{}").get("_workflow", {}).get("stages", {})
+            workflow = _json_dict(state.result_detail if state else None).get("_workflow", {})
+            stages = workflow.get("stages", {}) if isinstance(workflow, dict) else {}
             sync_stage = stages.get("synchronize") or {}
             sync_skipped = sync_stage.get("status") == "skipped"
             ids = {item_id for name in ("synchronize", "supplement")
@@ -314,7 +334,9 @@ async def _continue_cleanup(settings, *, repair=None):
         state = await session.get(TaskState, "resource_availability")
         if not state or state.status in {"queued", "running"}:
             return
-        workflow = json.loads(state.result_detail or "{}").get("_workflow", {})
+        workflow = _json_dict(state.result_detail).get("_workflow", {})
+        if not isinstance(workflow, dict):
+            return
         publication = workflow.get("stages", {}).get("publication", {})
         pending = set(publication.get("result", {}).get("pending_item_ids", []))
         if not pending:

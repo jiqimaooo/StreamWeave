@@ -18,7 +18,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -44,6 +44,7 @@ from internal.db.models import (
     PlaybackRepairJob,
     ResourceRejection,
     SearchIndexEntry,
+    SearchIndexTerm,
     SourceStatus,
 )
 from internal.discovery.hot_targets import (
@@ -70,6 +71,7 @@ from internal.discovery.resource_matching import (
 )
 from internal.discovery.search_index import (
     SearchCandidate,
+    index_terms,
     mark_index_invalid,
     mark_index_verified,
     store_candidates,
@@ -779,31 +781,101 @@ async def run_quality_upgrade(
         )
         channels = await enabled_search_channels(db, media_only=True)
         rejections: dict[tuple[MediaType, str], set[str]] = {}
-        for mtype, tmdb_id, share_url in (
-            await db.execute(
-                select(
-                    ResourceRejection.media_type,
-                    ResourceRejection.tmdb_id,
-                    ResourceRejection.share_url,
+        candidate_tmdb_ids = sorted(
+            {str(c.item.tmdb_id) for c in candidates if c.item.tmdb_id}
+        )
+        for idx in range(0, len(candidate_tmdb_ids), 500):
+            chunk = candidate_tmdb_ids[idx : idx + 500]
+            for mtype, tmdb_id, share_url in (
+                await db.execute(
+                    select(
+                        ResourceRejection.media_type,
+                        ResourceRejection.tmdb_id,
+                        ResourceRejection.share_url,
+                    ).where(ResourceRejection.tmdb_id.in_(chunk))
                 )
-            )
-        ).all():
-            rejections.setdefault((mtype, str(tmdb_id)), set()).add(share_url)
+            ).all():
+                rejections.setdefault((mtype, str(tmdb_id)), set()).add(share_url)
+        has_inverted_terms = (
+            await db.scalar(select(SearchIndexTerm.entry_id).limit(1)) is not None
+        )
 
-        raw_index = (
-            await db.execute(
-                select(SearchIndexEntry.share_url, SearchIndexEntry.raw_title).where(
-                    SearchIndexEntry.status == "available"
-                )
-            )
-        ).all()
+    async def _recall_upgrade_local_entries(
+        aliases: list[str],
+        franchise_name: str = "",
+        *,
+        limit_per_query: int = 80,
+    ) -> list[tuple[str, str, str]]:
+        """Query local SearchIndex via SearchIndexTerm inverted index instead of full-table scan."""
+        queries = list(dict.fromkeys([*(a for a in aliases if a), *([franchise_name] if franchise_name else [])]))
+        if not queries:
+            return []
+        async with factory() as idx_db:
+            matched_ids: list[str] = []
+            seen_ids: set[str] = set()
+            if has_inverted_terms:
+                for q in queries:
+                    terms = index_terms(q, limit=16)
+                    if not terms:
+                        continue
+                    minimum = max(1, int(len(terms) * 0.6))
+                    rows_ids = (
+                        await idx_db.execute(
+                            select(SearchIndexTerm.entry_id)
+                            .join(
+                                SearchIndexEntry,
+                                SearchIndexEntry.id == SearchIndexTerm.entry_id,
+                            )
+                            .where(
+                                SearchIndexTerm.term.in_(terms),
+                                SearchIndexEntry.status == "available",
+                            )
+                            .group_by(SearchIndexTerm.entry_id)
+                            .having(func.count(SearchIndexTerm.term) >= minimum)
+                            .order_by(
+                                func.count(SearchIndexTerm.term).desc(),
+                                func.max(SearchIndexEntry.quality_score).desc(),
+                                func.max(SearchIndexEntry.last_seen_at).desc(),
+                            )
+                            .limit(limit_per_query)
+                        )
+                    ).scalars().all()
+                    for eid in rows_ids:
+                        if eid not in seen_ids:
+                            seen_ids.add(eid)
+                            matched_ids.append(eid)
+                if not matched_ids:
+                    return []
+                raw_rows = (
+                    await idx_db.execute(
+                        select(SearchIndexEntry.share_url, SearchIndexEntry.raw_title).where(
+                            SearchIndexEntry.id.in_(matched_ids[:300]),
+                            SearchIndexEntry.status == "available",
+                        )
+                    )
+                ).all()
+            else:
+                # Defensive fallback if an unindexed legacy/test DB has entries without SearchIndexTerm rows.
+                needles = [c for c in (_norm_compact(q) for q in queries) if len(c) >= 2]
+                if not needles:
+                    return []
+                raw_rows = (
+                    await idx_db.execute(
+                        select(SearchIndexEntry.share_url, SearchIndexEntry.raw_title)
+                        .where(
+                            SearchIndexEntry.status == "available",
+                            or_(*(SearchIndexEntry.normalized_text.contains(n) for n in needles)),
+                        )
+                        .limit(300)
+                    )
+                ).all()
         title_url_counts: dict[str, int] = {}
-        for url, title in raw_index:
+        for url, title in raw_rows:
             if url and title:
                 title_url_counts[title] = title_url_counts.get(title, 0) + 1
-        index_entries: list[tuple[str, str, str, str]] = [
-            (url, title, title.lower(), _norm_compact(title))
-            for url, title in raw_index
+        return [
+            (url, title, _norm_compact(title))
+            for url, title in raw_rows
             if url and title and title_url_counts.get(title, 0) < 4
         ]
 
@@ -1064,11 +1136,12 @@ async def run_quality_upgrade(
 
         compact_needles = [c for c in (_norm_compact(a) for a in aliases) if len(c) >= 2] or [_norm_compact(item.title)]
         franchise_needle = _norm_compact(franchise[0]) if franchise else ""
+        local_entries = await _recall_upgrade_local_entries(
+            aliases, franchise[0] if franchise else ""
+        )
         local_cands: list[tuple[SearchCandidate, bool]] = []
-        for url, raw_title, _, compact in index_entries:
+        for url, raw_title, compact in local_entries:
             if url in rejected or url in permanent_invalid_urls:
-                continue
-            if _MOVIE_TV_NOISE_RE.search(raw_title):
                 continue
             direct_hit = any(n in compact for n in compact_needles)
             col_hit = (
@@ -1078,6 +1151,8 @@ async def run_quality_upgrade(
                 and bool(_COLLECTION_MARKER_RE.search(raw_title))
             )
             if not direct_hit and not col_hit:
+                continue
+            if _MOVIE_TV_NOISE_RE.search(raw_title):
                 continue
             if candidate_has_excluded_content(raw_title, allowed_aliases=aliases):
                 continue
@@ -1273,17 +1348,18 @@ async def run_quality_upgrade(
             for f in ep_files.values()
         )
 
+        local_entries = await _recall_upgrade_local_entries(aliases)
         local_cands: list[SearchCandidate] = []
-        for url, raw_title, _, compact in index_entries:
+        for url, raw_title, compact in local_entries:
             if url in rejected or url in permanent_invalid_urls:
+                continue
+            if not any(n in compact for n in compact_needles):
                 continue
             if (
                 _SHOW_NOISE_RE.search(raw_title)
                 or candidate_has_excluded_content(raw_title, allowed_aliases=aliases)
                 or candidate_is_non_video_noise(raw_title, allowed_aliases=aliases)
             ):
-                continue
-            if not any(n in compact for n in compact_needles):
                 continue
             title_rank = video_quality_rank({"file_name": raw_title})
             if min_ep_rank[0] >= 5 and title_rank[0] in {1, 2, 3}:

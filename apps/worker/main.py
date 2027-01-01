@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from adapters.quark.direct import DirectQuarkAdapter
@@ -25,7 +25,7 @@ from adapters.quark.factory import get_quark_adapter
 from internal.catalog.quark_expand import ExpandResult, expand_quark_shares
 from internal.common.logging import get_logger, redact_text, setup_logging
 from internal.config.runtime import get_effective_settings
-from internal.config.settings import get_settings
+from internal.config.settings import get_settings, warn_unknown_env_keys
 from internal.db.base import get_session_factory, init_db
 from internal.db.models import (
     CatalogTarget,
@@ -369,6 +369,14 @@ async def op_search_index() -> dict:
             return {"completed": seen, "total": seen, "success": outcome.get("succeeded_channels", 0), "inserted": inserted, **outcome}
 
 
+def _json_dict(raw: str | None) -> dict:
+    try:
+        parsed = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = True, report_key: str = "catalog_supplement") -> dict:
     settings = await _settings()
     factory = get_session_factory()
@@ -381,7 +389,7 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
         return {"status": "skipped", "skipped": True, "phase": "资源补库需要 direct 网盘模式"}
     async with factory() as config_session:
         update_state = await config_session.get(TaskState, "tmdb_sync")
-        include_catalog = bool(json.loads(update_state.task_config or "{}").get("auto_catalog")) if update_state else False
+        include_catalog = bool(_json_dict(update_state.task_config).get("auto_catalog")) if update_state else False
     paused_watchlist = select(WatchlistEntry.id).where(
         WatchlistEntry.target_id == CatalogTarget.id,
         WatchlistEntry.paused.is_(True),
@@ -526,6 +534,7 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
             refresh = await emby.notify_media_updated(generated.paths)
     if matched > 0 and affected_item_ids:
         try:
+            from internal.discovery.douban_wish import resolve_wish_trigger_users
             from internal.incidents import send_ingest_summary_notification
             async with factory() as notify_session:
                 item_rows = (
@@ -537,11 +546,19 @@ async def op_supplement(*, target_ids: set[str] | None = None, publish: bool = T
                 ).all()
                 titles = [str(r[1]) for r in item_rows if r[1]]
                 poster_row = next((r for r in item_rows if r[2]), item_rows[0] if item_rows else None)
+                wish_users = await resolve_wish_trigger_users(
+                    notify_session,
+                    media_item_ids=list(affected_item_ids),
+                )
+                if wish_users:
+                    source_label = f"资源自动补库（触发来源：豆瓣想看 · {'、'.join(wish_users)}）"
+                else:
+                    source_label = "资源自动补库"
                 await send_ingest_summary_notification(
                     notify_session,
                     titles=titles,
                     total_new=matched,
-                    source_label="资源自动补库",
+                    source_label=source_label,
                     poster_item_id=str(poster_row[0]) if poster_row else None,
                     poster_path=str(poster_row[2]) if poster_row and poster_row[2] else None,
                 )
@@ -671,9 +688,10 @@ async def op_catalog_metadata(*, report_key: str = "catalog_metadata", publish: 
     for offset in range(0, len(item_ids), batch_size):
         async with factory() as progress_session:
             await update_task_progress(
-                progress_session, report_key, status="running",
-                phase=f"正在发布媒体目录 {offset}/{len(item_ids)}",
-                completed=offset, total=len(item_ids),
+                progress_session,
+                report_key,
+                status="running",
+                phase=f"正在发布媒体目录 {min(offset + batch_size, len(item_ids))}/{len(item_ids)}",
             )
             await progress_session.commit()
         async with expand_lock, factory() as session:
@@ -859,27 +877,30 @@ async def sync_ordered_emby_collections() -> None:
     except Exception:  # noqa: BLE001
         logger.warning("Douban curated Emby collections maintenance skipped", exc_info=True)
 
-    # Self-heal Douban Wish proxy ordering in Redis if Redis restarted.
-    if str(settings.douban_user_id or "").strip():
-        try:
-            existing_rules = await load_all_collection_orders()
-            has_wish_rule = any(
-                rule.kind == "douban_wish" for rule in existing_rules.values()
-            )
-            if not has_wish_rule:
-                from internal.catalog.coordination import catalog_transaction
+    # Self-heal per-user Douban Wish proxy ownership & empty default covers if Redis restarted or new Emby users joined.
+    try:
+        from internal.emby.collection_order import load_all_wish_owners
 
-                async with factory() as session:
-                    async with catalog_transaction(session):
-                        await reconcile_douban_wish_emby_collection(
-                            session,
-                            settings,
-                            emby=emby,
-                            only_if_dirty=False,
-                            notify_new_ready=False,
-                        )
-        except Exception:  # noqa: BLE001
-            logger.warning("Douban wish Redis order self-heal skipped", exc_info=True)
+        existing_rules = await load_all_collection_orders()
+        existing_owners = await load_all_wish_owners()
+        has_wish_rule = any(
+            rule.kind == "douban_wish" or rule.kind.startswith("douban_wish:")
+            for rule in existing_rules.values()
+        )
+        if not existing_owners or not has_wish_rule:
+            from internal.catalog.coordination import catalog_transaction
+
+            async with factory() as session:
+                async with catalog_transaction(session):
+                    await reconcile_douban_wish_emby_collection(
+                        session,
+                        settings,
+                        emby=emby,
+                        only_if_dirty=False,
+                        notify_new_ready=False,
+                    )
+    except Exception:  # noqa: BLE001
+        logger.warning("Douban wish Redis order/ownership self-heal skipped", exc_info=True)
 
 
 async def op_quark_cache_cleanup() -> dict:
@@ -893,17 +914,29 @@ async def op_quark_cache_cleanup() -> dict:
         state = await session.get(TaskState, "quark_cache_cleanup")
         assert state is not None
         try:
-            config_payload = json.loads(state.task_config or "{}")
-        except (TypeError, ValueError):
-            config_payload = {}
-        config = CacheCleanupConfig(
-            mode=config_payload.get("mode", "time"),
-            retention_hours=int(config_payload.get("retention_hours", 72)),
-            playback_grace_hours=int(
-                config_payload.get("playback_grace_hours", 2)
-            ),
-        )
-        config.validate()
+            raw_config = json.loads(state.task_config or "{}")
+            if not isinstance(raw_config, dict):
+                raise ValueError("缓存清理配置必须为 JSON 对象")
+            config_payload = raw_config
+            config = CacheCleanupConfig(
+                mode=config_payload.get("mode", "time"),
+                retention_hours=int(config_payload.get("retention_hours", 72)),
+                playback_grace_hours=int(
+                    config_payload.get("playback_grace_hours", 2)
+                ),
+            )
+            config.validate()
+        except (TypeError, ValueError) as exc:
+            # Fail closed: never guess default retention hours for a destructive cloud-file cleanup task.
+            logger.error("Invalid quark_cache_cleanup task_config; aborting safely: %s", exc)
+            state.run_payload = None
+            await session.commit()
+            return {
+                "status": "failed",
+                "failed": 1,
+                "phase": "缓存清理配置无效，已安全中止执行",
+                "error": f"缓存清理配置无效：{exc}",
+            }
         try:
             run_payload = json.loads(state.run_payload or "null")
         except (TypeError, ValueError):
@@ -1107,7 +1140,7 @@ async def op_maintenance_repair(
     async def ready_targets():
         async with get_session_factory()() as session:
             state = await session.get(TaskState, "resource_availability")
-            if not json.loads(state.task_config or "{}").get("auto_repair", True):
+            if state is not None and not _json_dict(state.task_config).get("auto_repair", True):
                 return set()
             active_repair = select(PlaybackRepairJob.id).join(
                 MediaFile, MediaFile.id == PlaybackRepairJob.media_file_id,
@@ -1319,11 +1352,23 @@ async def op_douban_wish_sync() -> dict:
             )
             await progress_session.commit()
 
+    target_emby_user_id: str | None = None
     async with factory() as session:
         async with catalog_transaction(session):
+            state = await session.get(TaskState, "douban_wish_sync")
+            if state is not None and state.run_payload:
+                try:
+                    run_payload = json.loads(state.run_payload)
+                    if isinstance(run_payload, dict):
+                        uid = str(run_payload.get("emby_user_id") or "").strip()
+                        target_emby_user_id = uid or None
+                except (TypeError, ValueError):
+                    target_emby_user_id = None
+                state.run_payload = None
             report = await sync_douban_wish(
                 session,
                 settings,
+                emby_user_id=target_emby_user_id,
                 progress_callback=_report,
             )
             state = await session.get(TaskState, "douban_wish_sync")
@@ -1380,7 +1425,7 @@ async def _catalog_work_remaining_in_session(
 ) -> bool:
     current = now or datetime.now(timezone.utc)
     update_state = await session.get(TaskState, "tmdb_sync")
-    include_catalog = bool(json.loads(update_state.task_config or "{}").get("auto_catalog")) if update_state else False
+    include_catalog = bool(_json_dict(update_state.task_config).get("auto_catalog")) if update_state else False
     paused_watchlist = select(WatchlistEntry.id).where(
         WatchlistEntry.target_id == CatalogTarget.id,
         WatchlistEntry.paused.is_(True),
@@ -1445,7 +1490,7 @@ async def reset_catalog_supplement_idle_schedule(
     now: datetime | None = None,
     recheck_work: bool = False,
 ) -> datetime | None:
-    """Anchor the next idle check to the time the drain actually finished."""
+    """Ensure internal event-driven catalog_supplement has no standalone next_run_at."""
     factory = get_session_factory()
     async with factory() as session:
         await ensure_task_states(session)
@@ -1457,25 +1502,11 @@ async def reset_catalog_supplement_idle_schedule(
             )
         ).scalar_one()
         assert state is not None
-        if state.paused:
-            state.next_run_at = None
-        else:
-            finished_at = now or datetime.now(timezone.utc)
-            if finished_at.tzinfo is None:
-                finished_at = finished_at.replace(tzinfo=timezone.utc)
-            if recheck_work and await _catalog_work_remaining_in_session(
-                session,
-                now=finished_at,
-            ):
-                state.next_run_at = finished_at
-            else:
-                state.next_run_at = task_next_run_at(
-                    state,
-                    now=finished_at,
-                )
-        next_run_at = state.next_run_at
+        # catalog_supplement is an internal event/workflow-driven task (ensure_task_states enforces paused=True).
+        state.paused = True
+        state.next_run_at = None
         await session.commit()
-    return next_run_at
+    return None
 
 
 async def run_catalog_supplement(
@@ -1651,11 +1682,40 @@ async def control_loop() -> None:
                         handle.cancel()
                         cancelled_handles.add(handle)
                 elif row.run_owner is None and row.status != "running":
-                    row.status = "interrupted"
-                    row.phase = "已停止"
-                    row.cancel_requested = False
-                    row.run_requested = False
-                    row.retry_requested = False
+                    if row.status == "queued":
+                        await session.execute(
+                            update(TaskState)
+                            .where(
+                                TaskState.key == row.key,
+                                TaskState.run_owner.is_(None),
+                                TaskState.status == "queued",
+                                TaskState.cancel_requested.is_(True),
+                            )
+                            .values(
+                                status="interrupted",
+                                phase="已停止",
+                                cancel_requested=False,
+                                run_requested=False,
+                                retry_requested=False,
+                            )
+                        )
+                    else:
+                        # Task already reached a terminal state (e.g. finished concurrently with stop);
+                        # clear stale cancel flag without clobbering the terminal outcome.
+                        await session.execute(
+                            update(TaskState)
+                            .where(
+                                TaskState.key == row.key,
+                                TaskState.run_owner.is_(None),
+                                TaskState.status != "running",
+                                TaskState.cancel_requested.is_(True),
+                            )
+                            .values(
+                                cancel_requested=False,
+                                run_requested=False,
+                                retry_requested=False,
+                            )
+                        )
                 # Another process owns running work; only that owner may stop it.
             await session.commit()
         for key in keys:
@@ -1723,6 +1783,7 @@ async def reconcile_task_schedules(
                     replace_existing=True,
                     max_instances=1,
                     coalesce=True,
+                    misfire_grace_time=1800,
                 )
                 job = scheduler.get_job(key)
             if job is not None:
@@ -1756,8 +1817,27 @@ async def reconcile_task_schedules(
 
             fingerprints[key] = fingerprint
             next_run = _utc_timestamp(job.next_run_time)
-            state.next_run_at = next_run
-            published_next_runs[key] = next_run
+            if stored_next != next_run:
+                # Optimistic compare-and-set avoids overwriting a concurrent external wake/schedule update.
+                match_cond = (
+                    TaskState.next_run_at.is_(None)
+                    if state.next_run_at is None
+                    else TaskState.next_run_at == state.next_run_at
+                )
+                updated = await session.execute(
+                    update(TaskState)
+                    .where(
+                        TaskState.key == key,
+                        TaskState.paused.is_(False),
+                        match_cond,
+                    )
+                    .values(next_run_at=next_run)
+                    .execution_options(synchronize_session="fetch")
+                )
+                if updated.rowcount == 1:
+                    published_next_runs[key] = next_run
+            else:
+                published_next_runs[key] = next_run
         await session.commit()
 
 
@@ -1802,7 +1882,7 @@ async def watchlist_maintenance_loop() -> None:
                 await sync_watchlist(session)
         try:
             settings = await _settings()
-            if str(settings.douban_user_id or "").strip():
+            if EmbyClient(settings).enabled:
                 async with factory() as session:
                     async with catalog_transaction(session):
                         await reconcile_douban_wish_emby_collection(
@@ -1820,7 +1900,7 @@ async def watchlist_maintenance_loop() -> None:
 
 async def playback_activity_loop() -> None:
     """Watch active Emby playback sessions and push start notifications when opted in."""
-    from internal.common.leases import LeaseLost, RedisLease
+    from internal.common.leases import LeaseLost, LeaseUnavailable, RedisLease
     from internal.common.redis import get_redis_client
     from internal.emby.playback_monitor import PlaybackSessionMonitor
 
@@ -1834,7 +1914,14 @@ async def playback_activity_loop() -> None:
             ttl=45,
             allow_local=base_settings.app_env in {"test", "development"},
         )
-        if not await lease.acquire():
+        try:
+            acquired = await lease.acquire()
+        except LeaseUnavailable as exc:
+            monitor.reset()
+            logger.warning("Playback monitor leader lease unavailable (retry in 15s): %s", exc)
+            await asyncio.sleep(15)
+            continue
+        if not acquired:
             monitor.reset()
             await asyncio.sleep(5)
             continue
@@ -1854,6 +1941,10 @@ async def playback_activity_loop() -> None:
         except LeaseLost:
             monitor.reset()
             await asyncio.sleep(3)
+        except LeaseUnavailable as exc:
+            monitor.reset()
+            logger.warning("Playback monitor lease backend error (retry in 15s): %s", exc)
+            await asyncio.sleep(15)
         except asyncio.CancelledError:
             raise
         finally:
@@ -1978,116 +2069,133 @@ async def feishu_bot_loop() -> None:
     from internal.common.leases import RedisLease
     from internal.common.redis import get_redis_client
     from internal.feishu.bot import FeishuBotDispatcher
+    from internal.common.leases import LeaseUnavailable, RedisLease
     from internal.feishu.ws_client import FEISHU_STATUS_REDIS_KEY, FeishuWSClient
     from internal.incidents import is_feishu_bot_configured, notification_config
 
     dispatcher = FeishuBotDispatcher()
     backoff = 10
 
-    while True:
-        async with get_session_factory()() as session:
-            cfg = await notification_config(session)
-        if not is_feishu_bot_configured(cfg):
-            backoff = 10
-            await asyncio.sleep(15)
-            continue
-
-        redis = await get_redis_client()
-        settings = await _settings()
-        lease = RedisLease(
-            redis,
-            "feishu:bot:leader",
-            ttl=60,
-            allow_local=settings.app_env in {"test", "development"},
-        )
-        if not await lease.acquire():
-            await asyncio.sleep(15)
-            continue
-
-        fp = (
-            cfg.get("feishu_app_id"),
-            cfg.get("feishu_app_secret"),
-            cfg.get("feishu_api_base"),
-        )
-        ws_client = FeishuWSClient(
-            cfg.get("feishu_app_id") or "",
-            cfg.get("feishu_app_secret") or "",
-            dispatcher.handle_ws_event,
-            api_base=cfg.get("feishu_api_base") or "https://open.feishu.cn",
-            redis=redis,
-        )
-        stop_event = asyncio.Event()
-
-        async def _watch_config() -> None:
-            while not stop_event.is_set():
+    try:
+        while True:
+            async with get_session_factory()() as session:
+                cfg = await notification_config(session)
+            if not is_feishu_bot_configured(cfg):
+                backoff = 10
                 await asyncio.sleep(15)
-                try:
-                    async with get_session_factory()() as check_db:
-                        latest = await notification_config(check_db)
-                    latest_fp = (
-                        latest.get("feishu_app_id"),
-                        latest.get("feishu_app_secret"),
-                        latest.get("feishu_api_base"),
-                    )
-                    if not is_feishu_bot_configured(latest) or latest_fp != fp:
-                        logger.info("Feishu bot config changed; cycling WebSocket connection")
-                        stop_event.set()
-                        return
-                except Exception:  # noqa: BLE001
-                    pass
+                continue
 
-        watcher = asyncio.create_task(_watch_config())
-        sleep_after_release = 0
-        try:
-            async with lease.keepalive():
-                await ws_client.run_once(stop_event)
-            backoff = 10
-        except asyncio.CancelledError:
-            stop_event.set()
-            raise
-        except Exception as exc:  # noqa: BLE001
-            err_msg = str(exc)[:300]
-            logger.warning("Feishu WS connection ended (retry in %ss): %s", backoff, err_msg)
-            if redis is not None:
+            redis = await get_redis_client()
+            settings = await _settings()
+            lease = RedisLease(
+                redis,
+                "feishu:bot:leader",
+                ttl=60,
+                allow_local=settings.app_env in {"test", "development"},
+            )
+            try:
+                acquired = await lease.acquire()
+            except LeaseUnavailable as exc:
+                logger.warning("Feishu bot leader lease unavailable (retry in 15s): %s", exc)
+                await asyncio.sleep(15)
+                continue
+            if not acquired:
+                await asyncio.sleep(15)
+                continue
+
+            fp = (
+                cfg.get("feishu_app_id"),
+                cfg.get("feishu_app_secret"),
+                cfg.get("feishu_api_base"),
+            )
+            ws_client = FeishuWSClient(
+                cfg.get("feishu_app_id") or "",
+                cfg.get("feishu_app_secret") or "",
+                dispatcher.handle_ws_event,
+                api_base=cfg.get("feishu_api_base") or "https://open.feishu.cn",
+                redis=redis,
+            )
+            stop_event = asyncio.Event()
+
+            async def _watch_config() -> None:
+                while not stop_event.is_set():
+                    await asyncio.sleep(15)
+                    try:
+                        async with get_session_factory()() as check_db:
+                            latest = await notification_config(check_db)
+                        latest_fp = (
+                            latest.get("feishu_app_id"),
+                            latest.get("feishu_app_secret"),
+                            latest.get("feishu_api_base"),
+                        )
+                        if not is_feishu_bot_configured(latest) or latest_fp != fp:
+                            logger.info("Feishu bot config changed; cycling WebSocket connection")
+                            stop_event.set()
+                            return
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            watcher = asyncio.create_task(_watch_config())
+            sleep_after_release = 0
+            try:
+                async with lease.keepalive():
+                    await ws_client.run_once(stop_event)
+                backoff = 10
+            except asyncio.CancelledError:
+                stop_event.set()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc)[:300]
+                logger.warning("Feishu WS connection ended (retry in %ss): %s", backoff, err_msg)
+                if redis is not None:
+                    with suppress(Exception):
+                        await redis.set(
+                            FEISHU_STATUS_REDIS_KEY,
+                            json.dumps(
+                                {
+                                    "connected": False,
+                                    "app_id": cfg.get("feishu_app_id") or "",
+                                    "last_error": err_msg,
+                                    "updated_at": int(datetime.now(timezone.utc).timestamp()),
+                                },
+                                ensure_ascii=False,
+                            ),
+                            ex=180,
+                        )
+                if not stop_event.is_set():
+                    sleep_after_release = backoff
+                    backoff = min(60, backoff * 2)
+            finally:
+                stop_event.set()
+                watcher.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await watcher
                 with suppress(Exception):
-                    await redis.set(
-                        FEISHU_STATUS_REDIS_KEY,
-                        json.dumps(
-                            {
-                                "connected": False,
-                                "app_id": cfg.get("feishu_app_id") or "",
-                                "last_error": err_msg,
-                                "updated_at": int(datetime.now(timezone.utc).timestamp()),
-                            },
-                            ensure_ascii=False,
-                        ),
-                        ex=180,
-                    )
-            if not stop_event.is_set():
-                sleep_after_release = backoff
-                backoff = min(60, backoff * 2)
-        finally:
-            stop_event.set()
-            watcher.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await watcher
-            with suppress(Exception):
-                await lease.release()
-        if sleep_after_release > 0:
-            await asyncio.sleep(sleep_after_release)
+                    await lease.release()
+            if sleep_after_release > 0:
+                await asyncio.sleep(sleep_after_release)
+    finally:
+        await dispatcher.shutdown()
 
 
 async def supervise_loop(name: str, operation: Callable[[], Awaitable[None]]) -> None:
-    """Restart failed pollers so one transient database error cannot disable work."""
+    """Restart failed pollers with bounded backoff so backend outages do not cause 1s log storms."""
+    backoff_steps = (1.0, 2.0, 5.0, 10.0, 15.0)
+    failures = 0
     while True:
+        started = time.monotonic()
         try:
             await operation()
             raise RuntimeError(f"Worker loop {name} returned unexpectedly")
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("worker loop failed name=%s; restarting", name)
-            await asyncio.sleep(1)
+            if (time.monotonic() - started) >= 60.0:
+                failures = 0
+            delay = backoff_steps[min(failures, len(backoff_steps) - 1)]
+            failures += 1
+            logger.exception("worker loop failed name=%s; restarting in %.0fs", name, delay)
+            await asyncio.sleep(delay)
 
 
 async def run_scheduled(key: str) -> None:
@@ -2126,6 +2234,7 @@ async def shutdown_worker(scheduler, pollers: list[asyncio.Task]) -> None:
 
 
 async def main() -> None:
+    warn_unknown_env_keys()
     base_settings.media_library_path.mkdir(parents=True, exist_ok=True)
     await init_db()
     factory = get_session_factory()
@@ -2139,14 +2248,42 @@ async def main() -> None:
         logger.warning("Stopped exhausted playback repairs count=%s", stopped)
     if interrupted:
         logger.warning("Recovered interrupted task states count=%s", interrupted)
-    scheduler = AsyncIOScheduler(timezone=TASK_TIMEZONE)
-    scheduler.add_job(run_maintenance, "interval", args=[sync_featured_library_order], minutes=5,
-                      id="featured_library_order", max_instances=1, coalesce=True)
-    scheduler.add_job(run_maintenance, "interval", args=[sync_ordered_emby_collections], minutes=30,
-                      id="ordered_emby_collections", max_instances=1, coalesce=True)
-    scheduler.add_job(run_maintenance, "interval", args=[cleanup], hours=6, id="cleanup")
+    scheduler = AsyncIOScheduler(
+        timezone=TASK_TIMEZONE,
+        job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
+    )
+    scheduler.add_job(
+        run_maintenance,
+        "interval",
+        args=[sync_featured_library_order],
+        minutes=5,
+        id="featured_library_order",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=120,
+    )
+    scheduler.add_job(
+        run_maintenance,
+        "interval",
+        args=[sync_ordered_emby_collections],
+        minutes=30,
+        id="ordered_emby_collections",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=600,
+        next_run_time=datetime.now(TASK_TIMEZONE),
+    )
+    scheduler.add_job(
+        run_maintenance,
+        "interval",
+        args=[cleanup],
+        hours=6,
+        id="cleanup",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
     scheduler.start()
-    spawn_background(sync_ordered_emby_collections())
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     signals = []

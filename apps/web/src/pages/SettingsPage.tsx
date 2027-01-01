@@ -670,33 +670,30 @@ function InlineSettingsForm({
         </div>
       )}
 
-      {/* 豆瓣扫码直通主卡片 */}
+      {/* 豆瓣想看按 Emby 成员独立管理直通卡片 */}
       {section.key === "douban_wish" && (
         <div className="sw-card flex flex-wrap items-center justify-between gap-4 border-accent-line bg-accent-soft/35 p-4 sm:p-5">
           <div className="flex min-w-0 items-start gap-3">
-            <IconChip tone={group.douban_cookie?.configured ? "success" : "accent"}>
+            <IconChip tone="accent">
               <BookmarkIcon className="size-5" />
             </IconChip>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-ink">豆瓣 App 一键扫码登录（推荐）</h2>
-                <Badge tone={group.douban_user_id?.configured ? "success" : "warning"} dot>
-                  {group.douban_user_id?.configured ? "账号已配置" : "待配置账号"}
-                </Badge>
-                <Badge tone={group.douban_cookie?.configured ? "success" : "default"} dot>
-                  {group.douban_cookie?.configured ? "Cookie 已保存" : "Cookie 未配置"}
+                <h2 className="text-sm font-semibold text-ink">按 Emby 成员独立管理「豆瓣想看」</h2>
+                <Badge tone="info" dot>
+                  多用户隔离已启用
                 </Badge>
               </div>
               <p className="mt-1 text-xs leading-5 text-ink-soft">
-                打开手机豆瓣 App 扫一扫即自动提取账号 ID 并加密保存 Cookie，免去手动抓包；完成后可直接同步至 Emby 合集。
+                每位 Emby 成员拥有彼此隔离的专属「豆瓣想看」合集（客户端统一展示为「豆瓣想看」并置顶最左首位；未绑定成员展示带默认封面的空合集，公共合集全员可见）。请前往「豆瓣想看」页面为每位成员分别扫码或手动绑定，下方仅用于设置全局默认合集名称与回退参数。
               </p>
             </div>
           </div>
           <div className="flex shrink-0 flex-wrap gap-2">
-            <Button size="sm" variant="secondary" onClick={() => navigate("/douban-wish")}>
-              查看想看清单
+            <Button onClick={() => navigate("/douban-wish")}>前往按用户管理</Button>
+            <Button size="sm" variant="secondary" onClick={() => setDoubanQrOpen(true)}>
+              默认账号扫码
             </Button>
-            <Button onClick={() => setDoubanQrOpen(true)}>立即扫码登录</Button>
           </div>
         </div>
       )}

@@ -50,6 +50,39 @@ def normalize_douban_user_id(raw: str | None) -> str:
     return text
 
 
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_aka(raw: Any) -> list[str]:
+    """Normalize Douban 'aka' field safely without iterating strings character by character."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(v).strip() for v in raw if str(v or "").strip()]
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split("/") if p.strip()]
+        return parts or ([raw.strip()] if raw.strip() else [])
+    return []
+
+
+def _is_within_wish_ghost_tolerance(fetched_count: int, total: int) -> bool:
+    """Allow small Douban ghost/removed-item shortfall (<=5 items and <=5%) when end-of-list is reached."""
+    if total < 0:
+        return False
+    if total == 0:
+        return fetched_count == 0
+    if fetched_count >= total:
+        return True
+    if fetched_count <= 0:
+        return False
+    max_gap = min(5, max(1, int(total * 0.05)))
+    return (total - fetched_count) <= max_gap
+
+
 def _parse_douban_datetime(raw: str | None) -> datetime | None:
     text = str(raw or "").strip()
     if not text:
@@ -170,6 +203,8 @@ class DoubanClient:
                         break
                     raise RuntimeError("豆瓣热门榜单返回结构异常")
                 page = payload.get("items") or []
+                if not isinstance(page, list):
+                    break
                 for offset, raw in enumerate(page, start=1):
                     if not isinstance(raw, dict):
                         continue
@@ -179,21 +214,34 @@ class DoubanClient:
                         continue
                     subtitle = str(raw.get("card_subtitle") or "")
                     year_match = re.match(r"\s*((?:19|20)\d{2})\b", subtitle)
-                    rating = raw.get("rating") or {}
+                    raw_rating = raw.get("rating")
+                    if isinstance(raw_rating, dict):
+                        rating_val = raw_rating.get("value") or 0
+                    elif isinstance(raw_rating, (int, float)):
+                        rating_val = raw_rating
+                    else:
+                        rating_val = 0
+                    raw_pic = raw.get("pic")
+                    if isinstance(raw_pic, dict):
+                        poster_val = raw_pic.get("large") or raw_pic.get("normal")
+                    elif isinstance(raw_pic, str):
+                        poster_val = raw_pic.strip() or None
+                    else:
+                        poster_val = None
                     row = {
                         "douban_id": douban_id,
                         "media_type": output_media_type,
                         "title": title,
                         "year": int(year_match.group(1)) if year_match else None,
                         "rank": start + offset,
-                        "rating": rating.get("value") or 0,
-                        "poster": (raw.get("pic") or {}).get("large"),
+                        "rating": rating_val,
+                        "poster": poster_val,
                     }
                     if media_type == "show":
                         row["content_kind"] = "variety"
                     rows.append(row)
                 start += len(page)
-                total = int(payload.get("total") or start)
+                total = _safe_int(payload.get("total"), start) if payload.get("total") is not None else start
                 if not page or start >= total or (requested and start >= requested):
                     break
         return rows
@@ -307,7 +355,8 @@ class DoubanClient:
                         }
                     )
                 start += len(page)
-                total = min(int(payload.get("total") or start), requested)
+                raw_total = _safe_int(payload.get("total"), start) if payload.get("total") is not None else start
+                total = min(raw_total, requested)
                 if start >= total:
                     break
                 if start < requested and self.page_delay_seconds > 0:
@@ -419,7 +468,7 @@ class DoubanClient:
                     if len(rows) >= requested:
                         break
                 start += len(page)
-                total = int(payload.get("total") or start)
+                total = _safe_int(payload.get("total"), start) if payload.get("total") is not None else start
                 if start >= total or len(rows) >= requested:
                     break
                 if self.page_delay_seconds > 0:
@@ -442,8 +491,13 @@ class DoubanClient:
         ) as client:
             response = await client.get(f"/rexxar/api/v2/{endpoint}/{douban_id}")
             response.raise_for_status()
-            payload = response.json()
-        values = [payload.get("original_title"), *(payload.get("aka") or [])]
+            try:
+                payload = response.json()
+            except ValueError:
+                return []
+        if not isinstance(payload, dict):
+            return []
+        values = [payload.get("original_title"), *_normalize_aka(payload.get("aka"))]
         return list(
             dict.fromkeys(
                 str(value).strip() for value in values if str(value or "").strip()
@@ -496,7 +550,7 @@ class DoubanClient:
                         str(value).strip()
                         for value in [
                             payload.get("original_title"),
-                            *(payload.get("aka") or []),
+                            *_normalize_aka(payload.get("aka")),
                         ]
                         if str(value or "").strip()
                     )
@@ -537,6 +591,7 @@ class DoubanClient:
         start = 0
         total: int | None = None
         completed_naturally = False
+        incomplete_reason: str | None = None
 
         async with httpx.AsyncClient(
             base_url=self.BASE,
@@ -587,7 +642,8 @@ class DoubanClient:
                 # Rexxar returns {"code": ..., "msg": ...} on auth/privacy/rate-limit errors.
                 if payload.get("code") and "interests" not in payload:
                     msg = str(payload.get("localized_message") or payload.get("msg") or "接口拒绝访问")
-                    if int(payload.get("code") or 0) in {103, 106, 111, 112, 113, 129, 1000, 1001, 1002}:
+                    code_str = str(payload.get("code") or "").strip()
+                    if code_str in {"103", "106", "111", "112", "113", "129", "1000", "1001", "1002"}:
                         raise DoubanAuthError(f"豆瓣接口返回错误：{msg}")
                     raise RuntimeError(f"豆瓣接口返回错误：{msg}")
 
@@ -597,11 +653,21 @@ class DoubanClient:
                     except (TypeError, ValueError):
                         pass
 
+                has_interests_key = "interests" in payload
                 page = payload.get("interests") or []
                 if not isinstance(page, list):
                     raise RuntimeError("豆瓣 Rexxar 接口 interests 字段格式异常")
                 if not page:
-                    completed_naturally = True
+                    if total == 0 and start == 0 and has_interests_key:
+                        completed_naturally = True
+                    elif total is not None and start > 0 and _is_within_wish_ghost_tolerance(start, total):
+                        completed_naturally = True
+                    else:
+                        completed_naturally = False
+                        incomplete_reason = (
+                            f"豆瓣 Rexxar 分页提前返回空列表（已拉取 {start}，声明总数 {total}），"
+                            "为防止误移出已标记为不完整快照"
+                        )
                     break
 
                 for entry in page:
@@ -659,13 +725,21 @@ class DoubanClient:
                         completed_naturally = True
                         break
                 elif len(page) < page_count:
-                    completed_naturally = True
+                    completed_naturally = False
+                    incomplete_reason = "豆瓣 Rexxar 响应未返回总数字段，已跳过差集清理"
                     break
                 if start < requested and self.page_delay_seconds > 0:
                     await asyncio.sleep(self.page_delay_seconds)
 
-        is_complete = completed_naturally and (total is None or total <= requested or start >= total)
+        is_complete = (
+            completed_naturally
+            and total is not None
+            and total <= requested
+            and _is_within_wish_ghost_tolerance(start, total)
+        )
         warnings: list[str] = []
+        if incomplete_reason and not is_complete:
+            warnings.append(incomplete_reason)
         if total is not None and total > requested and not is_complete:
             warnings.append(
                 f"账号共有 {total} 部想看，本次已按上限拉取最新 {len(items)} 部（为防止误移出，已跳过差集清理）"
@@ -680,7 +754,11 @@ class DoubanClient:
         )
 
     @staticmethod
-    def _parse_web_wish_page(page_html: str) -> tuple[list[DoubanWishEntry], int | None, bool]:
+    def _parse_web_wish_page(
+        page_html: str,
+        *,
+        current_start: int = 0,
+    ) -> tuple[list[DoubanWishEntry], int | None, bool]:
         total: int | None = None
         total_match = _WEB_TOTAL_RE.search(page_html)
         if total_match:
@@ -688,7 +766,14 @@ class DoubanClient:
         has_next = bool(
             re.search(r'<span[^>]+class="[^"]*\bnext\b[^"]*"[^>]*>\s*<link[^>]*>?\s*<a\b', page_html, re.I | re.S)
             or re.search(r'<span[^>]+class="[^"]*\bnext\b[^"]*"[^>]*>.*?<a\s+href=', page_html, re.I | re.S)
+            or re.search(r'<link[^>]+rel=["\']next["\'][^>]*href=', page_html, re.I)
+            or re.search(r'<a[^>]+rel=["\']next["\'][^>]*href=', page_html, re.I)
         )
+        if not has_next:
+            for start_match in re.finditer(r'href=["\'][^"\']*[?&]start=(\d+)', page_html, re.I):
+                if int(start_match.group(1)) > current_start:
+                    has_next = True
+                    break
         blocks = re.split(r'<div\s+class="item(?:\s+[^"]*)?"', page_html)[1:]
         entries: list[DoubanWishEntry] = []
         for block in blocks:
@@ -769,6 +854,7 @@ class DoubanClient:
         start = 0
         total: int | None = None
         completed_naturally = False
+        incomplete_reason: str | None = None
 
         async with httpx.AsyncClient(
             base_url=self.WEB_MOVIE_BASE,
@@ -816,11 +902,22 @@ class DoubanClient:
                         )
                     raise DoubanAuthError("豆瓣网页端返回登录墙或异常请求验证，请更新豆瓣 Cookie")
 
-                page_entries, page_total, has_next = self._parse_web_wish_page(body)
+                page_entries, page_total, has_next = self._parse_web_wish_page(
+                    body, current_start=start
+                )
                 if page_total is not None:
                     total = page_total
                 if not page_entries:
-                    completed_naturally = True
+                    if total == 0 and start == 0:
+                        completed_naturally = True
+                    elif total is not None and start > 0 and _is_within_wish_ghost_tolerance(start, total):
+                        completed_naturally = True
+                    else:
+                        completed_naturally = False
+                        incomplete_reason = (
+                            f"豆瓣网页端未解析到条目（已拉取 {start}，声明总数 {total}），"
+                            "为防止误移出已跳过差集清理"
+                        )
                     break
                 for entry in page_entries:
                     if entry.douban_id in seen:
@@ -831,13 +928,27 @@ class DoubanClient:
                         break
                 start += len(page_entries)
                 if not has_next or (total is not None and start >= total):
-                    completed_naturally = True
+                    if total is not None and _is_within_wish_ghost_tolerance(start, total):
+                        completed_naturally = True
+                    else:
+                        completed_naturally = False
+                        incomplete_reason = (
+                            f"豆瓣网页端分页提前终止（已拉取 {start}，声明总数 {total}），"
+                            "为防止误移出已跳过差集清理"
+                        )
                     break
                 if len(items) < requested and self.page_delay_seconds > 0:
                     await asyncio.sleep(self.page_delay_seconds)
 
-        is_complete = completed_naturally and (total is None or total <= requested or len(items) >= total)
+        is_complete = (
+            completed_naturally
+            and total is not None
+            and total <= requested
+            and _is_within_wish_ghost_tolerance(start, total)
+        )
         warnings: list[str] = []
+        if incomplete_reason and not is_complete:
+            warnings.append(incomplete_reason)
         if total is not None and total > requested and not is_complete:
             warnings.append(
                 f"账号共有 {total} 部想看，本次已按上限拉取最新 {len(items)} 部（为防止误移出，已跳过差集清理）"

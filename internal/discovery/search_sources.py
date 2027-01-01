@@ -270,7 +270,11 @@ def _health_score(channel: SearchSourceChannel) -> int:
         return 0
     success_rate = channel.success_count / channel.fetch_count
     links_per_success = channel.quark_links_found / max(1, channel.success_count)
-    latency = channel.average_latency_ms or 20_000
+    latency = (
+        channel.average_latency_ms
+        if channel.average_latency_ms is not None
+        else 20_000
+    )
     availability = round(success_rate * 50)
     yield_score = min(35, round(links_per_success * 3))
     latency_score = (

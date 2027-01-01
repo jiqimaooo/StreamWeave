@@ -395,6 +395,12 @@ async def test_quark_share_guard_403_backoff_and_circuit_breaker(monkeypatch):
         with pytest.raises(share_guard.QuarkShareThrottled):
             async with share_guard.share_request():
                 pass
+        # An in-flight success during an active circuit breaker must NOT prematurely close it.
+        share_guard.record_share_success()
+        assert share_guard.is_share_circuit_open() is True
+        # Once the circuit deadline has elapsed, a real success closes and resets throttle state.
+        share_guard._state()["circuit_until"] = 0.0
+        share_guard._state()["cooldown_until"] = 0.0
         share_guard.record_share_success()
         assert share_guard.is_share_circuit_open() is False
     finally:

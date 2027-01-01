@@ -83,6 +83,8 @@ async def store_candidates(
     existing = {row.share_url: row for row in existing_rows}
     inserted = 0
     now = datetime.now(timezone.utc)
+    changed_entry_ids: list[str] = []
+    rebuilt_terms: list[SearchIndexTerm] = []
     for share_url, candidate in unique.items():
         has_excluded = candidate_has_excluded_content(candidate.title)
         is_noise = candidate_is_non_video_noise(candidate.title)
@@ -106,10 +108,8 @@ async def store_candidates(
                 status="available",
                 last_seen_at=now,
             )
+            row.terms = [SearchIndexTerm(term=term) for term in index_terms(candidate.title)]
             session.add(row)
-            await session.flush()
-            for term in index_terms(candidate.title):
-                session.add(SearchIndexTerm(term=term, entry_id=row.id))
             inserted += 1
             continue
         if excluded:
@@ -129,15 +129,21 @@ async def store_candidates(
         if row.normalized_text != normalized:
             row.normalized_text = normalized
             row.year = _year(candidate.title)
-            await session.execute(
-                delete(SearchIndexTerm).where(SearchIndexTerm.entry_id == row.id)
-            )
+            changed_entry_ids.append(row.id)
             for term in index_terms(candidate.title):
-                session.add(SearchIndexTerm(term=term, entry_id=row.id))
+                rebuilt_terms.append(SearchIndexTerm(term=term, entry_id=row.id))
         # Invalid entries are permanent local rejects.  A repeated channel
         # crawl must not silently resurrect them.
         if row.status != "invalid":
             row.status = "available"
+    if changed_entry_ids:
+        for idx in range(0, len(changed_entry_ids), 500):
+            chunk = changed_entry_ids[idx : idx + 500]
+            await session.execute(
+                delete(SearchIndexTerm).where(SearchIndexTerm.entry_id.in_(chunk))
+            )
+        if rebuilt_terms:
+            session.add_all(rebuilt_terms)
     await session.flush()
     return inserted
 
@@ -154,7 +160,6 @@ async def search_local_candidates(
     terms = index_terms(title, limit=16)
     if not target or not terms:
         return []
-    await invalidate_excluded_index_entries(session, title=title, allowed_aliases=(title,))
     minimum = max(1, int(len(terms) * 0.6))
     # Rank before the shortlist limit, including rows written with older scores.
     text = func.lower(SearchIndexEntry.raw_title)
@@ -247,6 +252,8 @@ async def search_local_candidates(
         return 0
 
     result = []
+    invalidated = False
+    now = datetime.now(timezone.utc)
     for row in sorted(
         rows,
         key=lambda value: (
@@ -258,6 +265,12 @@ async def search_local_candidates(
     ):
         # Drop multi-link digest spam walls where a single message attaches >=4 unrelated share links.
         if title_counts.get(row.raw_title or "", 0) >= 4:
+            continue
+        if candidate_has_excluded_content(row.raw_title, allowed_aliases=(title,)):
+            row.status = "invalid"
+            row.last_error = "候选上下文包含非正片内容关键词"
+            row.last_verified_at = now
+            invalidated = True
             continue
         if candidate_is_non_video_noise(row.raw_title, allowed_aliases=(title,)):
             continue
@@ -292,6 +305,8 @@ async def search_local_candidates(
         )
         if len(result) >= limit:
             break
+    if invalidated:
+        await session.flush()
     return result
 
 

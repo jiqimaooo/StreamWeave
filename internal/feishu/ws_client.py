@@ -148,6 +148,9 @@ class FeishuWSClient:
         self._last_pong_at: str | None = None
         self._last_pong_mono: float = 0.0
         self._bg_tasks: set[asyncio.Task] = set()
+        self._max_data_tasks = 64
+        self._max_bg_tasks = 64
+        self._bg_task_timeout_seconds = 60.0
 
     async def _publish_status(self, *, connected: bool, error: str | None = None) -> None:
         if self.redis is None:
@@ -242,17 +245,58 @@ class FeishuWSClient:
                         resp_obj["data"] = encoded
                 else:
                     # Send 200 ACK promptly to prevent Feishu retry storms while letting
-                    # the in-flight handler finish in the background without cancellation.
-                    self._bg_tasks.add(handler_task)
-                    def _finish_bg(task: asyncio.Task, _type: str = msg_type, _mid: str = msg_id) -> None:
-                        self._bg_tasks.discard(task)
-                        if task.cancelled():
-                            return
-                        exc = task.exception()
-                        if exc is not None:
-                            logger.warning("Feishu WS background handler failed type=%s msg_id=%s: %s", _type, _mid, exc)
-                    handler_task.add_done_callback(_finish_bg)
-                    logger.warning("Feishu WS event handler exceeded 2.5s ACK guard; continuing in background type=%s msg_id=%s", msg_type, msg_id)
+                    # the in-flight handler finish in the background with a bounded lifetime.
+                    if len(self._bg_tasks) >= self._max_bg_tasks:
+                        handler_task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await handler_task
+                        logger.warning(
+                            "Feishu WS background task cap reached (%d); cancelled slow handler type=%s msg_id=%s",
+                            self._max_bg_tasks,
+                            msg_type,
+                            msg_id,
+                        )
+                    else:
+                        async def _guard_bg(
+                            task: asyncio.Task,
+                            _type: str = msg_type,
+                            _mid: str = msg_id,
+                        ) -> None:
+                            try:
+                                await asyncio.wait_for(
+                                    task, timeout=self._bg_task_timeout_seconds
+                                )
+                            except asyncio.TimeoutError:
+                                task.cancel()
+                                with suppress(asyncio.CancelledError, Exception):
+                                    await task
+                                logger.warning(
+                                    "Feishu WS background handler timed out after %.0fs type=%s msg_id=%s",
+                                    self._bg_task_timeout_seconds,
+                                    _type,
+                                    _mid,
+                                )
+                            except asyncio.CancelledError:
+                                task.cancel()
+                                with suppress(asyncio.CancelledError, Exception):
+                                    await task
+                                raise
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Feishu WS background handler failed type=%s msg_id=%s: %s",
+                                    _type,
+                                    _mid,
+                                    exc,
+                                )
+
+                        bg_wrapper = asyncio.create_task(_guard_bg(handler_task))
+                        self._bg_tasks.add(bg_wrapper)
+                        bg_wrapper.add_done_callback(self._bg_tasks.discard)
+                        logger.warning(
+                            "Feishu WS event handler exceeded 2.5s ACK guard; continuing in background type=%s msg_id=%s",
+                            msg_type,
+                            msg_id,
+                        )
         except Exception as exc:  # noqa: BLE001
             logger.exception("Feishu WS data frame error type=%s msg_id=%s: %s", msg_type, msg_id, exc)
             resp_obj = {"code": 500}
@@ -308,10 +352,21 @@ class FeishuWSClient:
                     raw = recv_task.result()
                     if not isinstance(raw, (bytes, bytearray)):
                         continue
-                    frame = decode_frame(bytes(raw))
+                    try:
+                        frame = decode_frame(bytes(raw))
+                    except ValueError as exc:
+                        logger.warning("Dropped malformed Feishu WS frame (%d bytes): %s", len(raw), exc)
+                        continue
                     if frame.method == FRAME_TYPE_CONTROL:
                         await self._handle_control_frame(frame)
                     elif frame.method == FRAME_TYPE_DATA:
+                        if len(data_tasks) >= self._max_data_tasks:
+                            logger.warning(
+                                "Feishu WS concurrent data frame limit reached (%d); dropping frame seq=%s",
+                                self._max_data_tasks,
+                                frame.seq_id,
+                            )
+                            continue
                         task = asyncio.create_task(self._safe_handle_data(ws, frame))
                         data_tasks.add(task)
                         task.add_done_callback(data_tasks.discard)
@@ -326,6 +381,13 @@ class FeishuWSClient:
                     await stop_waiter
                 if data_tasks:
                     await asyncio.gather(*data_tasks, return_exceptions=True)
+                if stop_event.is_set() and self._bg_tasks:
+                    pending_bg = list(self._bg_tasks)
+                    _, still_running = await asyncio.wait(pending_bg, timeout=3.0)
+                    for bg in still_running:
+                        bg.cancel()
+                    if still_running:
+                        await asyncio.gather(*still_running, return_exceptions=True)
                 await self._publish_status(connected=False)
 
     async def _safe_handle_data(self, ws, frame: Frame) -> None:

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, suppress
 import hashlib
+import os
 import re
+import secrets
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +24,9 @@ from internal.catalog.snapshot import (
     export_catalog_snapshot,
     import_catalog_snapshot,
 )
+from internal.common.leases import LeaseUnavailable, RedisLease
 from internal.common.logging import get_logger
+from internal.common.redis import get_redis_client
 from internal.config.runtime import get_effective_settings
 from internal.db.base import get_session_factory
 from internal.emby.client import EmbyClient
@@ -34,8 +39,83 @@ router = APIRouter(prefix="/catalog/snapshots", tags=["catalog-snapshots"])
 
 SNAPSHOT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.swsnap\.gz$")
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB
+_SNAPSHOT_LEASE_KEY = "catalog:snapshot:op"
 _snapshot_op_lock = asyncio.Lock()
 _background_publish_tasks: set[asyncio.Task] = set()
+
+
+async def _make_snapshot_lease() -> RedisLease:
+    redis = await get_redis_client()
+    return RedisLease(redis, _SNAPSHOT_LEASE_KEY, ttl=300, allow_local=True)
+
+
+async def _is_snapshot_busy() -> bool:
+    if _snapshot_op_lock.locked():
+        return True
+    try:
+        lease = await _make_snapshot_lease()
+        return await lease.is_locked()
+    except LeaseUnavailable:
+        return False
+
+
+@asynccontextmanager
+async def _snapshot_op_guard():
+    if _snapshot_op_lock.locked():
+        raise HTTPException(status_code=409, detail="已有快照任务正在执行，请稍后再试")
+    async with _snapshot_op_lock:
+        lease = await _make_snapshot_lease()
+        try:
+            acquired = await lease.acquire()
+        except LeaseUnavailable:
+            # Fall back cleanly to the in-process lock if Redis is unreachable.
+            lease = None
+            acquired = True
+        if not acquired:
+            raise HTTPException(status_code=409, detail="已有快照任务正在执行，请稍后再试")
+        try:
+            if lease is not None:
+                async with lease.keepalive():
+                    yield
+            else:
+                yield
+        finally:
+            if lease is not None:
+                with suppress(LeaseUnavailable):
+                    await lease.release()
+
+
+def _scan_snapshots_dir(base: Path) -> list[dict]:
+    items = []
+    entries: list[tuple[float, Path, os.stat_result]] = []
+    for path in base.glob("*.swsnap.gz"):
+        if not SNAPSHOT_FILENAME_RE.fullmatch(path.name):
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if not path.is_file():
+            continue
+        entries.append((stat.st_mtime, path, stat))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for _, path, stat in entries:
+        scope = "curated" if "curated" in path.name else ("full" if "full" in path.name else "custom")
+        items.append(
+            {
+                "filename": path.name,
+                "scope": scope,
+                "size_bytes": stat.st_size,
+                "size_mb": round(stat.st_size / (1024 * 1024), 2),
+                "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            }
+        )
+    return items
+
+
+def _create_upload_temp_file(tmp_dir: Path):
+    fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=".swsnap.gz", dir=str(tmp_dir))
+    return open(fd, "wb"), Path(tmp_name)
 
 
 class ExportSnapshotRequest(BaseModel):
@@ -109,22 +189,8 @@ async def _publish_imported_catalog() -> None:
 async def list_snapshots(db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
     base = _snapshots_dir(settings.logs_path)
-    items = []
-    for path in sorted(base.glob("*.swsnap.gz"), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not path.is_file() or not SNAPSHOT_FILENAME_RE.fullmatch(path.name):
-            continue
-        stat = path.stat()
-        scope = "curated" if "curated" in path.name else ("full" if "full" in path.name else "custom")
-        items.append(
-            {
-                "filename": path.name,
-                "scope": scope,
-                "size_bytes": stat.st_size,
-                "size_mb": round(stat.st_size / (1024 * 1024), 2),
-                "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
-            }
-        )
-    return {"items": items, "busy": _snapshot_op_lock.locked()}
+    items = await asyncio.to_thread(_scan_snapshots_dir, base)
+    return {"items": items, "busy": await _is_snapshot_busy()}
 
 
 @router.post("/export")
@@ -133,31 +199,31 @@ async def export_snapshot(
     db: DbSession,
     admin: CurrentAdmin,
 ):
-    if _snapshot_op_lock.locked():
+    if await _is_snapshot_busy():
         raise HTTPException(status_code=409, detail="已有快照任务正在执行，请稍后再试")
     settings = await get_effective_settings(db)
-    base = _snapshots_dir(settings.logs_path)
+    _snapshots_dir(settings.logs_path)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    filename = f"streamweave-{payload.scope}-{stamp}.swsnap.gz"
+    filename = f"streamweave-{payload.scope}-{stamp}-{secrets.token_hex(3)}.swsnap.gz"
     output_path = _resolve_snapshot_file(settings.logs_path, filename)
 
-    async with _snapshot_op_lock:
-        secrets = await collect_environment_secrets(db)
+    async with _snapshot_op_guard():
+        env_secrets = await collect_environment_secrets(db)
         summary = await export_catalog_snapshot(
             db,
             output_path,
             scope=payload.scope,
             include_search_index=payload.include_search_index,
             include_credits=payload.include_credits,
-            forbidden_literals=secrets,
+            forbidden_literals=env_secrets,
         )
         audit = await asyncio.to_thread(
             audit_snapshot_archive,
             output_path,
-            forbidden_literals=secrets,
+            forbidden_literals=env_secrets,
         )
         if not audit.passed:
-            output_path.unlink(missing_ok=True)
+            await asyncio.to_thread(output_path.unlink, True)
             raise HTTPException(
                 status_code=500,
                 detail=f"导出快照未通过安全脱敏审计（命中 {len(audit.findings)} 项），已自动销毁文件",
@@ -215,9 +281,9 @@ async def download_snapshot(filename: str, db: DbSession, admin: CurrentAdmin):
 async def delete_snapshot(filename: str, db: DbSession, admin: CurrentAdmin):
     settings = await get_effective_settings(db)
     target = _resolve_snapshot_file(settings.logs_path, filename)
-    if not target.is_file():
+    if not await asyncio.to_thread(target.is_file):
         raise HTTPException(status_code=404, detail="快照文件不存在")
-    target.unlink()
+    await asyncio.to_thread(target.unlink)
     await record_audit_log(
         db,
         actor=admin.username,
@@ -238,7 +304,7 @@ async def import_snapshot(
     publish: bool = Form(default=True),
     publish_sync: bool = Form(default=False),
 ):
-    if _snapshot_op_lock.locked():
+    if await _is_snapshot_busy():
         raise HTTPException(status_code=409, detail="已有快照任务正在执行，请稍后再试")
     if file is None and not local_filename:
         raise HTTPException(status_code=400, detail="请上传 .swsnap.gz 快照文件或指定已有快照")
@@ -254,11 +320,10 @@ async def import_snapshot(
                 raise HTTPException(status_code=400, detail="仅支持导入 .swsnap.gz 格式的目录快照文件")
             source_name = raw_name
             tmp_dir = _snapshots_dir(settings.logs_path)
-            fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=".swsnap.gz", dir=str(tmp_dir))
-            temp_path = Path(tmp_name)
+            out_fh, temp_path = await asyncio.to_thread(_create_upload_temp_file, tmp_dir)
             total_written = 0
             first_bytes = b""
-            with open(fd, "wb") as out_fh:
+            try:
                 while True:
                     chunk = await file.read(1024 * 1024)
                     if not chunk:
@@ -270,17 +335,19 @@ async def import_snapshot(
                     total_written += len(chunk)
                     if total_written > MAX_UPLOAD_BYTES:
                         raise HTTPException(status_code=413, detail="快照文件超过 512 MB 限制")
-                    out_fh.write(chunk)
+                    await asyncio.to_thread(out_fh.write, chunk)
+            finally:
+                await asyncio.to_thread(out_fh.close)
             if total_written == 0:
                 raise HTTPException(status_code=400, detail="上传的快照文件为空")
             archive_path = temp_path
         else:
             archive_path = _resolve_snapshot_file(settings.logs_path, str(local_filename))
-            if not archive_path.is_file():
+            if not await asyncio.to_thread(archive_path.is_file):
                 raise HTTPException(status_code=404, detail="指定的本地快照文件不存在")
             source_name = archive_path.name
 
-        async with _snapshot_op_lock:
+        async with _snapshot_op_guard():
             try:
                 audit = await asyncio.to_thread(
                     audit_snapshot_archive,
@@ -353,4 +420,4 @@ async def import_snapshot(
         }
     finally:
         if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+            await asyncio.to_thread(temp_path.unlink, True)

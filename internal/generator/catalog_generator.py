@@ -33,6 +33,7 @@ from internal.common.paths import (
     season_folder,
 )
 from internal.config.settings import Settings, get_settings
+from internal.security.auth import create_scoped_play_token
 from internal.generator.publication import publication_lease, publication_io
 from internal.catalog.coordination import catalog_transaction
 from internal.db.models import (
@@ -189,7 +190,7 @@ class CatalogGenerator:
 
     def _play_url(self, media_file_id: str) -> str:
         base = self.settings.public_api_base.rstrip("/")
-        token = self.settings.play_token
+        token = create_scoped_play_token(media_file_id, play_token=self.settings.play_token)
         return f"{base}/api/v1/play/{media_file_id}?token={token}"
 
     def _write_strm(self, path: Path, media_file_id: str) -> bool:

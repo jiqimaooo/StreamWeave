@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import json
 from datetime import datetime, timezone
 from time import monotonic
+from typing import Any
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import select
@@ -14,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from adapters.quark.factory import get_quark_adapter
-from internal.common.logging import get_logger, redact_text
+from internal.common.logging import format_exception_safe, get_logger, redact_text
 from internal.config.settings import Settings, get_settings
 from internal.db.models import (
     CopyStatus,
@@ -42,6 +44,7 @@ class ResolveResult:
     mode: str = "redirect"
     upstream_headers: dict[str, str] | None = None
     prefix_bytes: int = 0
+    quark_file_id: str | None = None
 
 
 @dataclass
@@ -51,29 +54,35 @@ class _CachedPlaybackSession:
     expires_at: float
     prefix_bytes: int = 0
     copy_version: tuple[str, ...] = ()
+    quark_file_id: str | None = None
 
 
 def _copy_version(copy: PersonalCopy) -> tuple[str, ...]:
     return (copy.id, copy.quark_file_id, copy.source_id or "", copy.fingerprint or "")
 
 
-_RESOLVE_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+_RESOLVE_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, list[Any]]] = (
     WeakKeyDictionary()
 )
 
 
-def _resolve_lock(media_file_id: str) -> asyncio.Lock:
+@asynccontextmanager
+async def _resolve_lock(media_file_id: str):
+    """Per-key async lock with reference counting so locks with waiters are never evicted."""
     loop = asyncio.get_running_loop()
     bucket = _RESOLVE_LOCKS.setdefault(loop, {})
-    lock = bucket.get(media_file_id)
-    if lock is None:
-        if len(bucket) > 4096:
-            idle_keys = [k for k, v in bucket.items() if not v.locked()]
-            for k in idle_keys[:2048]:
-                bucket.pop(k, None)
-        lock = asyncio.Lock()
-        bucket[media_file_id] = lock
-    return lock
+    entry = bucket.get(media_file_id)
+    if entry is None:
+        entry = [asyncio.Lock(), 0]
+        bucket[media_file_id] = entry
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if entry[1] <= 0 and bucket.get(media_file_id) is entry:
+            bucket.pop(media_file_id, None)
 
 
 class PlaybackResolver:
@@ -95,17 +104,27 @@ class PlaybackResolver:
         self,
         media_file_id: str,
         *,
+        quark_file_id: str | None = None,
         reset_auth: bool = False,
     ) -> None:
-        if self.playback_cache is not None:
+        cached_entry = (
             self.playback_cache.pop(media_file_id, None)
+            if self.playback_cache is not None
+            else None
+        )
+        resolved_file_id = quark_file_id
+        if not resolved_file_id and cached_entry is not None:
+            if cached_entry.quark_file_id:
+                resolved_file_id = cached_entry.quark_file_id
+            elif len(cached_entry.copy_version) > 1 and cached_entry.copy_version[1]:
+                resolved_file_id = cached_entry.copy_version[1]
         invalidate_session = getattr(self.adapter, "invalidate_download_session", None)
         if callable(invalidate_session):
             try:
-                invalidate_session(media_file_id, reset_auth=reset_auth)
+                invalidate_session(resolved_file_id, reset_auth=reset_auth)
             except TypeError:
                 try:
-                    invalidate_session(media_file_id)
+                    invalidate_session(resolved_file_id)
                 except TypeError:
                     invalidate_session()
 
@@ -126,7 +145,12 @@ class PlaybackResolver:
             verify=verify_remote,
         )
         if copy is None or (expected_version is not None and _copy_version(copy) != expected_version):
-            self.invalidate_playback_cache(media_file_id)
+            stale_fid = (
+                expected_version[1]
+                if expected_version is not None and len(expected_version) > 1
+                else (copy.quark_file_id if copy is not None else None)
+            )
+            self.invalidate_playback_cache(media_file_id, quark_file_id=stale_fid)
             if self.redis is not None:
                 try:
                     await self.redis.delete(f"playurl:{media_file_id}")
@@ -136,7 +160,7 @@ class PlaybackResolver:
         if not verify_remote:
             media_file = await self.session.get(MediaFile, media_file_id)
             if media_file is None or media_file.status == ItemStatus.invalid:
-                self.invalidate_playback_cache(media_file_id)
+                self.invalidate_playback_cache(media_file_id, quark_file_id=copy.quark_file_id)
                 return None
         copy.last_played_at = datetime.now(timezone.utc)
         await self.session.flush()
@@ -174,6 +198,8 @@ class PlaybackResolver:
             mode="proxy",
             upstream_headers=dict(cached.headers),
             prefix_bytes=cached_prefix_bytes,
+            quark_file_id=cached.quark_file_id
+            or (cached.copy_version[1] if len(cached.copy_version) > 1 else None),
         )
 
     async def resolve(
@@ -182,7 +208,7 @@ class PlaybackResolver:
         token: str | None,
         client_ip: str | None = None,
     ) -> ResolveResult:
-        if not verify_play_token(token):
+        if not verify_play_token(token, media_file_id=media_file_id):
             return ResolveResult(status_code=401, detail="Invalid play token")
 
         fast_hit = await self._lookup_cached_proxy(media_file_id)
@@ -263,10 +289,13 @@ class PlaybackResolver:
         prefix_bytes = max(0, int(getattr(copy, "_streamweave_prefix_bytes", 0) or 0))
         effective_mode = "proxy" if prefix_bytes else self.settings.playback_mode
 
+        play = None
+        last_exc: Exception | None = None
         try:
             await self.session.commit()
             play = await self.adapter.get_playback_url(None, copy.quark_file_id)
         except Exception as exc:  # noqa: BLE001
+            last_exc = exc
             if isinstance(exc, FileNotFoundError) or is_permanent_source_error(exc):
                 copy.status = CopyStatus.missing
                 await self.session.flush()
@@ -291,20 +320,20 @@ class PlaybackResolver:
                         )
                         job_id = retry_job.id if retry_job else job_id
                     except Exception as retry_exc:  # noqa: BLE001
-                        exc = retry_exc
+                        last_exc = retry_exc
                 else:
-                    exc = RuntimeError(retry_error or str(exc))
-            if "play" in locals():
-                pass
-            else:
-                logger.exception(
-                    "get_playback_url failed media_file_id=%s quark_file_id=%s reason=%s",
-                    media_file_id,
-                    copy.quark_file_id,
-                    redact_text(str(exc)),
-                )
-                await self._log(media_file_id, job_id, PlaybackStatus.failed, client_ip, str(exc))
-                return ResolveResult(status_code=502, detail="Failed to get playback URL")
+                    last_exc = RuntimeError(retry_error or str(exc))
+
+        if play is None:
+            safe_reason = format_exception_safe(last_exc) if last_exc is not None else "unknown"
+            logger.error(
+                "get_playback_url failed media_file_id=%s quark_file_id=%s reason=%s",
+                media_file_id,
+                copy.quark_file_id,
+                safe_reason,
+            )
+            await self._log(media_file_id, job_id, PlaybackStatus.failed, client_ip, safe_reason)
+            return ResolveResult(status_code=502, detail="Failed to get playback URL")
 
         copy.last_played_at = datetime.now(timezone.utc)
         await self.session.flush()
@@ -331,6 +360,7 @@ class PlaybackResolver:
                 expires_at=monotonic() + cache_ttl,
                 prefix_bytes=prefix_bytes,
                 copy_version=_copy_version(copy),
+                quark_file_id=copy.quark_file_id,
             )
 
         await self._log(media_file_id, job_id, PlaybackStatus.redirect, client_ip, "ok")
@@ -346,6 +376,7 @@ class PlaybackResolver:
             mode=effective_mode,
             upstream_headers=play.headers,
             prefix_bytes=prefix_bytes,
+            quark_file_id=copy.quark_file_id,
         )
 
     async def _log(
