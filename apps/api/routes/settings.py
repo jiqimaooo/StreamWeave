@@ -12,10 +12,14 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from adapters.quark.direct import DirectQuarkAdapter
+from adapters.quark.factory import reset_quark_adapter
 from adapters.quark.qr_login import QUARK_QR_TTL_SECONDS, quark_qr_manager
 from internal.discovery.douban_qr import DOUBAN_QR_TTL_SECONDS, douban_qr_manager
 from apps.api.deps import CurrentAdmin, DbSession
-from apps.api.routes.dashboard import invalidate_service_probe_cache
+from apps.api.routes.dashboard import (
+    invalidate_quark_storage_cache,
+    invalidate_service_probe_cache,
+)
 from internal.common.logging import redact_text
 from internal.config.runtime import EDITABLE_KEYS, SECRET_KEYS, get_effective_settings
 from internal.db.models import (
@@ -465,6 +469,8 @@ async def poll_quark_qr_login(
         )
         await db.flush()
         invalidate_service_probe_cache()
+        invalidate_quark_storage_cache()
+        reset_quark_adapter()
         member_type: str | None = None
         is_vip: bool | None = None
         free_bytes: int | None = None
@@ -499,6 +505,67 @@ async def poll_quark_qr_login(
         "message": poll.message,
         "nickname": poll.nickname,
         "configured": False,
+    }
+
+
+@router.post("/quark/logout")
+async def logout_quark_account(
+    response: Response,
+    db: DbSession,
+    admin: CurrentAdmin,
+):
+    """Best-effort revoke the Quark web session and clear local encrypted credentials."""
+    response.headers["Cache-Control"] = "no-store, private"
+    eff = await get_effective_settings(db)
+    had_cookie = bool(eff.quark_cookie)
+    remote_revoked = False
+
+    if had_cookie and eff.quark_adapter_mode == "direct":
+        adapter = DirectQuarkAdapter(eff)
+        try:
+            remote_revoked = await adapter.logout_session()
+        except Exception:  # noqa: BLE001
+            remote_revoked = False
+        finally:
+            await adapter.aclose()
+
+    # Persist an explicit empty override so any fallback QUARK_COOKIE in .env is also masked.
+    row = await db.get(SystemSetting, "quark_cookie")
+    if row is None:
+        row = SystemSetting(key="quark_cookie", is_secret=True, value="")
+        db.add(row)
+    else:
+        row.is_secret = True
+        row.value = ""
+
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="quark.logout",
+        detail={"had_cookie": had_cookie, "remote_revoked": remote_revoked},
+    )
+    await add_event(
+        db,
+        level="info",
+        module="settings",
+        event_type="quark.logout",
+        message="已退出夸克网盘账号并清除本机保存的登录凭据",
+        detail={"remote_revoked": remote_revoked},
+    )
+    await db.flush()
+    invalidate_service_probe_cache()
+    invalidate_quark_storage_cache()
+    reset_quark_adapter()
+
+    return {
+        "ok": True,
+        "configured": False,
+        "remote_revoked": remote_revoked,
+        "message": (
+            "已退出夸克登录并清除本机凭据（已同步请求注销夸克网页会话；未删除网盘内任何文件）。"
+            if remote_revoked
+            else "已清除本机保存的夸克登录凭据（未删除网盘内任何文件；如需确认云端会话下线，可在手机夸克 App「登录设备管理」核对）。"
+        ),
     }
 
 
@@ -713,6 +780,8 @@ async def poll_douban_qr_login(
         )
         await db.flush()
         invalidate_service_probe_cache()
+        invalidate_quark_storage_cache()
+        reset_quark_adapter()
         return {
             "status": "confirmed",
             "message": poll.message,

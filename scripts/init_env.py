@@ -16,9 +16,10 @@ def create_env(output: Path) -> None:
     values = {
         name: secrets.token_urlsafe(32)
         for name in (
-            "SECRET_KEY", "ENCRYPTION_KEY", "ADMIN_PASSWORD", "PLAY_TOKEN", "POSTGRES_PASSWORD"
+            "SECRET_KEY", "ENCRYPTION_KEY", "PLAY_TOKEN", "POSTGRES_PASSWORD"
         )
     }
+    values["ADMIN_PASSWORD"] = "admin"
     password = values["POSTGRES_PASSWORD"]
     address = f"streamweave:{password}@localhost:5432/streamweave"
     values["DATABASE_URL"] = f"postgresql+asyncpg://{address}"

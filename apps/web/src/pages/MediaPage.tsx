@@ -14,6 +14,8 @@ import {
   Segmented,
 } from "../components/ui";
 import { ChevronDownIcon, DatabaseIcon, FilmIcon, RefreshIcon, SearchIcon } from "../components/icons";
+import { EmptyLibraryNotice, resolveEmptyLibraryStage } from "../components/EmptyLibraryBanner";
+import type { GlobalSummary } from "../components/Layout";
 import PlaybackDiagnosis from "../components/PlaybackDiagnosis";
 import { PosterCard } from "../components/PosterCard";
 import { useToast } from "../components/Toast";
@@ -158,6 +160,12 @@ export default function MediaPage({ embedded = false }: { embedded?: boolean } =
   const client = useQueryClient();
   const toast = useToast();
   const locationSearch = useLocationSearch();
+
+  const globalSummary = useQuery<GlobalSummary>({
+    queryKey: ["global-summary"],
+    queryFn: () => api<GlobalSummary>("/api/v1/dashboard/summary"),
+    staleTime: 4000,
+  });
 
   const initialParams = new URLSearchParams(window.location.search);
   const [query, setQuery] = useState(() => initialParams.get("query") || "");
@@ -890,6 +898,12 @@ export default function MediaPage({ embedded = false }: { embedded?: boolean } =
               </div>
             </div>
           </>
+        ) : !search.trim() &&
+          status === "all" &&
+          mediaType === "all" &&
+          healthFilter === "all" &&
+          resolveEmptyLibraryStage(globalSummary.data) !== "none" ? (
+          <EmptyLibraryNotice summary={globalSummary.data} context="media" />
         ) : (
           <EmptyState
             icon={<FilmIcon className="size-5" />}

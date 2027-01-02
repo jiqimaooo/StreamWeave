@@ -31,6 +31,7 @@
 - [Architecture](#architecture)
 - [Library Layout](#library-layout)
 - [Quick Start](#quick-start)
+- [Uninstalling & Signing Out of Quark](#uninstalling--signing-out-of-quark)
 - [Configuration](#configuration)
 - [Scheduled Jobs & Utilities](#scheduled-jobs--utilities)
 - [Project Structure & Development](#project-structure--development)
@@ -170,14 +171,10 @@ data/media-library/
 The installer supports **single-command self-bootstrapping without `git`**: it automatically creates the `StreamWeave` directory and fetches the source code (falling back to archive download if `git` is not installed), detects or offers to install Docker/Compose, detects your host LAN IP, generates a secure `.env`, checks whether `/dev/dri` exists before enabling hardware transcoding (safe on headless VPS/Mac/ARM hosts), and lets you opt in or out of bundled **Emby** and the **Emby deduplication proxy**:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
+(curl -fsSL https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh 2>/dev/null || wget -qO- https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh) | bash
 ```
 
-> If `curl` is not available, use `wget`:
-> ```bash
-> wget -qO- https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
-> ```
-> Set `STREAMWEAVE_DIR=/custom/path` to choose a custom target directory, or clone with `git` if already installed:
+> Automatically uses `curl` when available and falls back to `wget` on fresh Ubuntu systems where `curl` is not pre-installed. Set `STREAMWEAVE_DIR=/custom/path` to choose a custom target directory, or clone with `git` if already installed:
 > ```bash
 > git clone https://github.com/jiqimaooo/StreamWeave.git
 > cd StreamWeave
@@ -237,11 +234,52 @@ docker compose up -d --build
 
 ### 4. Initial Setup
 1. When using the one-click installer in `direct` mode, you can scan the terminal QR code with the Quark App right after startup to import a pre-built sanitized catalog seed bundle (or defer/skip to scrape from scratch).
-2. Sign in at `http://<SERVER_IP>:3001` with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`, and follow the onboarding wizard to finish Quark QR login, optional seed bootstrap, TMDB credentials, Emby URL (`http://emby:8096` for bundled mode), and Emby API Key.
+2. Sign in at `http://<SERVER_IP>:3001` with default username `admin` and password `admin` (change it in **Settings** after first login), and follow the onboarding wizard to finish Quark QR login, optional seed bootstrap, TMDB credentials, Emby URL (`http://emby:8096` for bundled mode), and Emby API Key.
 3. Open **Search Sources** to sync or import your authorized search channels.
 4. Trigger **Trending Sync** and **Catalog Supplement** from the **Dashboard**; StreamWeave will discover titles, verify high-quality sources, publish STRM/NFO directories, and create/refresh Emby libraries automatically.
 
 See [docs/deployment.md](docs/deployment.md) for production hardening, HTTPS reverse proxies, and upgrade/rollback procedures.
+
+---
+
+## Uninstalling & Signing Out of Quark
+
+### 1. Sign Out or Switch Quark Account (Without Uninstalling)
+- **Web Console**: Open **Settings → Quark Drive** (or the Seed Bootstrap card on the Dashboard) and click **Sign Out** (`退出登录`). StreamWeave clears the local encrypted Quark cookie and sends a best-effort logout request to revoke the web session.
+- **CLI**: Run `docker exec sw-api python -m scripts.seed_bootstrap_cli logout-quark` from your project directory.
+- To verify session revocation on Quark's side, check **Settings → Account & Security → Logged-in Devices** in the Quark mobile app.
+
+### 2. One-Click Uninstaller (Recommended)
+Run the uninstaller inside your installation directory (default `./StreamWeave`). It **automatically signs out of Quark and wipes local Quark cookies** before stopping and removing containers/networks:
+
+```bash
+cd StreamWeave
+
+# Interactive uninstall (stops/removes containers & networks; keeps .env and data/ by default)
+./scripts/uninstall.sh
+
+# Full local purge (also removes locally built images, .env, and data/ after confirmation)
+./scripts/uninstall.sh --purge
+```
+
+### 3. Manual Uninstall
+```bash
+cd StreamWeave
+
+# 1) Sign out of Quark and wipe local credentials before stopping containers
+docker exec sw-api python -m scripts.seed_bootstrap_cli logout-quark || true
+
+# 2) Stop and remove all containers and networks (including bundled Emby & dedup proxy)
+COMPOSE_PROFILES=bundled-emby docker compose \
+  -f docker-compose.yml -f docker-compose.emby-proxy.yml -f docker-compose.hwaccel.yml \
+  down --remove-orphans
+
+# 3) Optionally remove local config, data, and project directory (irreversible)
+cd ..
+rm -rf StreamWeave
+```
+
+> **Cloud Data Safety**: Uninstalling StreamWeave or signing out of Quark **never deletes** any files or cache folders stored in your personal Quark Drive.
 
 ---
 

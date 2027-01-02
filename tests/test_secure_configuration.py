@@ -49,7 +49,7 @@ def test_environment_defaults_to_production(clean_settings_environment):
 @pytest.mark.parametrize("environment", ["development", "test"])
 def test_development_defaults_require_explicit_environment(clean_settings_environment, environment):
     settings = Settings(_env_file=None, app_env=environment)
-    assert settings.admin_password == "admin123"
+    assert settings.admin_password == "admin"
 
 
 @pytest.mark.parametrize(
@@ -61,7 +61,7 @@ def test_development_defaults_require_explicit_environment(clean_settings_enviro
         ("encryption_key", Settings.model_fields["encryption_key"].default),
         ("play_token", "CLIENT_TOKEN_CHANGE_ME"),
         ("play_token", "short-play-value"),
-        ("admin_password", "admin123"),
+        ("admin_password", ""),
         ("admin_password", "replace-me-before-deployment"),
         ("database_url", "postgresql+asyncpg://streamweave:streamweave@postgres/db"),
         ("database_url", "postgresql+asyncpg://user:%73treamweave@postgres/db"),
@@ -82,7 +82,7 @@ def test_valid_configuration_derives_sync_url_and_disables_debug(clean_settings_
         assert getattr(settings, field) not in repr(settings)
 
 
-@pytest.mark.parametrize("invalid", [{"admin_password": "too-short"}, {"api_port": "invalid-port"}])
+@pytest.mark.parametrize("invalid", [{"admin_password": "replace-me-secret"}, {"api_port": "invalid-port"}])
 def test_validation_errors_never_include_input_secrets(clean_settings_environment, invalid):
     secret = "synthetic-cookie-secret-must-never-appear"
     with pytest.raises(ValidationError) as captured:
@@ -91,7 +91,7 @@ def test_validation_errors_never_include_input_secrets(clean_settings_environmen
     for rendered in (str(error), repr(error), error.json(), repr(error.errors())):
         assert secret not in rendered
         assert "synthetic-signing-value" not in rendered
-        assert "too-short" not in rendered
+        assert "replace-me-secret" not in rendered
         assert "invalid-port" not in rendered
 
 
@@ -100,13 +100,15 @@ def test_init_env_produces_valid_private_unique_configuration(clean_settings_env
     create_env(output)
     values = dotenv_values(output)
     secrets = [values[name] for name in (
-        "SECRET_KEY", "ENCRYPTION_KEY", "ADMIN_PASSWORD", "PLAY_TOKEN", "POSTGRES_PASSWORD"
+        "SECRET_KEY", "ENCRYPTION_KEY", "PLAY_TOKEN", "POSTGRES_PASSWORD"
     )]
     assert all(value and len(value) >= 32 for value in secrets)
     assert len(set(secrets)) == len(secrets)
+    assert values["ADMIN_PASSWORD"] == "admin"
     assert stat.S_IMODE(output.stat().st_mode) == 0o600
     settings = Settings(_env_file=output)
     assert settings.app_env == "production"
+    assert settings.admin_password == "admin"
     assert values["POSTGRES_PASSWORD"] in settings.database_url
     assert values["POSTGRES_PASSWORD"] in settings.database_url_sync
 
@@ -137,7 +139,7 @@ def test_init_env_cli_prints_no_secrets(tmp_path):
     command = [sys.executable, str(PROJECT_ROOT / "scripts/init_env.py"), "--output", str(output)]
     result = subprocess.run(command, capture_output=True, text=True, check=True)
     for key, value in dotenv_values(output).items():
-        if key in {"SECRET_KEY", "ENCRYPTION_KEY", "ADMIN_PASSWORD", "PLAY_TOKEN", "POSTGRES_PASSWORD"}:
+        if key in {"SECRET_KEY", "ENCRYPTION_KEY", "PLAY_TOKEN", "POSTGRES_PASSWORD"}:
             assert value not in result.stdout + result.stderr
     repeated = subprocess.run(command, capture_output=True, text=True)
     assert repeated.returncode == 1

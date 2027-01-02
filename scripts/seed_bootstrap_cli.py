@@ -436,6 +436,50 @@ async def _cmd_download(args: argparse.Namespace) -> int:
     )
 
 
+async def _cmd_logout_quark() -> int:
+    from adapters.quark.direct import DirectQuarkAdapter
+    from adapters.quark.factory import reset_quark_adapter
+
+    await init_db()
+    factory = get_session_factory()
+    async with factory() as db:
+        eff = await get_effective_settings(db)
+        had_cookie = bool(eff.quark_cookie)
+        remote_revoked = False
+        if had_cookie and eff.quark_adapter_mode == "direct":
+            adapter = DirectQuarkAdapter(eff)
+            try:
+                remote_revoked = await adapter.logout_session()
+            except Exception:  # noqa: BLE001
+                remote_revoked = False
+            finally:
+                await adapter.aclose()
+
+        row = await db.get(SystemSetting, "quark_cookie")
+        if row is None:
+            row = SystemSetting(key="quark_cookie", is_secret=True, value="")
+            db.add(row)
+        else:
+            row.is_secret = True
+            row.value = ""
+        await add_event(
+            db,
+            level="info",
+            module="settings",
+            event_type="quark.logout",
+            message="通过命令行退出夸克网盘账号并清除本机凭据",
+            detail={"remote_revoked": remote_revoked, "channel": "cli"},
+        )
+        await db.commit()
+    reset_quark_adapter()
+    if had_cookie:
+        status_note = "已同步请求注销网页会话" if remote_revoked else "本机凭据已清空"
+        print(f"[成功] 已退出夸克账号并清除本机保存的登录凭据（{status_note}，未删除夸克网盘任何文件）。")
+    else:
+        print("[提示] 当前实例未保存夸克登录凭据，无需退出。")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="StreamWeave Quark seed bundle bootstrap CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -453,12 +497,16 @@ def main() -> None:
     p_dl.add_argument("--share-url", default=None)
     p_dl.add_argument("--share-password", default=None)
 
+    sub.add_parser("logout-quark", help="Revoke Quark web session (best-effort) and clear local credentials")
+
     args = parser.parse_args()
     try:
         if args.command == "interactive":
             code = asyncio.run(_cmd_interactive(args))
         elif args.command == "status":
             code = asyncio.run(_cmd_status(args))
+        elif args.command == "logout-quark":
+            code = asyncio.run(_cmd_logout_quark())
         else:
             code = asyncio.run(_cmd_download(args))
     except KeyboardInterrupt:

@@ -1218,3 +1218,38 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
             json={"action_type": 2, "filelist": [file_id], "exclude_fids": []},
         )
         self._download_cache.pop(file_id, None)
+
+    async def logout_session(self) -> bool:
+        """Best-effort revoke the current Quark web session and clear in-memory cookies.
+
+        Always clears local in-memory cookies/caches even if remote logout endpoints
+        are unreachable or change behavior. Never touches any files in Quark Drive.
+        """
+        cookie_header = self._current_cookie_header()
+        revoked = False
+        if cookie_header:
+            headers = {
+                "User-Agent": _USER_AGENT,
+                "Referer": "https://pan.quark.cn/",
+                "Origin": "https://pan.quark.cn",
+                "Cookie": cookie_header,
+            }
+            endpoints = (
+                ("GET", "https://uop.quark.cn/cas/logout", {"client_id": "532", "v": "1.2"}),
+                ("POST", "https://pan.quark.cn/account/logout", None),
+            )
+            try:
+                async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                    for method, url, params in endpoints:
+                        try:
+                            resp = await client.request(method, url, params=params, headers=headers)
+                            if 200 <= resp.status_code < 400:
+                                revoked = True
+                        except Exception:  # noqa: BLE001
+                            continue
+            except Exception:  # noqa: BLE001
+                pass
+        self._cookie_jar.clear()
+        self._download_cache.clear()
+        self._tasks.clear()
+        return revoked

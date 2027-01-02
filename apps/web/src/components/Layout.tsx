@@ -6,6 +6,7 @@ import { Link, navigate, usePathname } from "../lib/router";
 import { useTheme, type ThemeMode } from "../lib/theme";
 import { ChangePasswordModal } from "./ChangePasswordModal";
 import { CommandPalette } from "./CommandPalette";
+import { GlobalEmptyLibraryBanner } from "./EmptyLibraryBanner";
 import { Badge, IconButton, Segmented, StatusDot } from "./ui";
 import LogsDrawer from "./LogsDrawer";
 import {
@@ -49,6 +50,15 @@ export type GlobalSummary = {
   }>;
   worker: { ok: boolean; message: string; age_seconds: number | null };
   quark_adapter_mode: string;
+  media_items_count?: number;
+  seed_bootstrap?: {
+    decision: string;
+    cold_start_hold: boolean;
+    busy: boolean;
+    phase: string;
+    metadata_imported: boolean;
+    artwork_imported: boolean;
+  };
 };
 
 type MeResponse = {
@@ -374,6 +384,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </header>
 
         <main className="mx-auto w-full max-w-shell px-4 pb-[calc(6.75rem+env(safe-area-inset-bottom))] pt-5 sm:px-6 sm:pt-7 lg:px-8 lg:pb-16 lg:pt-8">
+          <GlobalEmptyLibraryBanner summary={summary} />
           {children}
         </main>
       </div>

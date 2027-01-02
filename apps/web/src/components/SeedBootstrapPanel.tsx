@@ -2,13 +2,14 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { formatBytes, formatShortTime } from "../lib/format";
-import { Alert, Badge, Button, Card, fieldClass, Progress, Switch } from "./ui";
+import { Alert, Badge, Button, Card, ConfirmModal, fieldClass, Progress, Switch } from "./ui";
 import {
   BoltIcon,
   CheckCircleIcon,
   ClockIcon,
   CloudIcon,
   DownloadIcon,
+  LogoutIcon,
   RefreshIcon,
   StopIcon,
 } from "./icons";
@@ -149,6 +150,7 @@ export function SeedBootstrapPanel({
   const toast = useToast();
 
   const [qrOpen, setQrOpen] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
   const [editingSource, setEditingSource] = useState(false);
   const [shareUrlInput, setShareUrlInput] = useState("");
   const [sharePwdInput, setSharePwdInput] = useState("");
@@ -280,6 +282,27 @@ export function SeedBootstrapPanel({
     onError: (err: Error) => toast.error("更新引导状态失败", err.message),
   });
 
+  const logoutMut = useMutation({
+    mutationFn: () =>
+      api<{ ok: boolean; message: string }>("/api/v1/settings/quark/logout", {
+        method: "POST",
+      }),
+    onSuccess: async (res) => {
+      setConfirmLogout(false);
+      setInspection(null);
+      setAutoInspectedKey("");
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["seed-bootstrap-status"] }),
+        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: ["dashboard-onboarding"] }),
+        client.invalidateQueries({ queryKey: ["global-summary"] }),
+        client.invalidateQueries({ queryKey: ["quark-storage"] }),
+      ]);
+      toast.success("已退出夸克网盘账号", res.message);
+    },
+    onError: (err: Error) => toast.error("退出夸克账号失败", err.message),
+  });
+
   if (statusQuery.isLoading || !status) {
     return null;
   }
@@ -328,6 +351,17 @@ export function SeedBootstrapPanel({
               onClick={() => setQrOpen(true)}
             >
               {quark?.configured ? "重新扫码 / 切换账号" : "夸克 App 扫码登录"}
+            </Button>
+          )}
+          {!isMock && quark?.configured && !isDownloading && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setConfirmLogout(true)}
+            >
+              <LogoutIcon className="size-3.5" />
+              退出账号
             </Button>
           )}
           <Button
@@ -795,6 +829,19 @@ export function SeedBootstrapPanel({
             setAutoInspectedKey("");
           }}
         />
+      )}
+      {confirmLogout && (
+        <ConfirmModal
+          title="确认退出当前夸克网盘账号？"
+          confirmLabel="确认退出并清除凭据"
+          tone="danger"
+          pending={logoutMut.isPending}
+          error={(logoutMut.error as Error | null)?.message}
+          onClose={() => setConfirmLogout(false)}
+          onConfirm={() => logoutMut.mutate()}
+        >
+          将立即清除本机已保存的夸克登录 Cookie 并尝试注销网页会话，不会删除夸克网盘中的任何文件。
+        </ConfirmModal>
       )}
     </div>
   );

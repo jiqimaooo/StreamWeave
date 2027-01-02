@@ -550,10 +550,18 @@ async def test_seed_bootstrap_api_and_qr_poll_membership(client, auth_headers):
     assert body["cold_start_hold"] is True
     assert body["show_onboarding_panel"] is True
 
-    # Onboarding endpoint exposes seed_bootstrap summary
+    # Onboarding & global summary endpoints expose seed_bootstrap summary
     ob = await client.get("/api/v1/dashboard/onboarding", headers=auth_headers)
     assert ob.status_code == 200
     assert ob.json()["seed_bootstrap"]["cold_start_hold"] is True
+
+    gs = await client.get("/api/v1/dashboard/summary", headers=auth_headers)
+    assert gs.status_code == 200
+    gs_body = gs.json()
+    assert gs_body["media_items_count"] == 0
+    assert gs_body["seed_bootstrap"]["decision"] == "pending"
+    assert gs_body["seed_bootstrap"]["cold_start_hold"] is True
+    assert gs_body["seed_bootstrap"]["busy"] is False
 
     # Save valid & reject invalid share URL
     bad = await client.put(
@@ -607,6 +615,22 @@ async def test_seed_bootstrap_api_and_qr_poll_membership(client, auth_headers):
     assert "member_type" in qr_body
     assert "is_vip" in qr_body
     assert "free_bytes" in qr_body
+
+    # Explicit Quark logout revokes web session (best-effort) and clears local credentials
+    with patch(
+        "adapters.quark.direct.DirectQuarkAdapter.logout_session",
+        new=AsyncMock(return_value=True),
+    ) as mock_logout:
+        lo_res = await client.post("/api/v1/settings/quark/logout", headers=auth_headers)
+    assert lo_res.status_code == 200
+    lo_body = lo_res.json()
+    assert lo_body["ok"] is True
+    assert lo_body["configured"] is False
+    assert mock_logout.await_count <= 1  # invoked when adapter_mode == direct
+
+    st_after = await client.get("/api/v1/settings", headers=auth_headers)
+    assert st_after.status_code == 200
+    assert st_after.json()["groups"]["quark"]["quark_cookie"]["configured"] is False
 
 
 @pytest.mark.asyncio

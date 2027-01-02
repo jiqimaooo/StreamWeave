@@ -164,7 +164,11 @@ export function OnboardingWizard({ forceHighlightQuark = false }: { forceHighlig
       </div>
 
       <div className="px-4 py-3 sm:px-5">
-        {showSeedPanel && <SeedBootstrapPanel variant="wizard" />}
+        {showSeedPanel && (
+          <div id="seed-bootstrap-section" className="scroll-mt-24">
+            <SeedBootstrapPanel variant="wizard" />
+          </div>
+        )}
         <Progress
           label="开箱配置进度"
           completed={data.completed}

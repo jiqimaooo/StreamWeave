@@ -366,11 +366,32 @@ prompt_value() {
   local default="$2"
   local answer=""
   if [[ -t 0 ]]; then
-    read -r -p "$question [$default]: " answer || true
+    read -r -p "$question [默认: $default]: " answer || true
   elif has_tty; then
-    read -r -p "$question [$default]: " answer </dev/tty || true
+    read -r -p "$question [默认: $default]: " answer </dev/tty || true
   fi
   echo "${answer:-$default}"
+}
+
+normalize_api_base() {
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ -z "$raw" ]]; then
+    echo ""
+    return
+  fi
+  if [[ "$raw" != http://* && "$raw" != https://* ]]; then
+    if [[ "$raw" == *:* ]]; then
+      raw="http://${raw}"
+    else
+      raw="http://${raw}:8080"
+    fi
+  fi
+  while [[ "$raw" == */ ]]; do
+    raw="${raw%/}"
+  done
+  echo "$raw"
 }
 
 prompt_optional() {
@@ -544,14 +565,13 @@ bootstrap_env() {
   else
     info "正在从 .env.example 生成安全随机配置..."
     cp "$EXAMPLE_FILE" "$ENV_FILE"
-    local pg_pass admin_pass openlist_pass webdav_pass
+    local pg_pass openlist_pass webdav_pass
     pg_pass="$(rand_hex 16)"
-    admin_pass="$(rand_hex 12)"
     openlist_pass="$(rand_hex 12)"
     webdav_pass="$(rand_hex 12)"
     upsert_env SECRET_KEY "$(rand_hex 32)"
     upsert_env ENCRYPTION_KEY "$(rand_fernet_key)"
-    upsert_env ADMIN_PASSWORD "$admin_pass"
+    upsert_env ADMIN_PASSWORD "admin"
     upsert_env PLAY_TOKEN "$(rand_hex 24)"
     upsert_env POSTGRES_PASSWORD "$pg_pass"
     upsert_env DATABASE_URL "postgresql+asyncpg://streamweave:${pg_pass}@postgres:5432/streamweave"
@@ -585,32 +605,39 @@ main() {
   ensure_data_dirs
   bootstrap_env
 
-  local detected_ip current_api_base api_base web_port
+  local detected_ip current_api_base current_web_port api_base_input api_base web_port
   detected_ip="$(detect_host_ip)"
   current_api_base="$(get_env PUBLIC_API_BASE)"
   if [[ -z "$current_api_base" || "$current_api_base" == "http://localhost:8080" ]]; then
     current_api_base="http://${detected_ip}:8080"
   fi
+  current_web_port="$(get_env WEB_PORT)"
+  [[ -z "$current_web_port" ]] && current_web_port="3001"
 
   echo ""
-  info "请按提示确认安装选项（直接回车采用中括号内默认值）："
+  info "接下来进行几项基础配置（不懂或无需修改时，直接按回车使用默认值即可）："
   echo ""
 
-  api_base="$(prompt_value "1) Emby/播放器访问 API 的地址 (PUBLIC_API_BASE)" "$current_api_base")"
-  web_port="$(prompt_value "2) Web 管理后台端口 (WEB_PORT)" "$(get_env WEB_PORT || echo 3001)")"
+  api_base_input="$(prompt_value "1) 设置 Emby / 播放器访问的 API 地址（可只填 IP，默认回车即可）" "$current_api_base")"
+  api_base="$(normalize_api_base "$api_base_input")"
+  if [[ "$api_base" != "$api_base_input" && -n "$api_base" ]]; then
+    info "   └─ 已自动补全为完整地址: $api_base"
+  fi
+
+  web_port="$(prompt_value "2) 设置 Web 管理后台端口（默认回车即可）" "$current_web_port")"
   [[ -z "$web_port" ]] && web_port="3001"
 
   local install_emby="no"
   local enable_emby_proxy="no"
   local enable_hwaccel="no"
 
-  if prompt_yes_no "3) 是否自动安装并启动内置 Emby Server？" "Y"; then
+  if prompt_yes_no "3) 是否一并安装内置 Emby 媒体服务器？（已有外部 Emby 可选 N，默认回车安装）" "Y"; then
     install_emby="yes"
-    if prompt_yes_no "   ├─ 是否启用 Emby 透明去重反代（消除双条播放记录，后续可随时关闭）？" "Y"; then
+    if prompt_yes_no "   ├─ 是否开启 Emby 播放记录去重反代？（推荐开启，避免客户端出现重复记录）" "Y"; then
       enable_emby_proxy="yes"
     fi
     if [[ -d /dev/dri ]]; then
-      if prompt_yes_no "   └─ 检测到宿主机存在 /dev/dri，是否开启硬件转码挂载？" "Y"; then
+      if prompt_yes_no "   └─ 检测到宿主机显卡 (/dev/dri)，是否开启硬件转码？" "Y"; then
         enable_hwaccel="yes"
       fi
     else
@@ -619,7 +646,7 @@ main() {
   fi
 
   local quark_mode
-  if prompt_yes_no "4) 是否接入真实夸克网盘（direct 模式；选 N 则先以 mock 沙盒模式体验）？" "Y"; then
+  if prompt_yes_no "4) 是否连接真实夸克网盘？（默认回车接入；选 N 仅进入演示沙盒模式）" "Y"; then
     quark_mode="direct"
   else
     quark_mode="mock"
@@ -629,13 +656,11 @@ main() {
   local tmdb_input=""
   current_tmdb="$(get_env TMDB_API_KEY)"
   if [[ -z "$current_tmdb" ]]; then
-    tmdb_input="$(prompt_optional "5) 可选：输入 TMDB API Key（回车跳过，稍后可在 Web 后台配置）")"
+    tmdb_input="$(prompt_optional "5) 可选：填写 TMDB API Key（直接回车跳过，稍后可在 Web 后台填写）")"
   fi
 
+  # 高级用法：仅在通过环境变量显式指定时才执行本地/直链快照导入，常规安装直接走启动后的夸克扫码预置包引导
   local snapshot_source="${STREAMWEAVE_SNAPSHOT_FILE:-${STREAMWEAVE_SNAPSHOT_URL:-}}"
-  if [[ -z "$snapshot_source" ]]; then
-    snapshot_source="$(prompt_optional "6) 可选：导入脱敏目录快照（本地 .swsnap.gz 路径或公开 https:// 直链，回车跳过）")"
-  fi
 
   # --- Persist configuration into .env ---
   upsert_env PUBLIC_API_BASE "$api_base"
@@ -671,6 +696,9 @@ main() {
   echo "  - Emby 去重反代      : $enable_emby_proxy"
   echo "  - 硬件转码 (/dev/dri): $enable_hwaccel"
   echo "  - 夸克模式           : $quark_mode"
+  if [[ "$quark_mode" == "direct" && -z "$snapshot_source" ]]; then
+    echo "  - 预置数据引导       : 容器启动就绪后，将直接在当前终端弹出夸克扫码并下载导入"
+  fi
   echo ""
 
   if ! prompt_yes_no "确认开始构建并启动服务？" "Y"; then
@@ -752,8 +780,16 @@ main() {
   fi
   echo "  OpenList     : http://${detected_ip}:5244"
   echo ""
-  echo "  初始管理员   : $(get_env ADMIN_USERNAME)"
-  echo "  密码位置     : 查看 ${ENV_FILE} 中的 ADMIN_PASSWORD（切勿泄露 .env）"
+  local final_admin_user final_admin_pass
+  final_admin_user="$(get_env ADMIN_USERNAME)"
+  [[ -z "$final_admin_user" ]] && final_admin_user="admin"
+  final_admin_pass="$(get_env ADMIN_PASSWORD)"
+  echo "  初始管理员   : ${final_admin_user}"
+  if [[ "$final_admin_pass" == "admin" ]]; then
+    echo "  初始密码     : admin（首次登录后建议在 Web 后台「系统设置」修改密码）"
+  else
+    echo "  初始密码     : 查看 ${ENV_FILE} 中的 ADMIN_PASSWORD（切勿泄露 .env）"
+  fi
   echo ""
   echo "常用运维命令（先 cd \"${ROOT_DIR}\"）："
   echo "  查看状态     : ${COMPOSE_CMD[*]} ps"

@@ -31,6 +31,7 @@
 - [系统架构](#系统架构)
 - [媒体库目录结构](#媒体库目录结构)
 - [快速开始](#快速开始)
+- [卸载与退出夸克账号](#卸载与退出夸克账号)
 - [核心配置说明](#核心配置说明)
 - [后台任务与运维工具](#后台任务与运维工具)
 - [目录结构与本地开发](#目录结构与本地开发)
@@ -170,14 +171,10 @@ data/media-library/
 脚本支持**免 `git` 单行一键安装**：会自动创建 `StreamWeave` 目录并拉取源码（若系统未装 `git` 自动改用压缩包下载解压），随后自动检测/引导安装 Docker 与 Compose、识别宿主机局域网 IP、生成安全 `.env`、自动判断是否启用 `/dev/dri` 硬件转码（无核显 VPS / Mac / ARM 机器零报错），并支持自由勾选是否安装内置 **Emby** 与 **Emby 透明去重反代**：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
+(curl -fsSL https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh 2>/dev/null || wget -qO- https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh) | bash
 ```
 
-> 如系统未安装 `curl`，可用 `wget` 替代：
-> ```bash
-> wget -qO- https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
-> ```
-> 如需自定义安装目录，可附加 `STREAMWEAVE_DIR=/你的路径`（例如 `curl -fsSL ... | STREAMWEAVE_DIR=/opt/StreamWeave bash`）。若本机已安装 `git`，也可以先克隆再运行：
+> 上述命令会自动兼容 `curl` 与 `wget`（全新 Ubuntu 默认无 `curl` 会自动改用 `wget`）。如需自定义安装目录，可附加 `STREAMWEAVE_DIR=/你的路径`（例如 `... | STREAMWEAVE_DIR=/opt/StreamWeave bash`）。若本机已安装 `git`，也可以先克隆再运行：
 > ```bash
 > git clone https://github.com/jiqimaooo/StreamWeave.git
 > cd StreamWeave
@@ -241,11 +238,54 @@ docker compose up -d --build
 ### 4. 首次初始化配置
 
 1. 若使用一键安装脚本并选择了 `direct` 模式，服务启动后可直接在终端通过 **夸克 App 扫码登录** 并按需导入预置脱敏目录种子包（会员支持高速下载，非会员可选择仅下元数据小包、断点续传下载或自行刮削）；
-2. 打开 `http://<服务器IP>:3001`，使用 `.env` 中的 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录，按首页开箱向导完成夸克扫码、预置包导入（或跳过自行刮削）、TMDB Token、Emby URL（内置模式填 `http://emby:8096`）与 Emby API Key 配置；
+2. 打开 `http://<服务器IP>:3001`，使用默认账号 `admin` / 密码 `admin` 登录（首次登录后建议在「系统设置」中修改密码），按首页开箱向导完成夸克扫码、预置包导入（或跳过自行刮削）、TMDB Token、Emby URL（内置模式填 `http://emby:8096`）与 Emby API Key 配置；
 3. 进入 **搜索来源**，同步或导入你合法使用的公开搜索频道；
 4. 进入 **仪表盘**，触发一次 **热门影视同步** 与 **资源补库**，系统会自动抓取榜单、搜刮高清源、生成 STRM 目录并在 Emby 中自动创建与刷新媒体库。
 
 更详细的生产部署、HTTPS 反代与升级回滚步骤请参阅 [docs/deployment.md](docs/deployment.md)。
+
+---
+
+## 卸载与退出夸克账号
+
+### 1. 仅退出或切换夸克网盘账号（不卸载服务）
+- **Web 后台**：进入 **系统设置 → 夸克网盘**（或首页开箱向导的预置数据包卡片），点击 **退出登录**，系统会立即清除本机数据库内加密保存的夸克 Cookie 并尝试通知夸克服务端注销当前网页会话；
+- **命令行**：在项目目录执行 `docker exec sw-api python -m scripts.seed_bootstrap_cli logout-quark`。
+- 如需在云端二次确认设备下线，可在手机夸克 App「**设置 → 账号与安全 → 登录设备管理**」中查看并下线对应网页登录记录。
+
+### 2. 一键卸载脚本（推荐）
+在项目目录（默认 `./StreamWeave`）中运行卸载脚本。脚本会**在停机前自动执行夸克登出并清空本地夸克 Cookie**，再停止并移除全部容器与网络：
+
+```bash
+cd StreamWeave
+
+# 交互式卸载（默认仅停机并删除容器/网络，保留 .env 与 data/ 便于重装或备份）
+./scripts/uninstall.sh
+
+# 彻底卸载（额外清理本地构建镜像、.env 与 data/ 数据库/Emby/STRM，运行前会二次确认）
+./scripts/uninstall.sh --purge
+```
+
+### 3. 手动卸载命令
+如需手动卸载，可按顺序执行：
+
+```bash
+cd StreamWeave
+
+# 1) 卸载前先退出夸克账号并清除数据库中的登录凭据（可选但推荐）
+docker exec sw-api python -m scripts.seed_bootstrap_cli logout-quark || true
+
+# 2) 停止并移除所有 StreamWeave 容器与网络（含内置 Emby 与去重反代）
+COMPOSE_PROFILES=bundled-emby docker compose \
+  -f docker-compose.yml -f docker-compose.emby-proxy.yml -f docker-compose.hwaccel.yml \
+  down --remove-orphans
+
+# 3) 如需彻底删除本地数据、配置与源码目录（不可恢复，请先备份）
+cd ..
+rm -rf StreamWeave
+```
+
+> **数据安全说明**：卸载操作与夸克退出登录**绝不会删除**你夸克个人网盘中的任何文件或 `/StreamWeaveCache` 目录；所有本地凭据在彻底删除 `data/` 与 `.env` 后即完全从本机清除。
 
 ---
 

@@ -41,7 +41,7 @@ class Settings(BaseSettings):
         default="change-me-in-production-use-long-random-string", repr=False
     )
     admin_username: str = "admin"
-    admin_password: str = Field(default="admin123", repr=False)
+    admin_password: str = Field(default="admin", repr=False)
     access_token_expire_minutes: int = 60 * 24 * 30
     access_token_renew_interval_minutes: int = Field(default=60, ge=0, le=60 * 24 * 15)
     play_token: str = Field(default="CLIENT_TOKEN_CHANGE_ME", repr=False)
@@ -162,10 +162,17 @@ class Settings(BaseSettings):
             ("secret_key", 32),
             ("encryption_key", 32),
             ("play_token", 32),
-            ("admin_password", 12),
         ):
             if _is_unsafe_secret(getattr(self, name), minimum):
                 invalid.append(name.upper())
+
+        admin_pwd = self.admin_password.strip()
+        admin_pwd_lower = admin_pwd.lower()
+        if not admin_pwd or any(
+            marker in admin_pwd_lower
+            for marker in ("change-me", "change_me", "changeme", "replace-me", "replace_me")
+        ):
+            invalid.append("ADMIN_PASSWORD")
 
         for name in ("database_url", "database_url_sync"):
             value = getattr(self, name)

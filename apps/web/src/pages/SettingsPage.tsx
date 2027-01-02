@@ -8,6 +8,7 @@ import {
   Badge,
   Button,
   Card,
+  ConfirmModal,
   Field,
   fieldClassLg,
   IconButton,
@@ -29,6 +30,7 @@ import {
   FolderIcon,
   InboxIcon,
   KeyIcon,
+  LogoutIcon,
   PlayCircleIcon,
   RefreshIcon,
   ServerIcon,
@@ -622,6 +624,40 @@ function InlineSettingsForm({
     onError: (err: Error) => setTestResult({ ok: false, message: err.message }),
   });
 
+  const [confirmQuarkLogout, setConfirmQuarkLogout] = useState(false);
+
+  const quarkLogout = useMutation({
+    mutationFn: () =>
+      api<{ ok: boolean; remote_revoked: boolean; message: string }>(
+        "/api/v1/settings/quark/logout",
+        { method: "POST" },
+      ),
+    onSuccess: async (res) => {
+      setConfirmQuarkLogout(false);
+      hasDraftRef.current = false;
+      setDirty((prev) => {
+        const next = new Set(prev);
+        next.delete("quark_cookie");
+        return next;
+      });
+      setClearedSecrets((prev) => {
+        const next = new Set(prev);
+        next.delete("quark_cookie");
+        return next;
+      });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: ["dashboard"] }),
+        client.invalidateQueries({ queryKey: ["dashboard-onboarding"] }),
+        client.invalidateQueries({ queryKey: ["global-summary"] }),
+        client.invalidateQueries({ queryKey: ["quark-storage"] }),
+        client.invalidateQueries({ queryKey: ["seed-bootstrap-status"] }),
+      ]);
+      toast.success("已退出夸克网盘账号", res.message);
+    },
+    onError: (err: Error) => toast.error("退出夸克账号失败", err.message),
+  });
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (pendingChangeCount > 0) save.mutate();
@@ -647,12 +683,40 @@ function InlineSettingsForm({
                 )}
               </div>
               <p className="mt-1 text-xs leading-5 text-ink-soft">
-                打开手机夸克 App 扫一扫即自动捕获并加密保存 Cookie，彻底免去手动抓包。
+                打开手机夸克 App 扫一扫即自动捕获并加密保存 Cookie，彻底免去手动抓包；切换账号或卸载前可随时一键退出登录。
               </p>
             </div>
           </div>
-          <Button onClick={() => setQrOpen(true)}>立即扫码登录</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {group.quark_cookie?.configured && (
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => setConfirmQuarkLogout(true)}
+              >
+                <LogoutIcon className="size-4" />
+                退出登录
+              </Button>
+            )}
+            <Button onClick={() => setQrOpen(true)}>
+              {group.quark_cookie?.configured ? "重新扫码 / 切换账号" : "立即扫码登录"}
+            </Button>
+          </div>
         </div>
+      )}
+
+      {confirmQuarkLogout && (
+        <ConfirmModal
+          title="确认退出当前夸克网盘账号？"
+          confirmLabel="确认退出并清除凭据"
+          tone="danger"
+          pending={quarkLogout.isPending}
+          error={(quarkLogout.error as Error | null)?.message}
+          onClose={() => setConfirmQuarkLogout(false)}
+          onConfirm={() => quarkLogout.mutate()}
+        >
+          确认后将立即清除本机数据库保存的夸克登录 Cookie，并尝试通知夸克服务端注销当前网页会话。本操作<strong>不会删除</strong>你夸克网盘中的任何文件或缓存目录；如需在云端进一步确认下线，可在手机夸克 App「设置 → 账号与安全 → 登录设备管理」检查。
+        </ConfirmModal>
       )}
 
       {/* 豆瓣精选榜单合集直通卡片 */}

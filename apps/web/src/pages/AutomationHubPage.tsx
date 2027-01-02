@@ -41,6 +41,8 @@ import {
   WrenchIcon,
 } from "../components/icons";
 import { useToast } from "../components/Toast";
+import { EmptyLibraryNotice } from "../components/EmptyLibraryBanner";
+import type { GlobalSummary } from "../components/Layout";
 import { QuarkStorageCard } from "../components/QuarkStorageCard";
 import SearchSourcesPage from "./SearchSourcesPage";
 
@@ -295,6 +297,11 @@ export default function AutomationHubPage() {
 function TasksAndMaintenancePanel() {
   const client = useQueryClient();
   const toast = useToast();
+  const globalSummary = useQuery<GlobalSummary>({
+    queryKey: ["global-summary"],
+    queryFn: () => api<GlobalSummary>("/api/v1/dashboard/summary"),
+    staleTime: 4000,
+  });
   const [confirmRegenerate, setConfirmRegenerate] = useState(false);
   const [regenerateUnderstood, setRegenerateUnderstood] = useState(false);
   const [confirmRecommendedSchedule, setConfirmRecommendedSchedule] = useState(false);
@@ -476,6 +483,7 @@ function TasksAndMaintenancePanel() {
             ) : undefined
           }
         />
+        <EmptyLibraryNotice summary={globalSummary.data} context="automation" />
         {scheduleHints.length > 0 && !hintsCollapsed && (
           <div className="mb-4 rounded-card border border-caution-line bg-caution-soft/50 p-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">

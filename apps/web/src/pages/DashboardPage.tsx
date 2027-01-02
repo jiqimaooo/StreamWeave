@@ -28,6 +28,7 @@ import {
   StopIcon,
 } from "../components/icons";
 import type { GlobalSummary } from "../components/Layout";
+import { EmptyLibraryNotice, resolveEmptyLibraryStage } from "../components/EmptyLibraryBanner";
 import { OnboardingWizard } from "../components/OnboardingWizard";
 import { PosterCard, type PosterMediaItem } from "../components/PosterCard";
 import { QuarkStorageCard } from "../components/QuarkStorageCard";
@@ -287,6 +288,8 @@ export default function DashboardPage() {
               />
             ))}
           </div>
+        ) : resolveEmptyLibraryStage(summary.data) !== "none" ? (
+          <EmptyLibraryNotice summary={summary.data} context="dashboard" />
         ) : (
           <Card>
             <EmptyState

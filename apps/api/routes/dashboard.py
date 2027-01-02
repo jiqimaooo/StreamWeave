@@ -255,10 +255,17 @@ async def dashboard(db: DbSession, admin: CurrentAdmin):
 async def global_summary(db: DbSession, admin: CurrentAdmin):
     """Lightweight global status for sidebar badges and topbar health indicator."""
     from sqlalchemy import func, select
+    from internal.catalog.seed_bootstrap import (
+        ensure_seed_bootstrap_state,
+        is_seed_cold_start_hold_active,
+        seed_bootstrap_manager,
+    )
     from internal.db.models import (
         CatalogTarget,
         CatalogTargetStatus,
         Incident,
+        ItemStatus,
+        MediaItem,
         TaskState,
         WatchlistEntry,
     )
@@ -266,6 +273,25 @@ async def global_summary(db: DbSession, admin: CurrentAdmin):
     from internal.worker_health import worker_status
 
     settings = await get_effective_settings(db)
+    seed_state = await ensure_seed_bootstrap_state(db)
+    cold_start_hold = await is_seed_cold_start_hold_active(db)
+    await db.commit()
+    media_items_count = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(MediaItem)
+                .where(MediaItem.status == ItemStatus.active, MediaItem.demo_data.is_(False))
+            )
+        ).scalar()
+        or 0
+    )
+    seed_busy = await seed_bootstrap_manager.is_busy()
+    seed_phase = seed_state.get("phase") or ""
+    if seed_busy:
+        live_prog = await seed_bootstrap_manager.read_live_progress()
+        if isinstance(live_prog, dict) and live_prog.get("phase"):
+            seed_phase = str(live_prog["phase"])
     open_incidents = int(
         (
             await db.execute(
@@ -325,6 +351,15 @@ async def global_summary(db: DbSession, admin: CurrentAdmin):
         "active_tasks": active_tasks,
         "worker": worker,
         "quark_adapter_mode": settings.quark_adapter_mode,
+        "media_items_count": media_items_count,
+        "seed_bootstrap": {
+            "decision": seed_state.get("decision", "pending"),
+            "cold_start_hold": cold_start_hold,
+            "busy": seed_busy,
+            "phase": seed_phase,
+            "metadata_imported": bool(seed_state.get("metadata_imported")),
+            "artwork_imported": bool(seed_state.get("artwork_imported")),
+        },
     }
 
 
