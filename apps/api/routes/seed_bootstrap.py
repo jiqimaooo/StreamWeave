@@ -9,7 +9,11 @@ from pydantic import BaseModel
 
 from apps.api.deps import CurrentAdmin, DbSession
 from internal.catalog.seed_bootstrap import seed_bootstrap_manager
-from internal.catalog.seed_bundle import InsufficientQuarkSpaceError, SeedBundleError
+from internal.catalog.seed_bundle import (
+    InsufficientLocalSpaceError,
+    InsufficientQuarkSpaceError,
+    SeedBundleError,
+)
 from internal.common.logging import redact_text
 
 router = APIRouter(prefix="/seed-bootstrap", tags=["seed-bootstrap"])
@@ -67,7 +71,7 @@ async def inspect_seed_source(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=502,
-            detail=f"读取夸克种子分享目录失败：{redact_text(str(exc) or type(exc).__name__)[:240]}",
+            detail=f"读取种子数据包源失败：{redact_text(str(exc) or type(exc).__name__)[:240]}",
         ) from exc
 
 
@@ -87,7 +91,7 @@ async def start_seed_import(
             publish=payload.publish,
             actor=admin.username,
         )
-    except InsufficientQuarkSpaceError as exc:
+    except (InsufficientQuarkSpaceError, InsufficientLocalSpaceError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SeedBundleError as exc:
         msg = str(exc)

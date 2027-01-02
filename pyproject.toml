@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "streamweave"
-version = "0.1.0"
+version = "1.0.0"
 description = "OpenList WebDAV virtual media library + Quark on-demand transfer playback"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -44,7 +44,7 @@ Issues = "https://github.com/jiqimaooo/StreamWeave/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["internal*", "adapters*", "apps", "apps.api*", "apps.worker*", "apps.emby_proxy*", "scripts*", "migrations*"]
+include = ["internal*", "adapters*", "apps", "apps.api*", "apps.worker*", "apps.emby_proxy*", "apps.updater*", "scripts*", "migrations*"]
 
 [tool.setuptools]
 include-package-data = false

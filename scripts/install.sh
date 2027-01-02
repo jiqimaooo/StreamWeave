@@ -12,12 +12,17 @@
 
 set -euo pipefail
 
-DEFAULT_REPO_URL="${STREAMWEAVE_REPO_URL:-https://github.com/jiqimaooo/StreamWeave.git}"
+DEFAULT_GITHUB_REPO="${STREAMWEAVE_GITHUB_REPO:-jiqimaooo/StreamWeave}"
+DEFAULT_REPO_URL="${STREAMWEAVE_REPO_URL:-https://github.com/${DEFAULT_GITHUB_REPO}.git}"
 DEFAULT_REPO_BRANCH="${STREAMWEAVE_BRANCH:-main}"
-DEFAULT_ARCHIVE_URL="${STREAMWEAVE_ARCHIVE_URL:-https://github.com/jiqimaooo/StreamWeave/archive/refs/heads/${DEFAULT_REPO_BRANCH}.tar.gz}"
+DEFAULT_ARCHIVE_URL="${STREAMWEAVE_ARCHIVE_URL:-https://github.com/${DEFAULT_GITHUB_REPO}/archive/refs/heads/${DEFAULT_REPO_BRANCH}.tar.gz}"
+DEFAULT_IMAGE_REGISTRY="${STREAMWEAVE_IMAGE_REGISTRY:-ghcr.io/jiqimaooo}"
 
 CLI_DIR=""
 CLI_BRANCH=""
+CLI_MODE="${STREAMWEAVE_INSTALL_MODE:-}"
+CLI_TAG="${STREAMWEAVE_IMAGE_TAG:-}"
+CLI_NO_UPDATER=0
 BOOTSTRAP_ONLY=0
 
 ROOT_DIR=""
@@ -51,16 +56,23 @@ StreamWeave 一键交互安装脚本
   ./scripts/install.sh [选项]
 
 选项:
-  -d, --dir <路径>       指定安装目录（默认：当前目录下的 ./StreamWeave，不存在时自动创建）
-  -b, --branch <分支>    指定拉取的仓库分支（默认：main）
-      --bootstrap-only   仅自动创建目录并拉取项目源码，不执行 Docker 安装与启动
-  -h, --help             显示此帮助信息
+  -d, --dir <路径>            指定安装目录（默认：当前目录下的 ./StreamWeave，不存在时自动创建）
+  -b, --branch <分支>         指定拉取的仓库分支（默认：main）
+  -m, --mode <prebuilt|source> 指定安装方式：prebuilt（GitHub 预构建镜像极速安装）或 source（本地源码构建）
+  -t, --tag <版本标签>         指定预构建镜像版本标签（默认：latest，也可填如 v1.0.0）
+      --no-updater            不启用 Web 后台一键在线更新服务（sw-updater）
+      --bootstrap-only        仅自动创建目录并拉取项目文件，不执行 Docker 安装与启动
+  -h, --help                  显示此帮助信息
 
 环境变量:
-  STREAMWEAVE_DIR           安装目录（优先级低于 --dir）
-  STREAMWEAVE_REPO_URL      自定义 Git 仓库地址
-  STREAMWEAVE_BRANCH        自定义分支名（默认 main）
-  STREAMWEAVE_ARCHIVE_URL   自定义源码 .tar.gz 下载地址（无 git 环境兜底使用）
+  STREAMWEAVE_DIR             安装目录（优先级低于 --dir）
+  STREAMWEAVE_INSTALL_MODE    默认安装模式（prebuilt 或 source）
+  STREAMWEAVE_IMAGE_TAG       预构建镜像标签（默认 latest）
+  STREAMWEAVE_IMAGE_REGISTRY  镜像仓库前缀（默认 ghcr.io/jiqimaooo）
+  STREAMWEAVE_GITHUB_REPO     GitHub 仓库（默认 jiqimaooo/StreamWeave）
+  STREAMWEAVE_REPO_URL        自定义 Git 仓库地址
+  STREAMWEAVE_BRANCH          自定义分支名（默认 main）
+  STREAMWEAVE_ARCHIVE_URL     自定义源码 .tar.gz 下载地址（无 git 环境兜底使用）
 EOF
 }
 
@@ -83,6 +95,32 @@ parse_args() {
         CLI_BRANCH="$2"
         shift 2
         ;;
+      -m|--mode)
+        if [[ $# -lt 2 || -z "$2" ]]; then
+          err "参数 $1 需要指定 prebuilt 或 source。"
+          exit 2
+        fi
+        case "$2" in
+          prebuilt|source) CLI_MODE="$2" ;;
+          *)
+            err "无效的安装方式: $2（仅支持 prebuilt 或 source）"
+            exit 2
+            ;;
+        esac
+        shift 2
+        ;;
+      -t|--tag)
+        if [[ $# -lt 2 || -z "$2" ]]; then
+          err "参数 $1 需要指定镜像版本标签。"
+          exit 2
+        fi
+        CLI_TAG="$2"
+        shift 2
+        ;;
+      --no-updater)
+        CLI_NO_UPDATER=1
+        shift
+        ;;
       --bootstrap-only)
         BOOTSTRAP_ONLY=1
         shift
@@ -101,7 +139,7 @@ parse_args() {
   if [[ -n "$CLI_BRANCH" ]]; then
     DEFAULT_REPO_BRANCH="$CLI_BRANCH"
     if [[ -z "${STREAMWEAVE_ARCHIVE_URL:-}" ]]; then
-      DEFAULT_ARCHIVE_URL="https://github.com/jiqimaooo/StreamWeave/archive/refs/heads/${DEFAULT_REPO_BRANCH}.tar.gz"
+      DEFAULT_ARCHIVE_URL="https://github.com/${DEFAULT_GITHUB_REPO}/archive/refs/heads/${DEFAULT_REPO_BRANCH}.tar.gz"
     fi
   fi
 }
@@ -227,22 +265,43 @@ with tarfile.open(archive_path, "r:gz") as tf:
 
 fetch_project_source() {
   local target_dir="$1"
-  local cloned=0
+  local fetched=0
 
-  if command -v git >/dev/null 2>&1 && [[ -z "${STREAMWEAVE_ARCHIVE_URL:-}" ]]; then
+  # When explicitly requesting prebuilt mode, try the lightweight GitHub Release
+  # deployment bundle first (under 1 MB, contains compose files + scripts + seed).
+  if [[ "$CLI_MODE" == "prebuilt" && -z "${STREAMWEAVE_ARCHIVE_URL:-}" ]]; then
+    local release_tag="${CLI_TAG:-latest}"
+    local bundle_url="https://github.com/${DEFAULT_GITHUB_REPO}/releases/download/${release_tag}/streamweave-deploy-${release_tag}.tar.gz"
+    local tmp_bundle
+    tmp_bundle="$(mktemp -t streamweave-bundle.XXXXXX.tar.gz 2>/dev/null || mktemp)"
+    info "正在尝试拉取 GitHub Release 预构建部署包 (${release_tag})..."
+    if download_file "$bundle_url" "$tmp_bundle" 2>/dev/null && extract_tar_gz "$tmp_bundle" "$target_dir" 2>/dev/null; then
+      if is_valid_project_dir "$target_dir"; then
+        fetched=1
+        ok "已下载并解压 GitHub Release 预构建部署包。"
+      else
+        find "$target_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+      fi
+    else
+      warn "未找到对应 Release 部署包或网络受限，自动回退为拉取仓库文件..."
+    fi
+    rm -f "$tmp_bundle"
+  fi
+
+  if [[ "$fetched" -eq 0 ]] && command -v git >/dev/null 2>&1 && [[ -z "${STREAMWEAVE_ARCHIVE_URL:-}" ]]; then
     info "正在使用 git 克隆 StreamWeave（分支: ${DEFAULT_REPO_BRANCH}）至 ${target_dir} ..."
     if git clone --depth 1 --branch "$DEFAULT_REPO_BRANCH" "$DEFAULT_REPO_URL" "$target_dir"; then
-      cloned=1
+      fetched=1
     else
       warn "git 克隆失败，自动回退为下载源码压缩包..."
       # Clean up any partial files left inside the freshly created directory
       find "$target_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
     fi
-  elif ! command -v git >/dev/null 2>&1; then
+  elif [[ "$fetched" -eq 0 ]] && ! command -v git >/dev/null 2>&1; then
     info "未检测到 git，将自动下载源码压缩包并解压至 ${target_dir}（无需安装 git）..."
   fi
 
-  if [[ "$cloned" -eq 0 ]]; then
+  if [[ "$fetched" -eq 0 ]]; then
     local tmp_archive
     tmp_archive="$(mktemp -t streamweave-src.XXXXXX.tar.gz 2>/dev/null || mktemp)"
     info "正在下载源码包: ${DEFAULT_ARCHIVE_URL}"
@@ -261,12 +320,44 @@ fetch_project_source() {
   fi
 
   if ! is_valid_project_dir "$target_dir"; then
-    err "源码拉取后未在 ${target_dir} 中找到 docker-compose.yml / .env.example，安装已中止。"
+    err "文件拉取后未在 ${target_dir} 中找到 docker-compose.yml / .env.example，安装已中止。"
     exit 1
   fi
 
   chmod +x "$target_dir/scripts/"*.sh 2>/dev/null || true
-  ok "已准备好 StreamWeave 项目源码: ${target_dir}"
+  ok "已准备好 StreamWeave 项目目录: ${target_dir}"
+}
+
+ensure_full_source_for_build() {
+  if [[ -f "$ROOT_DIR/Dockerfile.api" && -f "$ROOT_DIR/Dockerfile.worker" && -f "$ROOT_DIR/Dockerfile.web" ]]; then
+    return 0
+  fi
+  info "当前目录为精简预构建部署包，正在补充完整源码以支持本地构建（不会覆盖 .env 与 data/）..."
+  local tmp_archive tmp_stage
+  tmp_archive="$(mktemp -t streamweave-fullsrc.XXXXXX.tar.gz 2>/dev/null || mktemp)"
+  tmp_stage="$(mktemp -d -t streamweave-stage.XXXXXX 2>/dev/null || mktemp -d)"
+  if ! download_file "$DEFAULT_ARCHIVE_URL" "$tmp_archive"; then
+    rm -rf "$tmp_archive" "$tmp_stage"
+    err "无法下载完整源码包: ${DEFAULT_ARCHIVE_URL}"
+    return 1
+  fi
+  if ! extract_tar_gz "$tmp_archive" "$tmp_stage"; then
+    rm -rf "$tmp_archive" "$tmp_stage"
+    err "完整源码解压失败。"
+    return 1
+  fi
+  rm -f "$tmp_archive"
+  # Copy source tree without touching existing .env or data/
+  (
+    cd "$tmp_stage"
+    for item in *; do
+      [[ "$item" == "data" || "$item" == ".env" ]] && continue
+      cp -R "$item" "$ROOT_DIR/"
+    done
+  )
+  rm -rf "$tmp_stage"
+  chmod +x "$ROOT_DIR/scripts/"*.sh 2>/dev/null || true
+  ok "完整源码已补充就绪。"
 }
 
 prepare_project_dir() {
@@ -331,12 +422,17 @@ prepare_project_dir() {
 
     if [[ "$self_real" != "$target_real" ]]; then
       info "正在进入 ${ROOT_DIR} 并启动安装向导..."
+      local forward_args=(--dir "$ROOT_DIR")
+      [[ -n "$CLI_BRANCH" ]] && forward_args+=(--branch "$CLI_BRANCH")
+      [[ -n "$CLI_MODE" ]] && forward_args+=(--mode "$CLI_MODE")
+      [[ -n "$CLI_TAG" ]] && forward_args+=(--tag "$CLI_TAG")
+      [[ "$CLI_NO_UPDATER" -eq 1 ]] && forward_args+=(--no-updater)
       if [[ ! -t 0 ]] && has_tty; then
         exec env _STREAMWEAVE_BOOTSTRAPPED=1 STREAMWEAVE_DIR="$ROOT_DIR" \
-          bash "$target_real" --dir "$ROOT_DIR" </dev/tty
+          bash "$target_real" "${forward_args[@]}" </dev/tty
       else
         exec env _STREAMWEAVE_BOOTSTRAPPED=1 STREAMWEAVE_DIR="$ROOT_DIR" \
-          bash "$target_real" --dir "$ROOT_DIR"
+          bash "$target_real" "${forward_args[@]}"
       fi
     fi
   fi
@@ -578,9 +674,32 @@ bootstrap_env() {
     upsert_env DATABASE_URL_SYNC "postgresql://streamweave:${pg_pass}@postgres:5432/streamweave"
     upsert_env OPENLIST_PASSWORD "$openlist_pass"
     upsert_env OPENLIST_WEBDAV_PASSWORD "$webdav_pass"
+    upsert_env UPDATER_SECRET "$(rand_hex 32)"
   fi
   chmod 600 "$ENV_FILE"
   ok "已生成 .env 并设置 600 权限。"
+}
+
+prompt_install_mode() {
+  local existing_mode="$1"
+  local default_choice="1"
+  if [[ "$existing_mode" == "source" ]]; then
+    default_choice="2"
+  fi
+  echo "1) 选择安装与构建方式：" >&2
+  echo "   [1] GitHub 预构建镜像极速安装（推荐：免本地编译，约 1~2 分钟启动，支持后台一键更新）" >&2
+  echo "   [2] 本地源码构建安装（适合开发者或自行修改代码）" >&2
+  local answer=""
+  if [[ -t 0 ]]; then
+    read -r -p "   请输入序号 [1/2，默认: ${default_choice}]: " answer || true
+  elif has_tty; then
+    read -r -p "   请输入序号 [1/2，默认: ${default_choice}]: " answer </dev/tty || true
+  fi
+  answer="${answer:-$default_choice}"
+  case "$answer" in
+    2|source|local) echo "source" ;;
+    *) echo "prebuilt" ;;
+  esac
 }
 
 main() {
@@ -597,7 +716,7 @@ main() {
   cd "$ROOT_DIR"
 
   if [[ "$BOOTSTRAP_ONLY" -eq 1 ]]; then
-    ok "源码目录已准备就绪: ${ROOT_DIR}"
+    ok "项目目录已准备就绪: ${ROOT_DIR}"
     exit 0
   fi
 
@@ -614,24 +733,56 @@ main() {
   current_web_port="$(get_env WEB_PORT)"
   [[ -z "$current_web_port" ]] && current_web_port="3001"
 
+  local existing_mode existing_tag install_mode image_tag image_registry enable_updater
+  existing_mode="$(get_env STREAMWEAVE_INSTALL_MODE)"
+  existing_tag="$(get_env STREAMWEAVE_IMAGE_TAG)"
+  image_registry="$(get_env STREAMWEAVE_IMAGE_REGISTRY)"
+  [[ -z "$image_registry" ]] && image_registry="$DEFAULT_IMAGE_REGISTRY"
+
   echo ""
   info "接下来进行几项基础配置（不懂或无需修改时，直接按回车使用默认值即可）："
   echo ""
 
-  api_base_input="$(prompt_value "1) 设置 Emby / 播放器访问的 API 地址（可只填 IP，默认回车即可）" "$current_api_base")"
+  if [[ -n "$CLI_MODE" ]]; then
+    install_mode="$CLI_MODE"
+    info "1) 安装方式（参数指定）: ${install_mode}"
+  else
+    install_mode="$(prompt_install_mode "$existing_mode")"
+  fi
+
+  if [[ "$install_mode" == "prebuilt" && ! -f "$ROOT_DIR/docker-compose.prebuilt.yml" ]]; then
+    warn "当前目录缺少 docker-compose.prebuilt.yml，自动回退为本地源码构建。"
+    install_mode="source"
+  fi
+
+  image_tag="${CLI_TAG:-${existing_tag:-latest}}"
+  enable_updater="no"
+  if [[ "$CLI_NO_UPDATER" -eq 0 && -f "$ROOT_DIR/docker-compose.updater.yml" ]]; then
+    if [[ "$install_mode" == "prebuilt" ]]; then
+      if prompt_yes_no "   └─ 是否启用 Web 后台「一键在线更新」服务？（推荐开启，独立内网隔离容器）" "Y"; then
+        enable_updater="yes"
+      fi
+    elif [[ -d "$ROOT_DIR/.git" ]]; then
+      if prompt_yes_no "   └─ 是否启用 Web 后台「一键在线更新」服务？（基于 Git 拉取并本地重编）" "Y"; then
+        enable_updater="yes"
+      fi
+    fi
+  fi
+
+  api_base_input="$(prompt_value "2) 设置 Emby / 播放器访问的 API 地址（可只填 IP，默认回车即可）" "$current_api_base")"
   api_base="$(normalize_api_base "$api_base_input")"
   if [[ "$api_base" != "$api_base_input" && -n "$api_base" ]]; then
     info "   └─ 已自动补全为完整地址: $api_base"
   fi
 
-  web_port="$(prompt_value "2) 设置 Web 管理后台端口（默认回车即可）" "$current_web_port")"
+  web_port="$(prompt_value "3) 设置 Web 管理后台端口（默认回车即可）" "$current_web_port")"
   [[ -z "$web_port" ]] && web_port="3001"
 
   local install_emby="no"
   local enable_emby_proxy="no"
   local enable_hwaccel="no"
 
-  if prompt_yes_no "3) 是否一并安装内置 Emby 媒体服务器？（已有外部 Emby 可选 N，默认回车安装）" "Y"; then
+  if prompt_yes_no "4) 是否一并安装内置 Emby 媒体服务器？（已有外部 Emby 可选 N，默认回车安装）" "Y"; then
     install_emby="yes"
     if prompt_yes_no "   ├─ 是否开启 Emby 播放记录去重反代？（推荐开启，避免客户端出现重复记录）" "Y"; then
       enable_emby_proxy="yes"
@@ -646,7 +797,7 @@ main() {
   fi
 
   local quark_mode
-  if prompt_yes_no "4) 是否连接真实夸克网盘？（默认回车接入；选 N 仅进入演示沙盒模式）" "Y"; then
+  if prompt_yes_no "5) 是否连接真实夸克网盘？（默认回车接入；选 N 仅进入演示沙盒模式）" "Y"; then
     quark_mode="direct"
   else
     quark_mode="mock"
@@ -656,20 +807,41 @@ main() {
   local tmdb_input=""
   current_tmdb="$(get_env TMDB_API_KEY)"
   if [[ -z "$current_tmdb" ]]; then
-    tmdb_input="$(prompt_optional "5) 可选：填写 TMDB API Key（直接回车跳过，稍后可在 Web 后台填写）")"
+    tmdb_input="$(prompt_optional "6) 可选：填写 TMDB API Key（直接回车跳过，稍后可在 Web 后台填写）")"
   fi
 
   # 高级用法：仅在通过环境变量显式指定时才执行本地/直链快照导入，常规安装直接走启动后的夸克扫码预置包引导
   local snapshot_source="${STREAMWEAVE_SNAPSHOT_FILE:-${STREAMWEAVE_SNAPSHOT_URL:-}}"
+
+  # Ensure UPDATER_SECRET exists when upgrading an older .env
+  local existing_updater_secret
+  existing_updater_secret="$(get_env UPDATER_SECRET)"
+  if [[ -z "$existing_updater_secret" ]]; then
+    upsert_env UPDATER_SECRET "$(rand_hex 32)"
+  fi
 
   # --- Persist configuration into .env ---
   upsert_env PUBLIC_API_BASE "$api_base"
   upsert_env WEB_PORT "$web_port"
   upsert_env PLAYBACK_MODE "proxy"
   upsert_env QUARK_ADAPTER_MODE "$quark_mode"
+  upsert_env STREAMWEAVE_INSTALL_MODE "$install_mode"
+  upsert_env STREAMWEAVE_IMAGE_REGISTRY "$image_registry"
+  upsert_env STREAMWEAVE_IMAGE_TAG "$image_tag"
+  upsert_env STREAMWEAVE_GITHUB_REPO "$DEFAULT_GITHUB_REPO"
+  upsert_env STREAMWEAVE_HOST_DIR "$ROOT_DIR"
   [[ -n "$tmdb_input" ]] && upsert_env TMDB_API_KEY "$tmdb_input"
 
   local compose_files="docker-compose.yml"
+  if [[ "$install_mode" == "prebuilt" ]]; then
+    compose_files="${compose_files}:docker-compose.prebuilt.yml"
+    upsert_env STREAMWEAVE_API_IMAGE "${image_registry}/streamweave-api:${image_tag}"
+    upsert_env STREAMWEAVE_UPDATER_IMAGE "${image_registry}/streamweave-updater:${image_tag}"
+  else
+    upsert_env STREAMWEAVE_API_IMAGE ""
+    upsert_env STREAMWEAVE_UPDATER_IMAGE ""
+  fi
+
   if [[ "$install_emby" == "yes" ]]; then
     upsert_env COMPOSE_PROFILES "bundled-emby"
     upsert_env EMBY_URL "http://emby:8096"
@@ -685,12 +857,26 @@ main() {
   else
     upsert_env COMPOSE_PROFILES ""
   fi
+
+  if [[ "$enable_updater" == "yes" ]]; then
+    upsert_env UPDATER_ENABLED "true"
+    compose_files="${compose_files}:docker-compose.updater.yml"
+  else
+    upsert_env UPDATER_ENABLED "false"
+  fi
+
   upsert_env COMPOSE_FILE "$compose_files"
   chmod 600 "$ENV_FILE"
 
   echo ""
   info "配置摘要："
   echo "  - 项目目录           : $ROOT_DIR"
+  if [[ "$install_mode" == "prebuilt" ]]; then
+    echo "  - 安装方式           : GitHub 预构建镜像（${image_registry}/streamweave-*:${image_tag}）"
+  else
+    echo "  - 安装方式           : 本地源码构建"
+  fi
+  echo "  - 后台一键在线更新   : $enable_updater"
   echo "  - COMPOSE_FILE       : $compose_files"
   echo "  - 内置 Emby          : $install_emby"
   echo "  - Emby 去重反代      : $enable_emby_proxy"
@@ -701,15 +887,48 @@ main() {
   fi
   echo ""
 
-  if ! prompt_yes_no "确认开始构建并启动服务？" "Y"; then
-    warn "已保存配置到 .env，未启动容器。你可以随时运行 'cd \"${ROOT_DIR}\" && ${COMPOSE_CMD[*]} up -d --build' 启动。"
+  if ! prompt_yes_no "确认开始启动 StreamWeave 服务？" "Y"; then
+    if [[ "$install_mode" == "prebuilt" ]]; then
+      warn "已保存配置到 .env，未启动容器。你可以随时运行 'cd \"${ROOT_DIR}\" && ${COMPOSE_CMD[*]} pull && ${COMPOSE_CMD[*]} up -d --no-build' 启动。"
+    else
+      warn "已保存配置到 .env，未启动容器。你可以随时运行 'cd \"${ROOT_DIR}\" && ${COMPOSE_CMD[*]} up -d --build' 启动。"
+    fi
     exit 0
   fi
 
-  info "正在构建镜像并启动 StreamWeave 服务（首次构建可能需要几分钟）..."
   # shellcheck disable=SC1090
   set -a && source "$ENV_FILE" && set +a
-  "${COMPOSE_CMD[@]}" up -d --build
+
+  if [[ "$install_mode" == "prebuilt" ]]; then
+    info "正在从 GitHub Container Registry 拉取预构建多架构镜像（标签: ${image_tag}）..."
+    if "${COMPOSE_CMD[@]}" pull; then
+      ok "预构建镜像拉取完成，正在启动服务..."
+      "${COMPOSE_CMD[@]}" up -d --no-build
+    else
+      warn "预构建镜像拉取失败（可能原因：仓库尚未公开 GHCR 镜像包、GitHub Actions 正在构建中或当前网络访问 ghcr.io 受限）。"
+      if ( [[ -t 0 ]] || has_tty ) && prompt_yes_no "是否立即切换为「本地源码构建」继续完成安装？" "Y"; then
+        install_mode="source"
+        ensure_full_source_for_build
+        upsert_env STREAMWEAVE_INSTALL_MODE "source"
+        upsert_env STREAMWEAVE_API_IMAGE ""
+        upsert_env STREAMWEAVE_UPDATER_IMAGE ""
+        compose_files="${compose_files//:docker-compose.prebuilt.yml/}"
+        upsert_env COMPOSE_FILE "$compose_files"
+        chmod 600 "$ENV_FILE"
+        # shellcheck disable=SC1090
+        set -a && source "$ENV_FILE" && set +a
+        info "已切换为本地源码构建模式，正在构建并启动服务（首次构建可能需要几分钟）..."
+        "${COMPOSE_CMD[@]}" up -d --build
+      else
+        err "安装已中止。待镜像就绪后可重新运行 ./scripts/install.sh 或使用 --mode source 本地构建。"
+        exit 1
+      fi
+    fi
+  else
+    ensure_full_source_for_build
+    info "正在本地构建镜像并启动 StreamWeave 服务（首次构建可能需要几分钟）..."
+    "${COMPOSE_CMD[@]}" up -d --build
+  fi
 
   info "等待 API 服务就绪..."
   local ready=0
@@ -720,6 +939,17 @@ main() {
     fi
     sleep 2
   done
+
+  local emby_auto_status="skipped"
+  if [[ "$ready" -eq 1 && "$install_emby" == "yes" ]]; then
+    info "正在自动初始化内置 Emby 并获取专属 API Key（默认管理员：admin / admin）..."
+    if "${DOCKER_CMD[@]}" exec sw-api python -m scripts.emby_bootstrap_cli auto --wait-seconds 60 --ensure-libraries; then
+      emby_auto_status="ok"
+    else
+      emby_auto_status="failed"
+      warn "内置 Emby 自动初始化或获取 API Key 未完成（可能已修改过默认密码或服务仍在启动），稍后可在 Web 管理后台「系统设置 → Emby 服务」一键用账号密码获取 API Key。"
+    fi
+  fi
 
   if [[ "$ready" -eq 1 && -n "$snapshot_source" ]]; then
     info "准备导入脱敏目录快照..."
@@ -773,12 +1003,22 @@ main() {
   fi
   echo "============================================================"
   echo "  项目目录     : ${ROOT_DIR}"
+  echo "  安装方式     : ${install_mode}$([[ "$install_mode" == "prebuilt" ]] && echo " (${image_tag})" || true)"
   echo "  Web 管理后台 : http://${detected_ip}:${web_port}"
   echo "  API / 文档   : http://${detected_ip}:8080/docs"
   if [[ "$install_emby" == "yes" ]]; then
     echo "  Emby 入口    : http://${detected_ip}:8096"
+    if [[ "$emby_auto_status" == "ok" ]]; then
+      echo "  Emby 对接    : 已自动初始化、加密写入专属 API Key 并配置好标准媒体库"
+      echo "  Emby 默认账号: admin / admin（首次登录 Emby 后建议尽快修改密码）"
+    elif [[ "$emby_auto_status" == "failed" ]]; then
+      echo "  Emby 对接    : 待配置（可在 Web 后台「系统设置 → Emby 服务」输入 Emby 账号密码一键获取 API Key）"
+    fi
   fi
   echo "  OpenList     : http://${detected_ip}:5244"
+  if [[ "$enable_updater" == "yes" ]]; then
+    echo "  在线更新     : 已启用（可在 Web 后台「系统设置 → 系统更新」一键升级）"
+  fi
   echo ""
   local final_admin_user final_admin_pass
   final_admin_user="$(get_env ADMIN_USERNAME)"
@@ -793,8 +1033,10 @@ main() {
   echo ""
   echo "常用运维命令（先 cd \"${ROOT_DIR}\"）："
   echo "  查看状态     : ${COMPOSE_CMD[*]} ps"
+  echo "  在线更新     : ./scripts/update.sh"
   echo "  启停去重反代 : ./scripts/toggle-emby-proxy.sh {on|off|status}"
   echo "  停止服务     : ${COMPOSE_CMD[*]} down"
+  echo "  一键卸载     : ./scripts/uninstall.sh"
   echo "============================================================"
 }
 

@@ -179,8 +179,10 @@ stop_and_remove_containers() {
   cd "$ROOT_DIR"
 
   local compose_args=(-f docker-compose.yml)
+  [[ -f "$ROOT_DIR/docker-compose.prebuilt.yml" ]] && compose_args+=(-f docker-compose.prebuilt.yml)
   [[ -f "$ROOT_DIR/docker-compose.emby-proxy.yml" ]] && compose_args+=(-f docker-compose.emby-proxy.yml)
   [[ -f "$ROOT_DIR/docker-compose.hwaccel.yml" ]] && compose_args+=(-f docker-compose.hwaccel.yml)
+  [[ -f "$ROOT_DIR/docker-compose.updater.yml" ]] && compose_args+=(-f docker-compose.updater.yml)
 
   if [[ ${#COMPOSE_CMD[@]} -gt 0 && -f "$ROOT_DIR/docker-compose.yml" ]]; then
     info "正在停止并移除 StreamWeave 容器与网络..."
@@ -188,13 +190,14 @@ stop_and_remove_containers() {
       # shellcheck disable=SC1090
       set -a && source "$ENV_FILE" && set +a
     fi
-    COMPOSE_PROFILES=bundled-emby "${COMPOSE_CMD[@]}" "${compose_args[@]}" down --remove-orphans || true
+    STREAMWEAVE_HOST_DIR="${STREAMWEAVE_HOST_DIR:-$ROOT_DIR}" \
+      COMPOSE_PROFILES=bundled-emby "${COMPOSE_CMD[@]}" "${compose_args[@]}" down --remove-orphans || true
   fi
 
   # Fallback: ensure named StreamWeave containers are removed even if .env was already gone
   local existing=()
   local name
-  for name in sw-web sw-api sw-worker sw-emby-proxy sw-emby sw-openlist sw-postgres sw-redis; do
+  for name in sw-web sw-api sw-worker sw-updater sw-emby-proxy sw-emby sw-openlist sw-postgres sw-redis; do
     if "${DOCKER_CMD[@]}" ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$name"; then
       existing+=("$name")
     fi
@@ -211,11 +214,11 @@ remove_local_images() {
     return
   fi
   local images
-  images="$("${DOCKER_CMD[@]}" images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^streamweave[-_]' || true)"
+  images="$("${DOCKER_CMD[@]}" images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^(streamweave[-_]|streamweave-rollback-|ghcr\.io/[^/]+/streamweave-)' || true)"
   if [[ -z "$images" ]]; then
     return
   fi
-  info "正在删除本地构建的 StreamWeave 镜像..."
+  info "正在删除本地 StreamWeave 镜像..."
   while IFS= read -r img; do
     [[ -n "$img" ]] && "${DOCKER_CMD[@]}" rmi "$img" >/dev/null 2>&1 || true
   done <<< "$images"

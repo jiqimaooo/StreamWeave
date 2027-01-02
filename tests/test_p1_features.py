@@ -162,7 +162,7 @@ async def test_multi_channel_notifications_and_quark_auth_incident(session):
 
     inc = await record_quark_cookie_expired(session, "HTTP 401 token=secret_abc")
     assert inc.kind == "quark_auth"
-    assert inc.action_path == "/settings"
+    assert inc.action_path == "/settings?section=quark"
     assert "secret_abc" not in inc.message
 
 

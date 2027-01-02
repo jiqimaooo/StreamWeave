@@ -28,11 +28,15 @@ from internal.catalog.seed_bundle import (
     InsufficientQuarkSpaceError,
     SeedBundleError,
     SeedFileEntry,
+    classify_seed_source_url,
     detect_image_extension,
+    download_http_seed_file,
     download_quark_seed_file,
     extract_artwork_archive,
     inspect_quark_seed_share,
+    inspect_seed_source,
     parse_manifest_payload,
+    parse_version_folder_name,
 )
 from internal.common.paths import episode_basename, season_folder
 from internal.common.qrcode_svg import encode_qr_matrix, render_qr_terminal
@@ -550,10 +554,16 @@ async def test_seed_bootstrap_api_and_qr_poll_membership(client, auth_headers):
     assert body["cold_start_hold"] is True
     assert body["show_onboarding_panel"] is True
 
-    # Onboarding & global summary endpoints expose seed_bootstrap summary
+    # Onboarding & global summary endpoints expose seed_bootstrap summary and exact section deep links
     ob = await client.get("/api/v1/dashboard/onboarding", headers=auth_headers)
     assert ob.status_code == 200
-    assert ob.json()["seed_bootstrap"]["cold_start_hold"] is True
+    ob_body = ob.json()
+    assert ob_body["seed_bootstrap"]["cold_start_hold"] is True
+    step_paths = {s["key"]: s["action_path"] for s in ob_body["steps"]}
+    assert step_paths["quark"] == "/settings?section=quark"
+    assert step_paths["tmdb"] == "/settings?section=tmdb"
+    assert step_paths["emby"] == "/settings?section=emby"
+    assert step_paths["search_sources"] == "/search-sources"
 
     gs = await client.get("/api/v1/dashboard/summary", headers=auth_headers)
     assert gs.status_code == 200
@@ -563,13 +573,30 @@ async def test_seed_bootstrap_api_and_qr_poll_membership(client, auth_headers):
     assert gs_body["seed_bootstrap"]["cold_start_hold"] is True
     assert gs_body["seed_bootstrap"]["busy"] is False
 
-    # Save valid & reject invalid share URL
-    bad = await client.put(
+    # Save valid & reject invalid source URLs (Quark share & HTTP/HTTPS direct directory)
+    for bad_url in (
+        "ftp://evil.example.com/seed",
+        "file:///etc/passwd",
+        "https://pan.quark.cn/not-a-share/123",
+        "http://user:pass@seed.example.test:18888/",
+        "not-a-url",
+    ):
+        bad = await client.put(
+            "/api/v1/seed-bootstrap/source",
+            headers=auth_headers,
+            json={"share_url": bad_url, "share_password": ""},
+        )
+        assert bad.status_code == 400, f"Expected 400 for {bad_url}"
+
+    good_http = await client.put(
         "/api/v1/seed-bootstrap/source",
         headers=auth_headers,
-        json={"share_url": "https://evil.example.com/s/123", "share_password": ""},
+        json={"share_url": "http://seed.example.test:18888/v1.0/manifest.json", "share_password": "ignored"},
     )
-    assert bad.status_code == 400
+    assert good_http.status_code == 200
+    assert good_http.json()["share_url"] == "http://seed.example.test:18888/v1.0/"
+    assert good_http.json()["source_type"] == "http"
+    assert good_http.json()["has_password"] is False
 
     good = await client.put(
         "/api/v1/seed-bootstrap/source",
@@ -578,6 +605,7 @@ async def test_seed_bootstrap_api_and_qr_poll_membership(client, auth_headers):
     )
     assert good.status_code == 200
     assert good.json()["share_url"] == "https://pan.quark.cn/s/abc123def456"
+    assert good.json()["source_type"] == "quark"
     assert good.json()["has_password"] is True
 
     # Decision transitions via API
@@ -937,4 +965,581 @@ async def test_seed_bootstrap_full_pipeline_end_to_end(session, tmp_path: Path):
     ).first()
     assert imported_item is not None
     assert json.loads(imported_item.extra_meta or "{}").get("artwork_cached") is True
+
+
+def test_version_folder_parsing_and_source_url_classification():
+    assert parse_version_folder_name("v1.0") == (1, 0, 0, 0)
+    assert parse_version_folder_name("1.0") == (1, 0, 0, 0)
+    assert parse_version_folder_name("1.1") == (1, 1, 0, 0)
+    assert parse_version_folder_name("v1.10") == (1, 10, 0, 0)
+    assert parse_version_folder_name("v1.10") > parse_version_folder_name("v1.2")  # type: ignore[operator]
+    assert parse_version_folder_name("v2.3.4") == (2, 3, 4, 0)
+    assert parse_version_folder_name("StreamWeave种子数据包") is None
+    assert parse_version_folder_name("v1.0-beta") is None
+    assert parse_version_folder_name("../v1.0") is None
+
+    st_q, url_q = classify_seed_source_url("https://pan.quark.cn/s/example12345?entry=test")
+    assert st_q == "quark"
+    assert url_q == "https://pan.quark.cn/s/example12345"
+
+    st_h, url_h = classify_seed_source_url("http://seed.example.test:18888")
+    assert st_h == "http"
+    assert url_h == "http://seed.example.test:18888/"
+
+    st_h2, url_h2 = classify_seed_source_url("http://seed.example.test:18888/v1.0/manifest.json")
+    assert st_h2 == "http"
+    assert url_h2 == "http://seed.example.test:18888/v1.0/"
+
+    for bad in (
+        "ftp://seed.example.test/seed",
+        "file:///Users/test/seed",
+        "http://admin:secret@seed.example.test:18888/",
+        "http://seed.example.test:18888/?token=abc",
+        "http://seed.example.test:18888/../etc/",
+        "https://pan.quark.cn/bad/path",
+    ):
+        with pytest.raises(SeedBundleError):
+            classify_seed_source_url(bad)
+
+
+@pytest.mark.asyncio
+async def test_inspect_quark_seed_share_version_subfolders_and_artwork_fallback(tmp_path: Path):
+    """Quark share with v1.0 (full) and 1.1 (metadata-only) auto-picks 1.1 and reuses v1.0 artwork."""
+    sha_meta_v10 = hashlib.sha256(b"meta-v1.0").hexdigest()
+    sha_art_v10 = hashlib.sha256(b"art-v1.0").hexdigest()
+    sha_meta_v11 = hashlib.sha256(b"meta-v1.1").hexdigest()
+
+    manifest_v10 = json.dumps(
+        {
+            "format": "streamweave-seed-bundle",
+            "version": 1,
+            "generated_at": "2027-01-01T00:00:00Z",
+            "label": "v1.0 初始全量包",
+            "counts": {"media_item": 100, "artwork_files": 500},
+            "files": {
+                "metadata": {"filename": "streamweave-catalog.swsnap.gz", "size_bytes": 1000, "sha256": sha_meta_v10},
+                "artwork": {"filename": "streamweave-artwork.swart.tar", "size_bytes": 9000, "sha256": sha_art_v10},
+            },
+        }
+    ).encode("utf-8")
+    manifest_v11 = json.dumps(
+        {
+            "format": "streamweave-seed-bundle",
+            "version": 1,
+            "generated_at": "2027-02-01T00:00:00Z",
+            "label": "1.1 增量元数据包",
+            "counts": {"media_item": 120},
+            "files": {
+                "metadata": {"filename": "streamweave-catalog.swsnap.gz", "size_bytes": 1200, "sha256": sha_meta_v11},
+            },
+        }
+    ).encode("utf-8")
+
+    task_to_fid: dict[str, str] = {}
+    save_counter = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal save_counter
+        p = request.url.path
+        if p == "/1/clouddrive/share/sharepage/token":
+            return httpx.Response(200, json={"code": 0, "data": {"stoken": "st_ver"}})
+        if p == "/1/clouddrive/share/sharepage/detail":
+            pdir = request.url.params.get("pdir_fid") or "0"
+            if pdir == "0":
+                rows = [
+                    {"fid": "dir_root", "file_name": "StreamWeave种子数据包", "dir": True},
+                ]
+            elif pdir == "dir_root":
+                rows = [
+                    {"fid": "dir_v10", "file_name": "v1.0", "dir": True},
+                    {"fid": "dir_11", "file_name": "1.1", "dir": True},
+                    {"fid": "dir_notes", "file_name": "说明文档", "dir": True},
+                ]
+            elif pdir == "dir_v10":
+                rows = [
+                    {"fid": "f_m10", "file_name": "manifest.json", "size": len(manifest_v10), "share_fid_token": "tm10", "dir": False, "updated_at": 1000},
+                    {"fid": "f_meta10", "file_name": "streamweave-catalog.swsnap.gz", "size": 1000, "share_fid_token": "tmeta10", "dir": False, "updated_at": 1000},
+                    {"fid": "f_art10", "file_name": "streamweave-artwork.swart.tar", "size": 9000, "share_fid_token": "tart10", "dir": False, "updated_at": 1000},
+                ]
+            elif pdir == "dir_11":
+                rows = [
+                    {"fid": "f_m11", "file_name": "manifest.json", "size": len(manifest_v11), "share_fid_token": "tm11", "dir": False, "updated_at": 2000},
+                    {"fid": "f_meta11", "file_name": "streamweave-catalog.swsnap.gz", "size": 1200, "share_fid_token": "tmeta11", "dir": False, "updated_at": 2000},
+                ]
+            else:
+                rows = []
+            return httpx.Response(200, json={"code": 0, "data": {"list": rows}, "metadata": {"_total": len(rows)}})
+        if p == "/1/clouddrive/file/info/path_list":
+            return httpx.Response(200, json={"code": 0, "data": [{"fid": "dir_tmp"}]})
+        if p == "/1/clouddrive/share/sharepage/save":
+            save_counter += 1
+            src_fid = json.loads(request.content.decode("utf-8"))["fid_list"][0]
+            tid = f"t_{save_counter}"
+            task_to_fid[tid] = f"tmp_{src_fid}"
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": tid}})
+        if p == "/1/clouddrive/task":
+            tid = request.url.params.get("task_id") or ""
+            return httpx.Response(200, json={"code": 0, "data": {"status": 2, "save_as": {"save_as_top_fids": [task_to_fid[tid]]}}})
+        if p == "/1/clouddrive/file/download":
+            fid = json.loads(request.content.decode("utf-8"))["fids"][0]
+            payload = manifest_v11 if fid == "tmp_f_m11" else manifest_v10
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": [{"fid": fid, "file_name": "manifest.json", "size": len(payload), "download_url": f"https://cdn.ver.test/{fid}"}]},
+            )
+        if p == "/1/clouddrive/file/delete":
+            return httpx.Response(200, json={"code": 0, "data": {}})
+        if request.url.host == "cdn.ver.test":
+            return httpx.Response(200, content=manifest_v11 if "tmp_f_m11" in p else manifest_v10)
+        return httpx.Response(404)
+
+    settings = _make_settings(tmp_path)
+    adapter = DirectQuarkAdapter(settings, transport=httpx.MockTransport(handler))
+    try:
+        insp = await inspect_quark_seed_share(
+            settings,
+            share_url="https://pan.quark.cn/s/versioned01",
+            adapter=adapter,
+        )
+    finally:
+        await adapter.aclose()
+
+    assert insp.source_type == "quark"
+    assert insp.selected_version == "1.1"
+    assert insp.available_versions == ["1.1", "v1.0"]
+    assert insp.metadata_entry is not None
+    assert insp.metadata_entry.fid == "f_meta11"
+    assert insp.metadata_entry.sha256 == sha_meta_v11
+    assert insp.artwork_entry is not None
+    assert insp.artwork_entry.fid == "f_art10"
+    assert insp.artwork_entry.sha256 == sha_art_v10
+    assert insp.artwork_version == "v1.0"
+    assert any("复用 v1.0" in w for w in insp.warnings)
+
+
+@pytest.mark.asyncio
+async def test_http_seed_source_versioned_resume_and_e2e_pipeline(session, tmp_path: Path):
+    """HTTP direct seed directory with v1.0/ and 1.2/ works without Quark login and supports Range resume."""
+    import gzip
+
+    snap_lines = [
+        {
+            "record_type": "manifest",
+            "data": {"format": "streamweave-catalog-snapshot", "version": 1, "scope": "full", "sanitized": True, "artwork_included": False},
+        },
+        {
+            "record_type": "media_item",
+            "data": {
+                "id": "http-item-550",
+                "media_type": "movie",
+                "title": "搏击俱乐部",
+                "original_title": "Fight Club",
+                "year": 1999,
+                "overview": "直链测试影片",
+                "countries": json.dumps(["美国"]),
+                "poster_path": "/poster550.jpg",
+                "backdrop_path": "/fanart550.jpg",
+                "tmdb_id": "550",
+                "extra_meta": json.dumps({"metadata_hydrated": True, "publishable": True}),
+            },
+        },
+        {
+            "record_type": "media_file",
+            "data": {
+                "id": "http-file-550",
+                "media_item_id": "http-item-550",
+                "episode_id": None,
+                "filename": "Fight.Club.1999.2160p.mkv",
+                "file_size": 8 * 1024**3,
+                "resolution": "2160p",
+            },
+        },
+        {
+            "record_type": "media_source",
+            "data": {
+                "id": "http-src-550",
+                "media_file_id": "http-file-550",
+                "provider": "quark",
+                "share_url": "https://pan.quark.cn/s/fightclub99",
+                "share_id": "fightclub99",
+                "share_file_id": "sfid_550",
+                "share_parent_id": "0",
+                "priority": 1,
+            },
+        },
+        {"record_type": "summary", "data": {"counts": {"media_item": 1}}},
+    ]
+    buf_snap = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf_snap, mode="wb") as gz:
+        for obj in snap_lines:
+            gz.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+    snap_bytes = buf_snap.getvalue()
+
+    buf_art = io.BytesIO()
+    with tarfile.open(fileobj=buf_art, mode="w") as tf:
+        for name, data in (
+            ("v1/movie/550/poster.jpg", _VALID_JPEG),
+            ("v1/movie/550/fanart.jpg", _VALID_JPEG),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    art_bytes = buf_art.getvalue()
+
+    manifest_v10 = json.dumps(
+        {
+            "format": "streamweave-seed-bundle",
+            "version": 1,
+            "generated_at": "2027-01-01T00:00:00Z",
+            "label": "v1.0 全量种子包",
+            "counts": {"media_item": 1, "artwork_files": 2},
+            "files": {
+                "metadata": {"filename": "streamweave-catalog.swsnap.gz", "size_bytes": len(snap_bytes), "sha256": hashlib.sha256(snap_bytes).hexdigest()},
+                "artwork": {"filename": "streamweave-artwork.swart.tar", "size_bytes": len(art_bytes), "sha256": hashlib.sha256(art_bytes).hexdigest()},
+            },
+        }
+    ).encode("utf-8")
+
+    manifest_12 = json.dumps(
+        {
+            "format": "streamweave-seed-bundle",
+            "version": 1,
+            "generated_at": "2027-02-01T00:00:00Z",
+            "label": "1.2 最新元数据包",
+            "counts": {"media_item": 1, "artwork_files": 2},
+            "files": {
+                "metadata": {"filename": "streamweave-catalog.swsnap.gz", "size_bytes": len(snap_bytes), "sha256": hashlib.sha256(snap_bytes).hexdigest()},
+            },
+        }
+    ).encode("utf-8")
+
+    meta_get_calls = 0
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal meta_get_calls
+        p = request.url.path
+        if p == "/":
+            return httpx.Response(
+                200,
+                text='<html><body><a href="v1.0/">v1.0/</a><a href="1.2/">1.2/</a><a href="README.txt">README.txt</a></body></html>',
+            )
+        if p == "/v1.0/manifest.json":
+            return httpx.Response(200, content=manifest_v10)
+        if p == "/1.2/manifest.json":
+            return httpx.Response(200, content=manifest_12)
+        if p in {"/v1.0/streamweave-catalog.swsnap.gz", "/1.2/streamweave-catalog.swsnap.gz"}:
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"Content-Length": str(len(snap_bytes))})
+            meta_get_calls += 1
+            rng = request.headers.get("Range")
+            split_at = len(snap_bytes) // 2
+            if meta_get_calls == 1:
+                return httpx.Response(
+                    200,
+                    headers={"Content-Length": str(len(snap_bytes))},
+                    content=snap_bytes[:split_at],
+                )
+            assert rng == f"bytes={split_at}-"
+            return httpx.Response(
+                206,
+                headers={"Content-Range": f"bytes {split_at}-{len(snap_bytes) - 1}/{len(snap_bytes)}"},
+                content=snap_bytes[split_at:],
+            )
+        if p == "/v1.0/streamweave-artwork.swart.tar":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"Content-Length": str(len(art_bytes))})
+            return httpx.Response(200, headers={"Content-Length": str(len(art_bytes))}, content=art_bytes)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(http_handler)
+    # No Quark cookie at all — HTTP direct source must work cleanly without Quark login!
+    settings = _make_settings(tmp_path, quark_cookie="", quark_adapter_mode="mock")
+    insp = await inspect_seed_source(
+        settings,
+        share_url="http://seed.example.test:18888",
+        http_transport=transport,
+    )
+    assert insp.source_type == "http"
+    assert insp.selected_version == "1.2"
+    assert insp.available_versions == ["1.2", "v1.0"]
+    assert insp.artwork_version == "v1.0"
+    assert insp.metadata_entry is not None
+    assert insp.metadata_entry.download_url == "http://seed.example.test:18888/1.2/streamweave-catalog.swsnap.gz"
+    assert insp.artwork_entry is not None
+    assert insp.artwork_entry.download_url == "http://seed.example.test:18888/v1.0/streamweave-artwork.swart.tar"
+    pub = insp.to_public_dict()
+    assert pub["required_temp_quark_bytes"] == 0
+    assert pub["selected_version"] == "1.2"
+    assert pub["source_type"] == "http"
+
+    # Full pipeline import via HTTP direct source with Range resume & detailed progress reporting
+    observed_stages: dict[str, dict] = {}
+
+    def _capture_progress(phase: str, prog: dict) -> None:
+        observed_stages[prog.get("stage") or ""] = {"phase": phase, **prog}
+
+    summary = await seed_bootstrap_manager.run_import_pipeline(
+        mode="full",
+        share_url="http://seed.example.test:18888/",
+        publish=True,
+        actor="test-http",
+        on_update=_capture_progress,
+        http_transport_override=transport,
+    )
+    assert meta_get_calls == 2
+    assert summary["source_type"] == "http"
+    assert summary["selected_version"] == "1.2"
+    assert summary["artwork_version"] == "v1.0"
+    assert summary["metadata_imported"]["media_item"] == 1
+    assert summary["artwork_extracted"]["extracted"] == 2
+    assert summary["published"]["strm_files"] == 1
+    assert summary["retained_quark_fids"] == []
+
+    # Verify detailed progress payloads across auditing, importing, extracting, and publishing
+    assert "importing_metadata" in observed_stages
+    imp_prog = observed_stages["importing_metadata"]
+    assert imp_prog["percent"] == 100
+    assert "tables" in imp_prog["details"]
+    assert imp_prog["details"]["tables"]["media_item"]["inserted"] == 1
+    assert any(s["key"] == "metadata_import" for s in imp_prog["steps"])
+
+    assert "extracting_artwork" in observed_stages
+    ext_prog = observed_stages["extracting_artwork"]
+    assert ext_prog["percent"] == 100
+    assert "搏击俱乐部" in ext_prog["current_target"]
+
+    assert "publishing" in observed_stages
+    pub_prog = observed_stages["publishing"]
+    assert pub_prog["details"]["strm_files"] == 1
+    assert "搏击俱乐部" in pub_prog["current_target"] or pub_prog["details"]["movies"] == 1
+
+    session.expire_all()
+    assert await is_seed_cold_start_hold_active(session) is False
+    item = (await session.scalars(select(MediaItem).where(MediaItem.tmdb_id == "550"))).first()
+    assert item is not None
+    assert json.loads(item.extra_meta or "{}").get("artwork_cached") is True
+
+
+@pytest.mark.asyncio
+async def test_dashboard_summary_reads_live_progress_when_seed_bootstrap_busy(client, auth_headers):
+    """Regression test: /dashboard/summary must not fail when seed_bootstrap_manager is busy."""
+    seed_bootstrap_manager._live_phase = "正在导入影视作品（100/200）"
+    seed_bootstrap_manager._live_progress = {
+        "stage": "importing_metadata",
+        "percent": 50,
+        "current_step": "导入目录与搜索索引",
+        "current_target": "影视作品 · 盗梦空间 (2010)",
+    }
+    try:
+        live = await seed_bootstrap_manager.read_live_progress()
+        assert live is not None
+        assert live["phase"] == "正在导入影视作品（100/200）"
+        assert live["progress"]["percent"] == 50
+
+        with patch.object(seed_bootstrap_manager, "is_busy", new=AsyncMock(return_value=True)):
+            resp = await client.get("/api/v1/dashboard/summary", headers=auth_headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["seed_bootstrap"]["busy"] is True
+        assert body["seed_bootstrap"]["phase"] == "正在导入影视作品（100/200）"
+    finally:
+        seed_bootstrap_manager._live_phase = ""
+        seed_bootstrap_manager._live_progress = None
+
+
+def test_seed_local_disk_space_precheck_and_inspect_fields(tmp_path: Path):
+    from internal.catalog.seed_bundle import (
+        InsufficientLocalSpaceError,
+        SeedFileEntry,
+        SeedInspection,
+        check_local_disk_space_for_entry,
+    )
+
+    meta_entry = SeedFileEntry(
+        kind="metadata",
+        filename="streamweave-catalog.swsnap.gz",
+        fid="m1",
+        size_bytes=120 * 1024 * 1024,
+        share_fid_token="",
+    )
+    art_entry = SeedFileEntry(
+        kind="artwork",
+        filename="streamweave-artwork.swart.tar",
+        fid="a1",
+        size_bytes=20 * 1024**3,
+        share_fid_token="",
+    )
+    insp = SeedInspection(
+        share_url="http://seed.example.test:18888/",
+        pwd_id="http",
+        stoken="",
+        manifest=None,
+        manifest_entry=None,
+        metadata_entry=meta_entry,
+        artwork_entry=art_entry,
+        source_type="http",
+    )
+
+    # Same filesystem with only 25 GiB free: enough for metadata, NOT enough for 20 GiB download + 20 GiB extract
+    pub_tight = insp.to_public_dict(
+        local_download_free_bytes=25 * 1024**3,
+        local_media_free_bytes=25 * 1024**3,
+        local_same_fs=True,
+    )
+    assert pub_tight["local_enough_space_for_metadata"] is True
+    assert pub_tight["local_enough_space_for_artwork"] is False
+    assert pub_tight["local_enough_space_for_full"] is False
+    assert pub_tight["local_required_bytes_for_full"] > 40 * 1024**3
+
+    # Same filesystem with 50 GiB free: enough for full
+    pub_ok = insp.to_public_dict(
+        local_download_free_bytes=50 * 1024**3,
+        local_media_free_bytes=50 * 1024**3,
+        local_same_fs=True,
+    )
+    assert pub_ok["local_enough_space_for_full"] is True
+
+    # Pre-check raises InsufficientLocalSpaceError immediately when local free space is tight
+    with patch("internal.catalog.seed_bundle.get_local_free_bytes", return_value=2 * 1024**3):
+        with pytest.raises(InsufficientLocalSpaceError, match="本机磁盘剩余空间不足"):
+            check_local_disk_space_for_entry(
+                entry=art_entry,
+                dest_path=tmp_path / "dl" / art_entry.filename,
+                media_root=tmp_path / "media",
+                include_extract=True,
+            )
+
+
+@pytest.mark.asyncio
+async def test_seed_bootstrap_full_publishes_metadata_when_artwork_lacks_space(session, tmp_path: Path):
+    """Regression: if artwork fails due to insufficient local disk space, STRM/NFO must STILL be published."""
+    import gzip
+    from internal.catalog.seed_bundle import InsufficientLocalSpaceError
+
+    snap_lines = [
+        {
+            "record_type": "manifest",
+            "data": {
+                "format": "streamweave-catalog-snapshot",
+                "version": 1,
+                "scope": "full",
+                "sanitized": True,
+                "artwork_included": False,
+            },
+        },
+        {
+            "record_type": "media_item",
+            "data": {
+                "id": "seed-item-space-1",
+                "media_type": "movie",
+                "title": "星际穿越",
+                "original_title": "Interstellar",
+                "year": 2014,
+                "overview": "科幻经典",
+                "countries": json.dumps(["美国"]),
+                "poster_path": "https://image.tmdb.org/t/p/original/interstellar_poster.jpg",
+                "backdrop_path": "https://image.tmdb.org/t/p/original/interstellar_fanart.jpg",
+                "tmdb_id": "157336",
+                "extra_meta": json.dumps({"metadata_hydrated": True, "publishable": True}),
+            },
+        },
+        {
+            "record_type": "media_file",
+            "data": {
+                "id": "seed-file-space-1",
+                "media_item_id": "seed-item-space-1",
+                "episode_id": None,
+                "filename": "Interstellar.2014.2160p.mkv",
+                "file_size": 12 * 1024**3,
+                "resolution": "2160p",
+            },
+        },
+        {
+            "record_type": "media_source",
+            "data": {
+                "id": "seed-src-space-1",
+                "media_file_id": "seed-file-space-1",
+                "provider": "quark",
+                "share_url": "https://pan.quark.cn/s/interstellar1",
+                "share_id": "interstellar1",
+                "share_file_id": "sfid_157336",
+                "share_parent_id": "0",
+                "priority": 1,
+            },
+        },
+        {"record_type": "summary", "data": {"counts": {"media_item": 1}}},
+    ]
+    buf_snap = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf_snap, mode="wb") as gz:
+        for obj in snap_lines:
+            gz.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+    snap_bytes = buf_snap.getvalue()
+
+    manifest_bytes = json.dumps(
+        {
+            "format": "streamweave-seed-bundle",
+            "version": 1,
+            "generated_at": "2027-01-02T12:00:00Z",
+            "label": "满盘兜底测试包",
+            "counts": {"media_item": 1, "artwork_files": 99999},
+            "files": {
+                "metadata": {
+                    "filename": "streamweave-catalog.swsnap.gz",
+                    "size_bytes": len(snap_bytes),
+                    "sha256": hashlib.sha256(snap_bytes).hexdigest(),
+                },
+                "artwork": {
+                    "filename": "streamweave-artwork.swart.tar",
+                    "size_bytes": 25 * 1024**3,
+                    "sha256": "0" * 64,
+                },
+            },
+        }
+    ).encode("utf-8")
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(200, text='<a href="v1.0/">v1.0/</a>')
+        if request.url.path == "/v1.0/manifest.json":
+            return httpx.Response(200, content=manifest_bytes)
+        if request.url.path == "/v1.0/streamweave-catalog.swsnap.gz":
+            return httpx.Response(200, headers={"Content-Length": str(len(snap_bytes))}, content=snap_bytes)
+        if request.url.path == "/v1.0/streamweave-artwork.swart.tar":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"Content-Length": str(25 * 1024**3)})
+            return httpx.Response(500)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(http_handler)
+
+    def _fake_space_check(*, entry, dest_path, media_root=None, include_extract=False):
+        if entry.kind == "artwork":
+            raise InsufficientLocalSpaceError(
+                50 * 1024**3,
+                10 * 1024**3,
+                entry.filename,
+                stage_label="下载并解压",
+            )
+
+    with patch("internal.catalog.seed_bootstrap.check_local_disk_space_for_entry", side_effect=_fake_space_check):
+        summary = await seed_bootstrap_manager.run_import_pipeline(
+            mode="full",
+            share_url="http://seed.example.test:18888/",
+            publish=True,
+            actor="test-space-fallback",
+            http_transport_override=transport,
+        )
+
+    assert summary["metadata_imported"]["media_item"] == 1
+    assert summary["published"] is not None
+    assert summary["published"]["strm_files"] == 1
+    assert summary.get("artwork_error") and "本机磁盘剩余空间不足" in summary["artwork_error"]
+
+    session.expire_all()
+    state = await ensure_seed_bootstrap_state(session)
+    assert state["metadata_imported"] is True
+    assert state["artwork_imported"] is False
+    assert state["decision"] == "partial_metadata_only"
+
+
 

@@ -8,15 +8,17 @@ personal copies, and operational logs are never queried or written.
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import unquote, urlparse
 
 from sqlalchemy import select
@@ -805,6 +807,7 @@ def audit_snapshot_archive(
     *,
     forbidden_literals: list[tuple[str, str]] | None = None,
     max_findings: int = 50,
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> SnapshotAuditReport:
     """Decompress and audit every line of a `.swsnap.gz` snapshot for sensitive leaks."""
     archive_path = Path(archive_path)
@@ -834,6 +837,8 @@ def audit_snapshot_archive(
         "summary",
     }
 
+    last_emit = 0.0
+    last_rtype = ""
     with gzip.open(archive_path, "rt", encoding="utf-8") as gz:
         for line_no, raw_line in enumerate(gz, start=1):
             report.lines_scanned += 1
@@ -850,6 +855,7 @@ def audit_snapshot_archive(
                 continue
 
             report.record_counts[rtype] = report.record_counts.get(rtype, 0) + 1
+            last_rtype = rtype
             if rtype not in allowed_record_types and len(report.findings) < max_findings:
                 report.findings.append(SnapshotAuditFinding(line_no, f"disallowed_record_type:{rtype}", rtype))
 
@@ -864,6 +870,15 @@ def audit_snapshot_archive(
                     if len(report.findings) < max_findings:
                         report.findings.append(SnapshotAuditFinding(line_no, f"env_secret:{label}", rtype))
 
+            if progress_cb is not None and (report.lines_scanned % 20000 == 0):
+                now = time.monotonic()
+                if (now - last_emit) >= 0.35:
+                    last_emit = now
+                    progress_cb(report.lines_scanned, last_rtype)
+
+    if progress_cb is not None:
+        progress_cb(report.lines_scanned, last_rtype or "summary")
+
     return report
 
 
@@ -876,11 +891,25 @@ def _parse_date(raw: str | None) -> date | None:
         return None
 
 
+SNAPSHOT_RECORD_LABELS: dict[str, str] = {
+    "media_item": "影视作品",
+    "media_episode": "剧集分集",
+    "media_person": "演职人员",
+    "media_credit": "演职员关联",
+    "media_file": "媒体文件",
+    "media_source": "夸克资源源",
+    "catalog_target": "榜单映射",
+    "search_index": "搜索索引",
+}
+
+
 async def import_catalog_snapshot(
     session: AsyncSession,
     archive_path: Path,
     *,
     import_search_index: bool = True,
+    expected_counts: dict[str, int] | None = None,
+    progress_cb: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> dict[str, int]:
     """Safely merge a sanitized `.swsnap.gz` snapshot into the local DB without clobbering existing data."""
     counts = {
@@ -893,6 +922,50 @@ async def import_catalog_snapshot(
         "catalog_target": 0,
         "search_index": 0,
     }
+    processed_by_type = {k: 0 for k in counts}
+    expected_map: dict[str, int] = {}
+    if isinstance(expected_counts, dict):
+        for k in counts:
+            if k == "search_index" and not import_search_index:
+                expected_map[k] = 0
+            else:
+                expected_map[k] = max(0, int(expected_counts.get(k) or 0))
+    total_expected = sum(expected_map.values())
+    total_processed = 0
+    current_type = ""
+    current_sample = ""
+    last_emit = 0.0
+
+    async def _emit_progress(force: bool = False) -> None:
+        nonlocal last_emit
+        if progress_cb is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit) < 0.45:
+            return
+        last_emit = now
+        tables_summary = {
+            k: {
+                "label": SNAPSHOT_RECORD_LABELS[k],
+                "processed": processed_by_type[k],
+                "inserted": counts[k],
+                "total": expected_map.get(k, 0),
+            }
+            for k in counts
+            if k != "search_index" or import_search_index
+        }
+        payload = {
+            "processed": total_processed,
+            "total": total_expected,
+            "current_type": current_type,
+            "current_label": SNAPSHOT_RECORD_LABELS.get(current_type, current_type),
+            "current_sample": current_sample,
+            "tables": tables_summary,
+            "counts": dict(counts),
+        }
+        res = progress_cb(payload)
+        if asyncio.iscoroutine(res):
+            await res
     # Load existing primary keys / dedup maps in memory for idempotent merge
     existing_items = set((await session.scalars(select(MediaItem.id))).all())
     existing_tmdb_items = {
@@ -963,11 +1036,25 @@ async def import_catalog_snapshot(
             obj = json.loads(line)
             rtype = obj.get("record_type")
             data = obj.get("data") or {}
+            if rtype in processed_by_type and (rtype != "search_index" or import_search_index):
+                switched = rtype != current_type
+                current_type = rtype
+                processed_by_type[rtype] += 1
+                total_processed += 1
+                if switched:
+                    current_sample = ""
+                    await _emit_progress(force=True)
+                elif total_processed % 500 == 0:
+                    await _emit_progress(force=False)
 
             if rtype == "media_item":
                 src_id = str(data["id"])
                 mtype = MediaType(data["media_type"])
                 tmdb_id = data.get("tmdb_id")
+                title_str = str(data.get("title") or "").strip()
+                if title_str:
+                    yr = data.get("year")
+                    current_sample = f"{title_str} ({yr})" if yr else title_str
                 if src_id in existing_items:
                     item_id_remap[src_id] = src_id
                     continue
@@ -1186,9 +1273,12 @@ async def import_catalog_snapshot(
                 clean_url, _ = sanitize_public_share_url(data.get("share_url"))
                 if not clean_url or clean_url in existing_index_urls:
                     continue
+                raw_t = str(data.get("raw_title") or "")[:600]
+                if raw_t:
+                    current_sample = raw_t[:60]
                 pending_search_batch.append(
                     SearchCandidate(
-                        title=str(data.get("raw_title") or "")[:600],
+                        title=raw_t,
                         share_url=clean_url,
                         source_channel="snapshot",
                     )
@@ -1196,7 +1286,9 @@ async def import_catalog_snapshot(
                 existing_index_urls.add(clean_url)
                 if len(pending_search_batch) >= 500:
                     await _flush_search_batch()
+                    await _emit_progress(force=False)
 
     await _flush_search_batch()
     await session.flush()
+    await _emit_progress(force=True)
     return counts

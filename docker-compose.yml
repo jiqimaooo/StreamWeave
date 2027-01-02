@@ -59,6 +59,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.api
+    image: ${STREAMWEAVE_API_IMAGE:-streamweave_streamweave-api}
     container_name: sw-api
     env_file: .env
     environment:

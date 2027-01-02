@@ -1,25 +1,95 @@
-name: Release Container Images
+name: Release Container Images & Bundles
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional extra image tag (e.g. v0.1.0)'
+        description: 'Optional extra release/image tag (e.g. v1.0.0)'
         required: false
         default: ''
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      owner_lower: ${{ steps.meta.outputs.owner_lower }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      git_sha: ${{ steps.meta.outputs.git_sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      build_time: ${{ steps.meta.outputs.build_time }}
+      channel: ${{ steps.meta.outputs.channel }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Compute build and release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          BASE_VERSION="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          GIT_SHA="${GITHUB_SHA}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            CHANNEL="stable"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            APP_VERSION="${GITHUB_REF_NAME}"
+            IS_PRERELEASE="false"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            RELEASE_TAG="${INPUT_TAG}"
+            APP_VERSION="${INPUT_TAG}"
+            if [[ "${INPUT_TAG}" == v* ]]; then
+              CHANNEL="stable"
+              IS_PRERELEASE="false"
+            else
+              CHANNEL="main"
+              IS_PRERELEASE="true"
+            fi
+          else
+            CHANNEL="main"
+            RELEASE_TAG="latest"
+            APP_VERSION="${BASE_VERSION}+${SHORT_SHA}"
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "owner_lower=${OWNER_LOWER}"
+            echo "base_version=${BASE_VERSION}"
+            echo "app_version=${APP_VERSION}"
+            echo "git_sha=${GIT_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "build_time=${BUILD_TIME}"
+            echo "channel=${CHANNEL}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
   build-and-push:
+    needs: prepare
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -31,6 +101,8 @@ jobs:
             dockerfile: Dockerfile.worker
           - service: web
             dockerfile: Dockerfile.web
+          - service: updater
+            dockerfile: Dockerfile.updater
 
     steps:
       - name: Checkout repository
@@ -51,25 +123,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute lowercase image name
-        id: repo
-        run: |
-          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          echo "image=${REGISTRY}/${OWNER_LOWER}/streamweave-${{ matrix.service }}" >> "$GITHUB_OUTPUT"
-
       - name: Extract Docker metadata
-        id: meta
+        id: docker_meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.repo.outputs.image }}
+          images: ${{ env.REGISTRY }}/${{ needs.prepare.outputs.owner_lower }}/streamweave-${{ matrix.service }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ github.ref_name }},enable=${{ github.ref_type == 'tag' }}
+            type=raw,value=latest,enable=${{ github.ref_name == 'main' || github.ref_type == 'tag' }}
+            type=raw,value=main,enable=${{ github.ref_name == 'main' }}
+            type=raw,value=sha-${{ needs.prepare.outputs.short_sha }}
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
           labels: |
             org.opencontainers.image.licenses=GPL-3.0-or-later
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.app_version }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.git_sha }}
+            org.opencontainers.image.created=${{ needs.prepare.outputs.build_time }}
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
@@ -78,7 +150,210 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ needs.prepare.outputs.app_version }}
+            APP_GIT_SHA=${{ needs.prepare.outputs.git_sha }}
+            APP_BUILD_TIME=${{ needs.prepare.outputs.build_time }}
+            APP_BUILD_SOURCE=ghcr
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  publish-release:
+    needs: [prepare, build-and-push]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 20
+
+      - name: Package prebuilt deployment bundle and release manifest
+        env:
+          OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
+          BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          GIT_SHA: ${{ needs.prepare.outputs.git_sha }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          STAGE_DIR="${RUNNER_TEMP}/bundle-stage/StreamWeave"
+          rm -rf "${OUT_DIR}" "${RUNNER_TEMP}/bundle-stage"
+          mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
+
+          for f in \
+            docker-compose.yml \
+            docker-compose.prebuilt.yml \
+            docker-compose.updater.yml \
+            docker-compose.emby-proxy.yml \
+            docker-compose.hwaccel.yml \
+            .env.example \
+            pyproject.toml \
+            README.md \
+            README_EN.md \
+            LICENSE \
+            THIRD_PARTY_NOTICES.md; do
+            if [[ -f "$f" ]]; then
+              cp "$f" "${STAGE_DIR}/"
+            fi
+          done
+
+          if [[ -d seed ]]; then
+            cp -R seed "${STAGE_DIR}/seed"
+          fi
+
+          mkdir -p "${STAGE_DIR}/scripts"
+          for item in scripts/*; do
+            base="$(basename "$item")"
+            [[ "$base" == "local" || "$base" == "__pycache__" ]] && continue
+            cp -R "$item" "${STAGE_DIR}/scripts/"
+          done
+          find "${STAGE_DIR}" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+          find "${STAGE_DIR}" -name '*.pyc' -delete 2>/dev/null || true
+          chmod +x "${STAGE_DIR}/scripts/"*.sh 2>/dev/null || true
+
+          export COMMIT_MSG="$(git log -1 --pretty=%s)"
+          RECENT_COMMITS="$(git log -n 10 --pretty='- %h %s')"
+          BUNDLE_NAME="streamweave-deploy-${RELEASE_TAG}.tar.gz"
+          IMAGE_TAG="${RELEASE_TAG}"
+
+          python3 - "${OUT_DIR}/RELEASE_MANIFEST.json" "${STAGE_DIR}/RELEASE_MANIFEST.json" <<'PY'
+          import json, os, pathlib, sys
+
+          repo = os.environ["REPO_FULL"]
+          owner = os.environ["OWNER_LOWER"]
+          tag = os.environ["RELEASE_TAG"]
+          short_sha = os.environ["SHORT_SHA"]
+          registry = f"ghcr.io/{owner}"
+
+          payload = {
+              "schema_version": 1,
+              "channel": os.environ["CHANNEL"],
+              "version": os.environ["APP_VERSION"],
+              "base_version": os.environ["BASE_VERSION"],
+              "tag": tag,
+              "git_sha": os.environ["GIT_SHA"],
+              "short_sha": short_sha,
+              "build_time": os.environ["BUILD_TIME"],
+              "repository": repo,
+              "commit_message": os.environ.get("COMMIT_MSG", ""),
+              "deploy_bundle": f"streamweave-deploy-{tag}.tar.gz",
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "images": {
+                  "api": f"{registry}/streamweave-api:{tag}",
+                  "worker": f"{registry}/streamweave-worker:{tag}",
+                  "web": f"{registry}/streamweave-web:{tag}",
+                  "updater": f"{registry}/streamweave-updater:{tag}",
+              },
+              "sha_images": {
+                  "api": f"{registry}/streamweave-api:sha-{short_sha}",
+                  "worker": f"{registry}/streamweave-worker:sha-{short_sha}",
+                  "web": f"{registry}/streamweave-web:sha-{short_sha}",
+                  "updater": f"{registry}/streamweave-updater:sha-{short_sha}",
+              },
+          }
+          text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+          for out_path in sys.argv[1:]:
+              pathlib.Path(out_path).write_text(text, encoding="utf-8")
+          PY
+
+          tar -czf "${OUT_DIR}/${BUNDLE_NAME}" -C "${RUNNER_TEMP}/bundle-stage" StreamWeave
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum "${BUNDLE_NAME}" RELEASE_MANIFEST.json > SHA256SUMS.txt
+          )
+
+          cat > "${OUT_DIR}/RELEASE_NOTES.md" <<EOF
+          ## StreamWeave 自动构建发布（\`${APP_VERSION}\`）
+
+          - **构建通道**: \`${CHANNEL}\`
+          - **版本标识**: \`${APP_VERSION}\`（Commit \`${SHORT_SHA}\`）
+          - **构建时间 (UTC)**: \`${BUILD_TIME}\`
+          - **支持架构**: \`linux/amd64\`, \`linux/arm64\`
+
+          ### 预构建容器镜像（GHCR）
+
+          | 服务 | 镜像地址 |
+          | --- | --- |
+          | API / 播放代理 | \`ghcr.io/${OWNER_LOWER}/streamweave-api:${IMAGE_TAG}\` |
+          | Worker 调度器 | \`ghcr.io/${OWNER_LOWER}/streamweave-worker:${IMAGE_TAG}\` |
+          | Web 管理后台 | \`ghcr.io/${OWNER_LOWER}/streamweave-web:${IMAGE_TAG}\` |
+          | 隔离在线更新器 | \`ghcr.io/${OWNER_LOWER}/streamweave-updater:${IMAGE_TAG}\` |
+
+          ### 极速安装 / 升级命令
+
+          \`\`\`bash
+          # 方式 1：一键交互式安装（选择预构建极速安装，免本地编译）
+          (curl -fsSL https://raw.githubusercontent.com/${REPO_FULL}/main/scripts/install.sh 2>/dev/null || wget -qO- https://raw.githubusercontent.com/${REPO_FULL}/main/scripts/install.sh) | bash -s -- --mode prebuilt --tag ${IMAGE_TAG}
+
+          # 方式 2：已有实例命令行更新（或在 Web 后台「系统设置 → 系统更新」一键升级）
+          ./scripts/update.sh --tag ${IMAGE_TAG}
+          \`\`\`
+
+          ### 近期提交记录
+
+          ${RECENT_COMMITS}
+          EOF
+
+      - name: Update rolling tag for main branch builds
+        if: needs.prepare.outputs.release_tag == 'latest'
+        env:
+          GIT_SHA: ${{ needs.prepare.outputs.git_sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "${GIT_SHA}"
+          git push origin refs/tags/latest --force
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          BUNDLE_NAME="streamweave-deploy-${RELEASE_TAG}.tar.gz"
+
+          if [[ "${RELEASE_TAG}" == "latest" ]]; then
+            TITLE="StreamWeave Latest Build (main)"
+          else
+            TITLE="StreamWeave ${RELEASE_TAG}"
+          fi
+
+          if gh release view "${RELEASE_TAG}" --repo "${REPO_FULL}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${REPO_FULL}" \
+              --title "${TITLE}" \
+              --notes-file "${OUT_DIR}/RELEASE_NOTES.md"
+            gh release upload "${RELEASE_TAG}" \
+              "${OUT_DIR}/${BUNDLE_NAME}" \
+              "${OUT_DIR}/RELEASE_MANIFEST.json" \
+              "${OUT_DIR}/SHA256SUMS.txt" \
+              --repo "${REPO_FULL}" \
+              --clobber
+          else
+            FLAGS=()
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              FLAGS+=(--prerelease --latest=false)
+            else
+              FLAGS+=(--latest)
+            fi
+            gh release create "${RELEASE_TAG}" \
+              "${OUT_DIR}/${BUNDLE_NAME}" \
+              "${OUT_DIR}/RELEASE_MANIFEST.json" \
+              "${OUT_DIR}/SHA256SUMS.txt" \
+              --repo "${REPO_FULL}" \
+              --title "${TITLE}" \
+              --notes-file "${OUT_DIR}/RELEASE_NOTES.md" \
+              "${FLAGS[@]}"
+          fi

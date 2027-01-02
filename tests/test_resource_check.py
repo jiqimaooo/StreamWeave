@@ -250,7 +250,7 @@ async def test_saved_copy_unknown_is_preserved_and_confirmed_invalid_copy_queues
     assert result["invalid_copies"] == 1 and result["unknown"] == 1
     assert (await session.get(PersonalCopy, "c0")).status == CopyStatus.ready
     assert (await session.get(PersonalCopy, "c1")).status == CopyStatus.missing
-    assert queue.call_args.args[0] == "f01" and not queue.call_args.kwargs
+    assert queue.call_args.args[0] == "f01" and queue.call_args.kwargs == {"resource_only": True}
 
 
 async def test_disabled_auto_repair_does_not_queue_and_can_be_enabled_later(session, monkeypatch):

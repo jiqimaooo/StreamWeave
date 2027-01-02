@@ -16,7 +16,7 @@ def create_env(output: Path) -> None:
     values = {
         name: secrets.token_urlsafe(32)
         for name in (
-            "SECRET_KEY", "ENCRYPTION_KEY", "PLAY_TOKEN", "POSTGRES_PASSWORD"
+            "SECRET_KEY", "ENCRYPTION_KEY", "PLAY_TOKEN", "POSTGRES_PASSWORD", "UPDATER_SECRET"
         )
     }
     values["ADMIN_PASSWORD"] = "admin"

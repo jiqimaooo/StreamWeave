@@ -14,6 +14,7 @@ import {
   BoltIcon,
   BrandMark,
   ChevronRightIcon,
+  DownloadIcon,
   FilmIcon,
   GaugeIcon,
   InboxIcon,
@@ -58,6 +59,15 @@ export type GlobalSummary = {
     phase: string;
     metadata_imported: boolean;
     artwork_imported: boolean;
+  };
+  update_status?: {
+    current_version: string;
+    current_short_sha: string;
+    install_mode: string;
+    latest_version: string | null;
+    latest_tag: string | null;
+    update_available: boolean;
+    checked_at: string | null;
   };
 };
 
@@ -263,10 +273,21 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                   <span className="hidden sm:inline">Worker 离线</span>
                 </button>
               )}
+              {summary?.update_status?.update_available && (
+                <button
+                  type="button"
+                  onClick={() => navigate("/settings?section=update")}
+                  className="sw-focus inline-flex items-center gap-1.5 rounded-full border border-accent-line bg-accent-soft px-2 py-1 text-2xs font-medium text-accent-ink transition hover:opacity-85 sm:px-2.5"
+                  title={`发现新版本 ${summary.update_status.latest_version || summary.update_status.latest_tag || ""}，点击前往系统更新`}
+                >
+                  <DownloadIcon className="size-3.5" />
+                  <span className="hidden sm:inline">有新版本</span>
+                </button>
+              )}
               {summary?.quark_cookie_expired && (
                 <button
                   type="button"
-                  onClick={() => navigate("/settings")}
+                  onClick={() => navigate("/settings?section=quark")}
                   className="sw-focus inline-flex items-center gap-1.5 rounded-full border border-caution-line bg-caution-soft px-2 py-1 text-2xs font-medium text-caution-ink transition hover:opacity-85 sm:px-2.5"
                   title="夸克账号凭据已过期，点击前往系统设置重新扫码登录"
                 >

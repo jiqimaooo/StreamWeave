@@ -304,8 +304,8 @@ async def _cmd_interactive(args: argparse.Namespace) -> int:
     share_password = args.share_password if args.share_password is not None else (settings.seed_bundle_share_password or "")
 
     if not share_url:
-        print("\n[提示] 当前未配置默认种子包夸克分享链接。")
-        entered = _prompt("请输入夸克公开分享文件夹链接（直接回车跳过，稍后在 Web 后台配置）")
+        print("\n[提示] 当前未配置默认种子包链接。")
+        entered = _prompt("请输入夸克公开分享文件夹链接或 HTTP/HTTPS 直链目录（直接回车跳过，稍后在 Web 后台配置）")
         if not entered:
             print("[提示] 已跳过种子包导入，自动刮削任务保持暂缓待命，可随时在 Web 后台配置并导入。")
             return 0
@@ -339,6 +339,10 @@ async def _cmd_interactive(args: argparse.Namespace) -> int:
     manifest = info.get("manifest")
 
     print("\n检测到可用种子数据包：")
+    if info.get("selected_version"):
+        vers = info.get("available_versions") or []
+        ver_extra = f"（共检测到 {len(vers)} 个版本：{', '.join(vers[:5])}）" if len(vers) > 1 else ""
+        print(f"  - 自动选中 : {info['selected_version']}{ver_extra}")
     if manifest:
         counts = manifest.get("counts") or {}
         print(

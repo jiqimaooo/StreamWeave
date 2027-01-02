@@ -1,0 +1,24 @@
+# Prebuilt multi-arch container image overlay (linux/amd64, linux/arm64)
+# Published automatically to GitHub Container Registry (ghcr.io) on pushes to main and v* tags.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml pull
+#   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d --no-build
+#
+# Note:
+#   When combining with docker-compose.emby-proxy.yml or docker-compose.updater.yml,
+#   set STREAMWEAVE_API_IMAGE and STREAMWEAVE_UPDATER_IMAGE in .env (install.sh / update.sh
+#   keeps them synchronized with STREAMWEAVE_IMAGE_REGISTRY and STREAMWEAVE_IMAGE_TAG).
+
+services:
+  streamweave-migrate:
+    image: ${STREAMWEAVE_IMAGE_REGISTRY:-ghcr.io/jiqimaooo}/streamweave-worker:${STREAMWEAVE_IMAGE_TAG:-latest}
+
+  streamweave-api:
+    image: ${STREAMWEAVE_IMAGE_REGISTRY:-ghcr.io/jiqimaooo}/streamweave-api:${STREAMWEAVE_IMAGE_TAG:-latest}
+
+  streamweave-worker:
+    image: ${STREAMWEAVE_IMAGE_REGISTRY:-ghcr.io/jiqimaooo}/streamweave-worker:${STREAMWEAVE_IMAGE_TAG:-latest}
+
+  streamweave-web:
+    image: ${STREAMWEAVE_IMAGE_REGISTRY:-ghcr.io/jiqimaooo}/streamweave-web:${STREAMWEAVE_IMAGE_TAG:-latest}

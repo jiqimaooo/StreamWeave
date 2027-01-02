@@ -18,6 +18,7 @@ from internal.common.logging import setup_logging
 from internal.common.redis import close_redis_client, get_redis_client
 from adapters.quark.factory import shutdown_quark_adapters
 from internal.config.settings import get_settings, warn_unknown_env_keys
+from internal.version import get_build_info
 from internal.db.base import close_db, get_session_factory, init_db
 from internal.db.models import AdminUser
 from internal.security.auth import REFRESHED_TOKEN_HEADER, hash_password
@@ -111,7 +112,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="StreamWeave API",
-    version="0.1.0",
+    version=get_build_info(app_settings)["base_version"],
     description="Cloud-drive STRM discovery, publishing, and playback service",
     lifespan=lifespan,
 )
@@ -148,11 +149,16 @@ app.include_router(tasks.router, prefix="/api/v1")
 
 @app.get("/health")
 async def health():
+    build = get_build_info(app_settings)
     return {
         "status": "ok",
         "app": app_settings.app_name,
         "quark_mode": app_settings.quark_adapter_mode,
-        "version": "0.1.0",
+        "version": build["version"],
+        "git_sha": build["git_sha"],
+        "build_time": build["build_time"],
+        "install_mode": build["install_mode"],
+        "image_tag": build["image_tag"],
     }
 
 

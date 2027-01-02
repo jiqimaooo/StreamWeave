@@ -1,0 +1,37 @@
+# Optional isolated online-updater sidecar (sw-updater).
+#
+# Security boundaries:
+#   - No host ports published; reachable only from internal Compose network (http://streamweave-updater:8099).
+#   - Authenticated via a dedicated 32-byte random UPDATER_SECRET header (X-Updater-Token).
+#   - Keeps /var/run/docker.sock strictly out of sw-api and only executes whitelisted StreamWeave
+#     pull/build/migrate/recreate/rollback operations.
+#   - Mounts STREAMWEAVE_HOST_DIR at the exact same absolute path inside the container so Docker
+#     Compose resolves host bind mounts (./data/*) identically to the host.
+
+services:
+  streamweave-api:
+    environment:
+      UPDATER_URL: http://streamweave-updater:8099
+
+  streamweave-updater:
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    image: ${STREAMWEAVE_UPDATER_IMAGE:-streamweave_streamweave-updater}
+    container_name: sw-updater
+    env_file: .env
+    environment:
+      UPDATER_HOST: 0.0.0.0
+      UPDATER_PORT: "8099"
+      STREAMWEAVE_HOST_DIR: ${STREAMWEAVE_HOST_DIR:?Set STREAMWEAVE_HOST_DIR to the absolute host path of StreamWeave}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${STREAMWEAVE_HOST_DIR:?Set STREAMWEAVE_HOST_DIR to the absolute host path of StreamWeave}:${STREAMWEAVE_HOST_DIR:?Set STREAMWEAVE_HOST_DIR to the absolute host path of StreamWeave}
+    networks:
+      - default
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

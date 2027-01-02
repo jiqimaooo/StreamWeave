@@ -698,7 +698,7 @@ async def record_quark_cookie_expired(session: AsyncSession, detail: str) -> Inc
         title="夸克账号凭据可能已过期",
         message=f"转存或播放请求返回未登录/认证失败，请前往系统设置重新扫码登录夸克网盘。详情：{redact_text(detail)[:500]}",
         context={"category": "quark_auth"},
-        action_path="/settings",
+        action_path="/settings?section=quark",
         severity="error",
     )
 

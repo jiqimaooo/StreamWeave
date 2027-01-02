@@ -51,6 +51,18 @@ def invalidate_quark_storage_cache() -> None:
     _quark_storage_cache = None
 
 
+def invalidate_catalog_cache(media_library_path: Path | None = None) -> None:
+    """Clear in-memory and on-disk dashboard catalog stats cache after library rebuilds."""
+    global _catalog_cache
+    _catalog_cache = None
+    if media_library_path is not None:
+        cache_file = _cache_path(Path(media_library_path) / "STRM")
+        try:
+            cache_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 async def _probe_external_services(settings) -> tuple[dict, dict]:
     global _service_probe_cache
     fingerprint = (
@@ -270,6 +282,7 @@ async def global_summary(db: DbSession, admin: CurrentAdmin):
         WatchlistEntry,
     )
     from internal.monitoring import SCHEDULED_TASK_KEYS, MANUAL_TASK_KEY
+    from internal.updater import update_service
     from internal.worker_health import worker_status
 
     settings = await get_effective_settings(db)
@@ -360,6 +373,7 @@ async def global_summary(db: DbSession, admin: CurrentAdmin):
             "metadata_imported": bool(seed_state.get("metadata_imported")),
             "artwork_imported": bool(seed_state.get("artwork_imported")),
         },
+        "update_status": update_service.get_cached_summary(settings),
     }
 
 
@@ -510,21 +524,25 @@ async def onboarding_status(db: DbSession, admin: CurrentAdmin):
                 else ("夸克账号凭据已配置" if quark_ready else "扫码登录夸克 App 自动获取并加密保存 Cookie")
             ),
             "ready": quark_ready,
-            "action_path": "/settings",
+            "action_path": "/settings?section=quark",
         },
         {
             "key": "tmdb",
             "title": "配置 TMDB 凭据",
             "desc": "用于统一影片 ID、中文元数据与上映校验" if not tmdb_ready else "TMDB 凭据已配置",
             "ready": tmdb_ready,
-            "action_path": "/settings",
+            "action_path": "/settings?section=tmdb",
         },
         {
             "key": "emby",
             "title": "连接 Emby 服务器",
-            "desc": "用于自动建库、排序与增量刷新媒体库" if not emby_ready else "Emby API 连接已配置",
+            "desc": (
+                "输入 Emby 管理员账号密码即可一键自动获取 API Key 并建库"
+                if not emby_ready
+                else "Emby API 连接已配置"
+            ),
             "ready": emby_ready,
-            "action_path": "/settings",
+            "action_path": "/settings?section=emby",
         },
         {
             "key": "search_sources",

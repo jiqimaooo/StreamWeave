@@ -38,6 +38,11 @@ from internal.discovery.douban_wish import (
     auth_incident_key,
     encrypt_binding_cookie,
 )
+from internal.emby.bootstrap import (
+    DEFAULT_EMBY_ADMIN_USERNAME,
+    EmbyBootstrapError,
+    bootstrap_emby,
+)
 from internal.emby.client import EmbyClient
 from internal.incidents import resolve_incident
 from internal.monitoring import add_event, ensure_task_states, request_task_run
@@ -98,6 +103,19 @@ class DoubanQrStartRequest(BaseModel):
     emby_user_name: str | None = None
 
 
+class EmbyAutoConfigureRequest(BaseModel):
+    emby_url: str | None = None
+    username: str = DEFAULT_EMBY_ADMIN_USERNAME
+    password: str = ""
+    allow_wizard: bool = True
+    ensure_libraries: bool = True
+    refresh_libraries: bool = False
+
+
+class EmbyEnsureLibrariesRequest(BaseModel):
+    refresh: bool = True
+
+
 
 def _public_value(key: str, value: Any) -> dict[str, Any]:
     if key in SECRET_KEYS:
@@ -116,7 +134,10 @@ def _validate_http_url(label: str, url: str) -> None:
 
 @router.get("")
 async def get_public_settings(db: DbSession, admin: CurrentAdmin):
+    from internal.version import get_build_info
+
     settings = await get_effective_settings(db)
+    build = get_build_info(settings)
     return {
         "groups": {
             group: {key: _public_value(key, getattr(settings, key)) for key in keys}
@@ -127,6 +148,12 @@ async def get_public_settings(db: DbSession, admin: CurrentAdmin):
             "quark_cache_root": settings.quark_cache_root,
             "public_api_base": settings.public_api_base,
             "app_env": settings.app_env,
+            "version": build["version"],
+            "short_sha": build["short_sha"],
+            "build_time": build["build_time"],
+            "install_mode": build["install_mode"],
+            "image_tag": build["image_tag"],
+            "updater_enabled": bool(settings.updater_url),
         },
     }
 
@@ -412,6 +439,136 @@ async def list_emby_users(db: DbSession, admin: CurrentAdmin):
             "users": [],
             "message": f"获取 Emby 用户列表失败：{_safe_validation_error(exc)}",
         }
+
+
+@router.post("/emby/auto-configure")
+async def auto_configure_emby(
+    payload: EmbyAutoConfigureRequest,
+    response: Response,
+    db: DbSession,
+    admin: CurrentAdmin,
+):
+    """Authenticate with Emby admin credentials once, issue/reuse permanent API key, never store password."""
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+
+    settings = await get_effective_settings(db)
+    target_url = (payload.emby_url or "").strip() or (settings.emby_url or "").strip() or "http://emby:8096"
+    try:
+        result = await bootstrap_emby(
+            target_url,
+            username=payload.username,
+            password=payload.password,
+            allow_wizard=payload.allow_wizard,
+        )
+    except EmbyBootstrapError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=502,
+            detail=f"自动获取 Emby API Key 失败：{_safe_validation_error(exc)}",
+        ) from exc
+
+    url_row = await db.get(SystemSetting, "emby_url")
+    if url_row is None:
+        url_row = SystemSetting(key="emby_url")
+        db.add(url_row)
+    url_row.is_secret = False
+    url_row.value = result.emby_url
+
+    key_row = await db.get(SystemSetting, "emby_api_key")
+    if key_row is None:
+        key_row = SystemSetting(key="emby_api_key")
+        db.add(key_row)
+    key_row.is_secret = True
+    key_row.value = encrypt_secret(result.api_key)
+
+    safe_detail = result.to_safe_dict()
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="emby.auto_configured",
+        detail=safe_detail,
+    )
+    await add_event(
+        db,
+        level="info",
+        module="settings",
+        event_type="emby.auto_configured",
+        message=f"已通过 Emby 管理员账号自动获取并加密保存 API Key（{result.server_name or result.emby_url}）",
+        detail=safe_detail,
+    )
+    await db.flush()
+    invalidate_service_probe_cache()
+
+    libraries_result: dict[str, Any] | None = None
+    if payload.ensure_libraries:
+        try:
+            eff = await get_effective_settings(db)
+            libraries_result = await EmbyClient(eff).ensure_default_libraries(
+                refresh=payload.refresh_libraries
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Auto-configured Emby API key succeeded but ensure_default_libraries failed: %s", exc)
+            libraries_result = {
+                "ok": False,
+                "created": [],
+                "existing": [],
+                "errors": [_safe_validation_error(exc)],
+            }
+
+    return {
+        **safe_detail,
+        "configured": True,
+        "libraries": libraries_result,
+    }
+
+
+@router.post("/emby/ensure-libraries")
+async def ensure_emby_libraries(
+    db: DbSession,
+    admin: CurrentAdmin,
+    payload: EmbyEnsureLibrariesRequest | None = Body(default=None),
+):
+    """Idempotently create any missing StreamWeave default Emby libraries and optionally refresh."""
+    settings = await get_effective_settings(db)
+    client = EmbyClient(settings)
+    if not client.enabled:
+        raise HTTPException(status_code=400, detail="请先配置 Emby 服务地址与 API Key")
+
+    refresh = bool(payload.refresh) if payload is not None else True
+    try:
+        result = await client.ensure_default_libraries(refresh=refresh)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=502,
+            detail=f"自动补全 Emby 媒体库失败：{_safe_validation_error(exc)}",
+        ) from exc
+
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="emby.ensure_libraries",
+        detail={
+            "created": result.get("created", []),
+            "existing_count": len(result.get("existing", [])),
+            "refreshed": result.get("refreshed", False),
+            "errors": result.get("errors", []),
+        },
+    )
+    created = result.get("created") or []
+    if created:
+        await add_event(
+            db,
+            level="info",
+            module="settings",
+            event_type="emby.ensure_libraries",
+            message=f"已自动补全 {len(created)} 个 Emby 媒体库：{'、'.join(created)}",
+            detail={"created": created, "refreshed": result.get("refreshed", False)},
+        )
+    await db.flush()
+    invalidate_service_probe_cache()
+    return result
 
 
 @router.post("/quark/qr/start")

@@ -13,22 +13,35 @@ from contextlib import suppress
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any, Literal
 
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from adapters.quark.direct import DirectQuarkAdapter
 from internal.catalog.seed_bundle import (
+    InsufficientLocalSpaceError,
     SeedBundleError,
     SeedInspection,
+    SeedSourceType,
+    _paths_same_filesystem,
+    check_local_disk_space_for_entry,
+    classify_seed_source_url,
+    download_http_seed_file,
     download_quark_seed_file,
     extract_artwork_archive,
-    inspect_quark_seed_share,
+    get_local_free_bytes,
+    inspect_seed_source,
     resolve_seed_share_url,
     seed_downloads_dir,
 )
-from internal.catalog.snapshot import audit_snapshot_archive, import_catalog_snapshot
+from internal.catalog.snapshot import (
+    SNAPSHOT_RECORD_LABELS,
+    audit_snapshot_archive,
+    import_catalog_snapshot,
+)
 from internal.common.leases import LeaseUnavailable, RedisLease
 from internal.common.logging import get_logger, redact_text
 from internal.common.redis import get_redis_client
@@ -80,6 +93,7 @@ def _default_state(decision: SeedDecision = "pending") -> dict[str, Any]:
         "mode": None,
         "keep_quark_copy": False,
         "share_url": "",
+        "selected_version": None,
         "manifest_version": None,
         "manifest_generated_at": None,
         "manifest_label": None,
@@ -88,12 +102,19 @@ def _default_state(decision: SeedDecision = "pending") -> dict[str, Any]:
         "phase": "",
         "progress": {
             "stage": "idle",
+            "percent": None,
+            "current_step": "",
+            "current_target": "",
+            "processed_items": 0,
+            "total_items": 0,
             "downloaded_bytes": 0,
             "total_bytes": 0,
             "speed_bps": 0,
             "eta_seconds": None,
             "extracted_files": 0,
             "total_extract_files": 0,
+            "details": {},
+            "steps": [],
         },
         "active_temp_fids": [],
         "last_summary": None,
@@ -299,6 +320,16 @@ class SeedBootstrapManager:
     def is_running_locally(self) -> bool:
         return self._active_task is not None and not self._active_task.done()
 
+    async def read_live_progress(self) -> dict[str, Any] | None:
+        """Return latest in-memory or Redis live progress snapshot for active bootstrap runs."""
+        if self._live_progress is not None:
+            return {
+                "phase": self._live_phase,
+                "progress": dict(self._live_progress),
+                "updated_at": _now_iso(),
+            }
+        return await _load_live_progress()
+
     async def is_busy(self) -> bool:
         if self.is_running_locally:
             return True
@@ -342,8 +373,13 @@ class SeedBootstrapManager:
                     if isinstance(redis_live.get("progress"), dict):
                         live_progress = dict(redis_live["progress"])
 
+        configured_source_type: SeedSourceType | None = None
         try:
             configured_share_url = resolve_seed_share_url(settings)
+            if configured_share_url:
+                configured_source_type, configured_share_url = classify_seed_source_url(
+                    configured_share_url
+                )
         except SeedBundleError:
             configured_share_url = (settings.seed_bundle_share_url or "").strip()
 
@@ -369,6 +405,8 @@ class SeedBootstrapManager:
             "needs_artwork": needs_artwork,
             "keep_quark_copy": bool(state.get("keep_quark_copy")),
             "share_url": configured_share_url,
+            "source_type": configured_source_type,
+            "selected_version": state.get("selected_version"),
             "has_share_password": bool((settings.seed_bundle_share_password or "").strip()),
             "manifest": (
                 {
@@ -396,23 +434,43 @@ class SeedBootstrapManager:
         share_url: str | None = None,
         share_password: str | None = None,
         adapter: DirectQuarkAdapter | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> dict[str, Any]:
         settings = await get_effective_settings(session)
-        quark_profile = await query_quark_member_summary(settings) if adapter is None else None
+        resolved_url = resolve_seed_share_url(settings, share_url)
+        if not resolved_url:
+            raise SeedBundleError("尚未配置种子数据包链接，请先填入夸克公开分享链接或 HTTP 直链目录")
+        source_type, canonical_url = classify_seed_source_url(resolved_url)
+        quark_profile = (
+            await query_quark_member_summary(settings)
+            if source_type == "quark" and adapter is None
+            else None
+        )
         free_bytes = (
             int(quark_profile["free_bytes"])
             if quark_profile and quark_profile.get("configured") and quark_profile.get("total_bytes", 0) > 0
             else None
         )
-        inspection = await inspect_quark_seed_share(
+        inspection = await inspect_seed_source(
             settings,
-            share_url=share_url,
+            share_url=canonical_url,
             share_password=share_password,
             fetch_manifest=True,
             adapter=adapter,
+            http_transport=http_transport,
         )
+        dl_dir = seed_downloads_dir(settings)
+        media_root = Path(settings.media_library_path)
+        local_dl_free = get_local_free_bytes(dl_dir)
+        local_media_free = get_local_free_bytes(media_root)
+        same_fs = _paths_same_filesystem(dl_dir, media_root)
         return {
-            **inspection.to_public_dict(free_bytes=free_bytes),
+            **inspection.to_public_dict(
+                free_bytes=free_bytes,
+                local_download_free_bytes=local_dl_free,
+                local_media_free_bytes=local_media_free,
+                local_same_fs=same_fs,
+            ),
             **({"quark": quark_profile} if quark_profile is not None else {}),
         }
 
@@ -425,19 +483,14 @@ class SeedBootstrapManager:
         actor: str = "admin",
     ) -> dict[str, Any]:
         cleaned = (share_url or "").strip()
+        source_type: SeedSourceType | None = None
         if cleaned:
-            from internal.catalog.snapshot import sanitize_public_share_url
+            source_type, cleaned = classify_seed_source_url(cleaned)
 
-            normalized, _ = sanitize_public_share_url(cleaned)
-            if not normalized:
-                raise SeedBundleError(
-                    "无效的夸克分享链接，请填写形如 https://pan.quark.cn/s/xxxx 的公开分享地址"
-                )
-            cleaned = normalized
-
+        clean_pwd = "" if source_type == "http" else (share_password or "").strip()
         for key, value in (
             ("seed_bundle_share_url", cleaned),
-            ("seed_bundle_share_password", (share_password or "").strip()),
+            ("seed_bundle_share_password", clean_pwd),
         ):
             row = await session.get(SystemSetting, key)
             if row is None:
@@ -450,10 +503,19 @@ class SeedBootstrapManager:
             session,
             actor=actor,
             action="seed_bootstrap.source_updated",
-            detail={"share_url": cleaned, "has_password": bool((share_password or "").strip())},
+            detail={
+                "share_url": cleaned,
+                "source_type": source_type,
+                "has_password": bool(clean_pwd),
+            },
         )
         await session.flush()
-        return {"ok": True, "share_url": cleaned, "has_password": bool((share_password or "").strip())}
+        return {
+            "ok": True,
+            "share_url": cleaned,
+            "source_type": source_type,
+            "has_password": bool(clean_pwd),
+        }
 
     async def record_decision(
         self,
@@ -515,11 +577,17 @@ class SeedBootstrapManager:
         settings = await get_effective_settings(session)
         resolved_url = resolve_seed_share_url(settings, share_url)
         if not resolved_url:
-            raise SeedBundleError("尚未配置种子数据包夸克分享链接，请先填入有效的夸克公开分享文件夹链接")
-        if settings.quark_adapter_mode == "direct" and not settings.quark_cookie:
-            raise SeedBundleError("请先通过夸克 App 扫码登录夸克网盘，再下载种子数据包")
-        if settings.quark_adapter_mode == "mock":
-            raise SeedBundleError("当前运行在 mock 沙盒模式，请切换 QUARK_ADAPTER_MODE=direct 后使用夸克种子包下载")
+            raise SeedBundleError(
+                "尚未配置种子数据包链接，请先填入夸克公开分享文件夹链接或 HTTP/HTTPS 直链目录"
+            )
+        source_type, resolved_url = classify_seed_source_url(resolved_url)
+        if source_type == "quark":
+            if settings.quark_adapter_mode == "direct" and not settings.quark_cookie:
+                raise SeedBundleError("请先通过夸克 App 扫码登录夸克网盘，再下载种子数据包")
+            if settings.quark_adapter_mode == "mock":
+                raise SeedBundleError(
+                    "当前运行在 mock 沙盒模式，请切换 QUARK_ADAPTER_MODE=direct 后使用夸克种子包下载，或改用 HTTP 直链目录源"
+                )
 
         async with self._lock:
             if await self.is_busy():
@@ -529,18 +597,29 @@ class SeedBootstrapManager:
             previous_decision = state["decision"]
             state["decision"] = "downloading"
             state["mode"] = mode
-            state["keep_quark_copy"] = bool(keep_quark_copy)
+            state["keep_quark_copy"] = bool(keep_quark_copy) if source_type == "quark" else False
             state["share_url"] = resolved_url
             state["last_error"] = None
-            state["phase"] = "正在连接夸克分享目录并校验清单…"
+            state["phase"] = (
+                "正在连接 HTTP 直链种子目录并校验清单…"
+                if source_type == "http"
+                else "正在连接夸克分享目录并校验清单…"
+            )
             state["progress"] = {
                 "stage": "inspecting",
+                "percent": None,
+                "current_step": "校验源与版本清单",
+                "current_target": resolved_url,
+                "processed_items": 0,
+                "total_items": 0,
                 "downloaded_bytes": 0,
                 "total_bytes": 0,
                 "speed_bps": 0,
                 "eta_seconds": None,
                 "extracted_files": 0,
                 "total_extract_files": 0,
+                "details": {"source_type": source_type, "share_url": resolved_url},
+                "steps": [],
             }
             await save_seed_bootstrap_state(session, state)
             await record_audit_log(
@@ -653,6 +732,7 @@ class SeedBootstrapManager:
         cancel_event: asyncio.Event | None = None,
         on_update: Any = None,
         adapter_override: DirectQuarkAdapter | None = None,
+        http_transport_override: httpx.AsyncBaseTransport | None = None,
     ) -> dict[str, Any]:
         """Execute the complete seed bundle download, verification, import, extraction, and publish pipeline.
 
@@ -677,26 +757,77 @@ class SeedBootstrapManager:
         if keepalive_cm is not None:
             await keepalive_cm.__aenter__()
 
+        step_states: list[dict[str, str]] = [
+            {"key": "inspect", "label": "校验源与版本清单", "status": "active", "summary": ""},
+        ]
+
+        def _init_pipeline_steps(*, has_meta: bool, has_art: bool, do_publish: bool) -> None:
+            step_states.clear()
+            step_states.append({"key": "inspect", "label": "校验源与版本清单", "status": "done", "summary": ""})
+            if has_meta:
+                step_states.append({"key": "metadata_download", "label": "下载元数据包", "status": "pending", "summary": ""})
+                step_states.append({"key": "metadata_audit", "label": "零敏感安全审计", "status": "pending", "summary": ""})
+                step_states.append({"key": "metadata_import", "label": "导入目录与搜索索引", "status": "pending", "summary": ""})
+            if has_art:
+                step_states.append({"key": "artwork_download", "label": "下载预缓存图片包", "status": "pending", "summary": ""})
+                step_states.append({"key": "artwork_extract", "label": "解压海报与剧照", "status": "pending", "summary": ""})
+            if do_publish:
+                step_states.append({"key": "publish", "label": "生成 STRM/NFO 与刷新 Emby", "status": "pending", "summary": ""})
+
+        def _set_step(key: str, status: str, summary: str | None = None) -> None:
+            for item in step_states:
+                if item["key"] == key:
+                    item["status"] = status
+                    if summary is not None:
+                        item["summary"] = summary
+                    break
+
+        def _calc_percent(done: int, total: int) -> int | None:
+            if total <= 0:
+                return None
+            return max(0, min(100, int(round((done / total) * 100))))
+
         async def _update_progress(
             phase: str,
             *,
             stage: str,
+            percent: int | None = None,
+            current_step: str = "",
+            current_target: str = "",
+            processed_items: int = 0,
+            total_items: int = 0,
             downloaded: int = 0,
             total: int = 0,
             speed_bps: float = 0.0,
             eta_seconds: int | None = None,
             extracted_files: int = 0,
             total_extract_files: int = 0,
+            details: dict[str, Any] | None = None,
             persist: bool = False,
         ) -> None:
+            eff_percent = percent
+            if eff_percent is None:
+                if stage.startswith("downloading") and total > 0:
+                    eff_percent = _calc_percent(downloaded, total)
+                elif total_items > 0:
+                    eff_percent = _calc_percent(processed_items, total_items)
+                elif total_extract_files > 0:
+                    eff_percent = _calc_percent(extracted_files, total_extract_files)
             prog = {
                 "stage": stage,
+                "percent": eff_percent,
+                "current_step": current_step,
+                "current_target": current_target,
+                "processed_items": int(processed_items),
+                "total_items": int(total_items),
                 "downloaded_bytes": int(downloaded),
                 "total_bytes": int(total),
                 "speed_bps": int(round(speed_bps)),
                 "eta_seconds": eta_seconds,
                 "extracted_files": int(extracted_files),
                 "total_extract_files": int(total_extract_files),
+                "details": dict(details or {}),
+                "steps": [dict(s) for s in step_states],
             }
             self._live_phase = phase
             self._live_progress = prog
@@ -730,54 +861,79 @@ class SeedBootstrapManager:
         try:
             async with factory() as db:
                 settings = await get_effective_settings(db)
+                resolved_url = resolve_seed_share_url(settings, share_url)
+                if not resolved_url:
+                    raise SeedBundleError(
+                        "尚未配置种子数据包链接，请先填入夸克公开分享文件夹链接或 HTTP/HTTPS 直链目录"
+                    )
+                source_type, resolved_url = classify_seed_source_url(resolved_url)
                 st = await ensure_seed_bootstrap_state(db)
                 st["decision"] = "downloading"
                 st["mode"] = mode
-                st["keep_quark_copy"] = bool(keep_quark_copy)
+                st["keep_quark_copy"] = bool(keep_quark_copy) if source_type == "quark" else False
+                st["share_url"] = resolved_url
                 st["last_error"] = None
                 await save_seed_bootstrap_state(db, st)
                 await db.commit()
 
-            if adapter is None:
+            if source_type == "quark" and adapter is None:
                 adapter = DirectQuarkAdapter(settings)
                 owned_adapter = True
 
             await _update_progress(
-                "正在读取夸克分享目录与版本清单…",
+                "正在读取 HTTP 直链种子目录与版本清单…"
+                if source_type == "http"
+                else "正在读取夸克分享目录与版本清单…",
                 stage="inspecting",
+                current_step="校验源与版本清单",
+                current_target=resolved_url,
+                details={"source_type": source_type, "share_url": resolved_url},
                 persist=True,
             )
-            inspection: SeedInspection = await inspect_quark_seed_share(
+            inspection: SeedInspection = await inspect_seed_source(
                 settings,
-                share_url=share_url,
+                share_url=resolved_url,
                 share_password=share_password,
                 fetch_manifest=True,
                 adapter=adapter,
+                http_transport=http_transport_override,
             )
 
             need_meta = mode in {"full", "metadata_only"}
             need_art = mode in {"full", "artwork_only"}
             if need_meta and inspection.metadata_entry is None:
-                raise SeedBundleError("分享文件夹中缺少目录元数据包（.swsnap.gz）")
+                raise SeedBundleError("种子包目录中缺少目录元数据包（.swsnap.gz）")
             if need_art and inspection.artwork_entry is None:
                 if mode == "artwork_only":
-                    raise SeedBundleError("分享文件夹中暂未提供预缓存图片包（.swart.tar）")
+                    raise SeedBundleError("种子包目录中暂未提供预缓存图片包（.swart.tar）")
                 need_art = False
 
-            # Persist manifest metadata
-            if inspection.manifest is not None:
-                async with factory() as db:
-                    st = await ensure_seed_bootstrap_state(db)
+            _init_pipeline_steps(has_meta=need_meta, has_art=need_art, do_publish=publish)
+            _set_step(
+                "inspect",
+                "done",
+                inspection.selected_version
+                or ("HTTP 直链" if inspection.source_type == "http" else "夸克分享"),
+            )
+
+            # Persist manifest & version metadata
+            async with factory() as db:
+                st = await ensure_seed_bootstrap_state(db)
+                st["share_url"] = inspection.share_url
+                st["selected_version"] = inspection.selected_version
+                if inspection.manifest is not None:
                     st["manifest_version"] = inspection.manifest.version
                     st["manifest_generated_at"] = inspection.manifest.generated_at
                     st["manifest_label"] = inspection.manifest.label
-                    st["share_url"] = inspection.share_url
-                    await save_seed_bootstrap_state(db, st)
-                    await db.commit()
+                await save_seed_bootstrap_state(db, st)
+                await db.commit()
 
             dl_dir = seed_downloads_dir(settings)
             summary: dict[str, Any] = {
                 "mode": mode,
+                "source_type": inspection.source_type,
+                "selected_version": inspection.selected_version,
+                "artwork_version": inspection.artwork_version,
                 "share_url": inspection.share_url,
                 "metadata_imported": None,
                 "artwork_extracted": None,
@@ -785,162 +941,70 @@ class SeedBootstrapManager:
                 "retained_quark_fids": [],
             }
 
-            # 1) Metadata snapshot package
-            if need_meta and inspection.metadata_entry is not None:
-                meta_entry = inspection.metadata_entry
-                meta_path = dl_dir / meta_entry.filename
-                await _update_progress(
-                    f"正在转存并下载元数据包 {meta_entry.filename}…",
-                    stage="downloading_metadata",
-                    total=meta_entry.size_bytes,
-                    persist=True,
-                )
+            def _versioned_download_path(entry_obj: Any) -> Path:
+                ver_tag = str(getattr(entry_obj, "version_label", None) or "").strip()
+                if ver_tag:
+                    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", ver_tag)
+                    return dl_dir / f"{safe_ver}__{entry_obj.filename}"
+                return dl_dir / entry_obj.filename
 
-                async def _meta_dl_cb(done: int, total: int, speed: float, eta: int | None) -> None:
-                    await _update_progress(
-                        f"正在下载元数据包 {meta_entry.filename}",
-                        stage="downloading_metadata",
-                        downloaded=done,
-                        total=total,
-                        speed_bps=speed,
-                        eta_seconds=eta,
-                    )
+            metadata_just_imported = False
+            published_done = False
+            artwork_soft_error: str | None = None
 
-                meta_file, retained_meta_fid = await download_quark_seed_file(
-                    adapter,
-                    settings,
-                    pwd_id=inspection.pwd_id,
-                    stoken=inspection.stoken,
-                    entry=meta_entry,
-                    dest_path=meta_path,
-                    keep_quark_copy=keep_quark_copy,
-                    check_space=True,
-                    progress_cb=_meta_dl_cb,
-                    on_temp_fid_created=lambda fid: _track_temp_fid(fid, add=True),
-                    on_temp_fid_deleted=lambda fid: _track_temp_fid(fid, add=False),
-                    cancel_event=cancel_event,
-                )
-                if retained_meta_fid:
-                    summary["retained_quark_fids"].append(retained_meta_fid)
-
-                await _update_progress(
-                    "正在对元数据包执行零敏感信息安全审计…",
-                    stage="auditing_metadata",
-                    persist=True,
-                )
-                audit = await asyncio.to_thread(
-                    audit_snapshot_archive,
-                    meta_file,
-                    forbidden_literals=[],
-                )
-                if not audit.passed:
-                    meta_file.unlink(missing_ok=True)
-                    sample_rules = sorted({f.rule for f in audit.findings})[:5]
-                    raise SeedBundleError(
-                        f"元数据包安全脱敏审计未通过（{', '.join(sample_rules)}），已拒绝导入并删除"
-                    )
-
-                await _update_progress(
-                    "安全审计通过，正在导入影视目录与搜索索引…",
-                    stage="importing_metadata",
-                    persist=True,
-                )
-                async with factory() as db:
-                    imported_counts = await import_catalog_snapshot(
-                        db,
-                        meta_file,
-                        import_search_index=True,
-                    )
-                    st = await ensure_seed_bootstrap_state(db)
-                    st["metadata_imported"] = True
-                    await save_seed_bootstrap_state(db, st)
-                    await db.commit()
-                summary["metadata_imported"] = imported_counts
-                # Remove local downloaded snapshot once imported cleanly.
-                with suppress(OSError):
-                    meta_file.unlink()
-
-            # 2) Pre-cached artwork archive
-            if need_art and inspection.artwork_entry is not None:
-                art_entry = inspection.artwork_entry
-                art_path = dl_dir / art_entry.filename
-                await _update_progress(
-                    f"正在转存并下载预缓存图片包 {art_entry.filename}…",
-                    stage="downloading_artwork",
-                    total=art_entry.size_bytes,
-                    persist=True,
-                )
-
-                async def _art_dl_cb(done: int, total: int, speed: float, eta: int | None) -> None:
-                    await _update_progress(
-                        f"正在下载预缓存图片包 {art_entry.filename}",
-                        stage="downloading_artwork",
-                        downloaded=done,
-                        total=total,
-                        speed_bps=speed,
-                        eta_seconds=eta,
-                    )
-
-                art_file, retained_art_fid = await download_quark_seed_file(
-                    adapter,
-                    settings,
-                    pwd_id=inspection.pwd_id,
-                    stoken=inspection.stoken,
-                    entry=art_entry,
-                    dest_path=art_path,
-                    keep_quark_copy=keep_quark_copy,
-                    check_space=True,
-                    progress_cb=_art_dl_cb,
-                    on_temp_fid_created=lambda fid: _track_temp_fid(fid, add=True),
-                    on_temp_fid_deleted=lambda fid: _track_temp_fid(fid, add=False),
-                    cancel_event=cancel_event,
-                )
-                if retained_art_fid:
-                    summary["retained_quark_fids"].append(retained_art_fid)
-
-                await _update_progress(
-                    "图片包校验通过，正在安全解压海报、背景图与剧照到本地目录…",
-                    stage="extracting_artwork",
-                    persist=True,
-                )
-
-                async def _extract_cb(done_files: int, total_files: int) -> None:
-                    await _update_progress(
-                        f"正在解压本地图片（{done_files}/{total_files}）",
-                        stage="extracting_artwork",
-                        extracted_files=done_files,
-                        total_extract_files=total_files,
-                    )
-
-                async with factory() as db:
-                    extract_res = await extract_artwork_archive(
-                        db,
-                        settings,
-                        art_file,
-                        progress_cb=_extract_cb,
-                        cancel_event=cancel_event,
-                    )
-                    st = await ensure_seed_bootstrap_state(db)
-                    st["artwork_imported"] = True
-                    await save_seed_bootstrap_state(db, st)
-                    await db.commit()
-                summary["artwork_extracted"] = extract_res.to_dict()
-                with suppress(OSError):
-                    art_file.unlink()
-
-            # 3) Local STRM/NFO publication + Emby refresh
-            if publish:
+            async def _run_publish_step() -> None:
+                nonlocal published_done
+                if not publish or published_done:
+                    return
+                _set_step("publish", "active", "准备生成")
                 await _update_progress(
                     "正在按当前环境生成 STRM/NFO 并通知 Emby 刷新媒体库…",
                     stage="publishing",
+                    current_step="生成 STRM/NFO 与刷新 Emby",
+                    current_target="正在扫描待发布影视目录…",
                     persist=True,
                 )
+
+                async def _publish_progress_cb(info: dict[str, Any]) -> None:
+                    done_works = int(info.get("processed") or 0)
+                    total_works = int(info.get("total") or 0)
+                    pct = _calc_percent(done_works, total_works)
+                    cur_dir = str(info.get("current_dir") or "")
+                    _set_step(
+                        "publish",
+                        "active",
+                        f"{pct}% · {done_works:,}/{total_works:,}"
+                        if pct is not None
+                        else f"{done_works:,} 部",
+                    )
+                    await _update_progress(
+                        f"正在生成本地媒体库（{done_works:,}/{total_works:,} 部作品）"
+                        if total_works > 0
+                        else "正在生成本地媒体库…",
+                        stage="publishing",
+                        percent=pct,
+                        current_step="生成 STRM/NFO 与刷新 Emby",
+                        current_target=cur_dir or "STRM/",
+                        processed_items=done_works,
+                        total_items=total_works,
+                        details={
+                            "current_dir": cur_dir,
+                            "movies": int(info.get("movies") or 0),
+                            "shows": int(info.get("shows") or 0),
+                            "episodes": int(info.get("episodes") or 0),
+                            "strm_files": int(info.get("strm_files") or 0),
+                            "nfo_files": int(info.get("nfo_files") or 0),
+                        },
+                    )
+
                 async with factory() as db:
                     eff_settings = await get_effective_settings(db)
                     gen = CatalogGenerator(db, eff_settings)
                     gen_res = await gen.generate_all(
                         fetch_episode_metadata=False,
                         preserve_artwork=True,
+                        download_artwork=False,
+                        progress_cb=_publish_progress_cb,
                     )
                     await db.commit()
                     summary["published"] = {
@@ -948,34 +1012,472 @@ class SeedBootstrapManager:
                         "nfo_files": gen_res.nfo_files,
                         "paths": len(gen_res.paths),
                     }
+                    # Invalidate dashboard catalog stats cache immediately so homepage reflects new library counts.
+                    with suppress(Exception):
+                        from apps.api.routes.dashboard import invalidate_catalog_cache
+
+                        invalidate_catalog_cache(Path(eff_settings.media_library_path))
                     emby = EmbyClient(eff_settings)
                     if emby.enabled:
+                        await _update_progress(
+                            "STRM/NFO 已生成，正在同步 Emby 媒体库并触发刷新…",
+                            stage="publishing",
+                            percent=99,
+                            current_step="生成 STRM/NFO 与刷新 Emby",
+                            current_target="同步 Emby 媒体库并刷新扫描",
+                            details={
+                                "movies": gen_res.movies,
+                                "shows": gen_res.shows,
+                                "episodes": gen_res.episodes,
+                                "strm_files": gen_res.strm_files,
+                                "nfo_files": gen_res.nfo_files,
+                            },
+                        )
+                        try:
+                            await emby.ensure_default_libraries(refresh=False)
+                        except Exception:  # noqa: BLE001
+                            logger.warning(
+                                "Emby default library check after seed bootstrap failed",
+                                exc_info=True,
+                            )
                         try:
                             await emby.refresh_library()
                         except Exception:  # noqa: BLE001
                             logger.warning("Emby refresh after seed bootstrap failed", exc_info=True)
+                published_done = True
+                _set_step("publish", "done", f"STRM {gen_res.strm_files:,} 个")
+
+            # 1) Metadata snapshot package
+            if need_meta and inspection.metadata_entry is not None:
+                meta_entry = inspection.metadata_entry
+                meta_path = _versioned_download_path(meta_entry)
+                ver_hint = f"（{meta_entry.version_label}）" if meta_entry.version_label else ""
+                _set_step("metadata_download", "active", "准备中")
+                meta_dl_details = {
+                    "source_type": inspection.source_type,
+                    "version": meta_entry.version_label or inspection.selected_version or "",
+                    "filename": meta_entry.filename,
+                }
+                await _update_progress(
+                    f"正在直链下载元数据包 {meta_entry.filename}{ver_hint}…"
+                    if inspection.source_type == "http"
+                    else f"正在转存并下载元数据包 {meta_entry.filename}{ver_hint}…",
+                    stage="downloading_metadata",
+                    current_step="下载元数据包",
+                    current_target=f"{meta_entry.version_label}/{meta_entry.filename}"
+                    if meta_entry.version_label
+                    else meta_entry.filename,
+                    total=meta_entry.size_bytes,
+                    details=meta_dl_details,
+                    persist=True,
+                )
+
+                async def _meta_dl_cb(done: int, total: int, speed: float, eta: int | None) -> None:
+                    pct = _calc_percent(done, total)
+                    _set_step("metadata_download", "active", f"{pct}%" if pct is not None else "下载中")
+                    await _update_progress(
+                        f"正在下载元数据包 {meta_entry.filename}{ver_hint}",
+                        stage="downloading_metadata",
+                        percent=pct,
+                        current_step="下载元数据包",
+                        current_target=f"{meta_entry.version_label}/{meta_entry.filename}"
+                        if meta_entry.version_label
+                        else meta_entry.filename,
+                        downloaded=done,
+                        total=total,
+                        speed_bps=speed,
+                        eta_seconds=eta,
+                        details=meta_dl_details,
+                    )
+
+                if inspection.source_type == "http":
+                    meta_file = await download_http_seed_file(
+                        entry=meta_entry,
+                        dest_path=meta_path,
+                        progress_cb=_meta_dl_cb,
+                        cancel_event=cancel_event,
+                        transport=http_transport_override,
+                    )
+                    retained_meta_fid = None
+                else:
+                    assert adapter is not None
+                    meta_file, retained_meta_fid = await download_quark_seed_file(
+                        adapter,
+                        settings,
+                        pwd_id=inspection.pwd_id,
+                        stoken=inspection.stoken,
+                        entry=meta_entry,
+                        dest_path=meta_path,
+                        keep_quark_copy=keep_quark_copy,
+                        check_space=True,
+                        progress_cb=_meta_dl_cb,
+                        on_temp_fid_created=lambda fid: _track_temp_fid(fid, add=True),
+                        on_temp_fid_deleted=lambda fid: _track_temp_fid(fid, add=False),
+                        cancel_event=cancel_event,
+                    )
+                if retained_meta_fid:
+                    summary["retained_quark_fids"].append(retained_meta_fid)
+                _set_step(
+                    "metadata_download",
+                    "done",
+                    f"{round(meta_entry.size_bytes / (1024 * 1024), 1)} MB"
+                    if meta_entry.size_bytes
+                    else "已完成",
+                )
+
+                expected_audit_lines = 0
+                if inspection.manifest and inspection.manifest.counts:
+                    expected_audit_lines = sum(
+                        int(inspection.manifest.counts.get(k) or 0)
+                        for k in SNAPSHOT_RECORD_LABELS
+                    )
+                _set_step("metadata_audit", "active", "扫描中")
+                await _update_progress(
+                    "正在对元数据包执行零敏感信息安全审计…",
+                    stage="auditing_metadata",
+                    percent=0 if expected_audit_lines > 0 else None,
+                    current_step="零敏感安全审计",
+                    current_target=meta_entry.filename,
+                    processed_items=0,
+                    total_items=expected_audit_lines,
+                    details={"filename": meta_entry.filename},
+                    persist=True,
+                )
+
+                loop = asyncio.get_running_loop()
+                audit_tasks: list[asyncio.Task[Any]] = []
+
+                def _audit_progress_sync(lines_scanned: int, cur_rtype: str) -> None:
+                    pct = _calc_percent(lines_scanned, expected_audit_lines)
+                    lbl = SNAPSHOT_RECORD_LABELS.get(cur_rtype, cur_rtype or "校验记录")
+                    _set_step("metadata_audit", "active", f"{pct}%" if pct is not None else f"{lines_scanned:,} 行")
+
+                    async def _push() -> None:
+                        await _update_progress(
+                            f"正在执行零敏感安全审计（已扫描 {lines_scanned:,} 行）…",
+                            stage="auditing_metadata",
+                            percent=pct,
+                            current_step="零敏感安全审计",
+                            current_target=f"{lbl}（{cur_rtype}）" if cur_rtype else meta_entry.filename,
+                            processed_items=lines_scanned,
+                            total_items=expected_audit_lines,
+                            details={
+                                "filename": meta_entry.filename,
+                                "lines_scanned": lines_scanned,
+                                "current_type": lbl,
+                            },
+                        )
+
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(lambda: audit_tasks.append(asyncio.create_task(_push())))
+
+                audit = await asyncio.to_thread(
+                    audit_snapshot_archive,
+                    meta_file,
+                    forbidden_literals=[],
+                    progress_cb=_audit_progress_sync,
+                )
+                if audit_tasks:
+                    await asyncio.gather(*audit_tasks, return_exceptions=True)
+                if not audit.passed:
+                    meta_file.unlink(missing_ok=True)
+                    sample_rules = sorted({f.rule for f in audit.findings})[:5]
+                    raise SeedBundleError(
+                        f"元数据包安全脱敏审计未通过（{', '.join(sample_rules)}），已拒绝导入并删除"
+                    )
+                _set_step("metadata_audit", "done", f"{audit.lines_scanned:,} 行通过")
+
+                import_expected = {
+                    k: int(audit.record_counts.get(k) or 0)
+                    for k in SNAPSHOT_RECORD_LABELS
+                }
+                import_total = sum(import_expected.values())
+                _set_step("metadata_import", "active", "0%")
+                await _update_progress(
+                    "安全审计通过，正在导入影视目录与搜索索引…",
+                    stage="importing_metadata",
+                    percent=0 if import_total > 0 else None,
+                    current_step="导入目录与搜索索引",
+                    current_target="准备写入数据库…",
+                    processed_items=0,
+                    total_items=import_total,
+                    details={
+                        "tables": {
+                            k: {
+                                "label": SNAPSHOT_RECORD_LABELS[k],
+                                "processed": 0,
+                                "inserted": 0,
+                                "total": import_expected[k],
+                            }
+                            for k in SNAPSHOT_RECORD_LABELS
+                        }
+                    },
+                    persist=True,
+                )
+
+                async def _import_progress_cb(info: dict[str, Any]) -> None:
+                    done_rows = int(info.get("processed") or 0)
+                    total_rows = int(info.get("total") or import_total)
+                    pct = _calc_percent(done_rows, total_rows)
+                    cur_label = str(info.get("current_label") or "目录数据")
+                    cur_sample = str(info.get("current_sample") or "")
+                    target_text = f"{cur_label} · {cur_sample}" if cur_sample else cur_label
+                    _set_step(
+                        "metadata_import",
+                        "active",
+                        f"{pct}% · {cur_label}" if pct is not None else cur_label,
+                    )
+                    await _update_progress(
+                        f"正在导入{cur_label}（{done_rows:,}/{total_rows:,}）"
+                        if total_rows > 0
+                        else f"正在导入{cur_label}（已处理 {done_rows:,} 条）",
+                        stage="importing_metadata",
+                        percent=pct,
+                        current_step="导入目录与搜索索引",
+                        current_target=target_text,
+                        processed_items=done_rows,
+                        total_items=total_rows,
+                        details={
+                            "current_type": str(info.get("current_type") or ""),
+                            "current_label": cur_label,
+                            "current_sample": cur_sample,
+                            "tables": info.get("tables") or {},
+                        },
+                    )
+
+                async with factory() as db:
+                    imported_counts = await import_catalog_snapshot(
+                        db,
+                        meta_file,
+                        import_search_index=True,
+                        expected_counts=import_expected,
+                        progress_cb=_import_progress_cb,
+                    )
+                    st = await ensure_seed_bootstrap_state(db)
+                    st["metadata_imported"] = True
+                    await save_seed_bootstrap_state(db, st)
+                    await db.commit()
+                summary["metadata_imported"] = imported_counts
+                metadata_just_imported = True
+                _set_step(
+                    "metadata_import",
+                    "done",
+                    f"作品 {imported_counts.get('media_item', 0):,} 部",
+                )
+                # Remove local downloaded snapshot once imported cleanly.
+                with suppress(OSError):
+                    meta_file.unlink()
+
+            # 2) Pre-cached artwork archive
+            if need_art and inspection.artwork_entry is not None:
+                art_entry = inspection.artwork_entry
+                art_path = _versioned_download_path(art_entry)
+                art_ver_hint = f"（{art_entry.version_label}）" if art_entry.version_label else ""
+
+                # Pre-check local disk space before downloading the large artwork archive.
+                # In full mode where metadata was already imported, degrade gracefully so
+                # STRM/NFO publication and Emby refresh still complete instead of leaving an empty library.
+                try:
+                    check_local_disk_space_for_entry(
+                        entry=art_entry,
+                        dest_path=art_path,
+                        media_root=Path(settings.media_library_path),
+                        include_extract=True,
+                    )
+                except InsufficientLocalSpaceError as space_exc:
+                    if mode == "full" and metadata_just_imported:
+                        artwork_soft_error = str(space_exc)
+                        _set_step("artwork_download", "skipped", "本机空间不足")
+                        _set_step("artwork_extract", "skipped", "待空间就绪")
+                        logger.warning(
+                            "Skipping artwork package in full bootstrap due to local disk space; proceeding to publish metadata: %s",
+                            artwork_soft_error,
+                        )
+                        need_art = False
+                    else:
+                        raise
+
+            if need_art and inspection.artwork_entry is not None:
+                art_entry = inspection.artwork_entry
+                art_path = _versioned_download_path(art_entry)
+                art_ver_hint = f"（{art_entry.version_label}）" if art_entry.version_label else ""
+                _set_step("artwork_download", "active", "准备中")
+                art_dl_details = {
+                    "source_type": inspection.source_type,
+                    "version": art_entry.version_label or inspection.selected_version or "",
+                    "filename": art_entry.filename,
+                }
+                await _update_progress(
+                    f"正在直链下载预缓存图片包 {art_entry.filename}{art_ver_hint}…"
+                    if inspection.source_type == "http"
+                    else f"正在转存并下载预缓存图片包 {art_entry.filename}{art_ver_hint}…",
+                    stage="downloading_artwork",
+                    current_step="下载预缓存图片包",
+                    current_target=f"{art_entry.version_label}/{art_entry.filename}"
+                    if art_entry.version_label
+                    else art_entry.filename,
+                    total=art_entry.size_bytes,
+                    details=art_dl_details,
+                    persist=True,
+                )
+
+                async def _art_dl_cb(done: int, total: int, speed: float, eta: int | None) -> None:
+                    pct = _calc_percent(done, total)
+                    _set_step("artwork_download", "active", f"{pct}%" if pct is not None else "下载中")
+                    await _update_progress(
+                        f"正在下载预缓存图片包 {art_entry.filename}{art_ver_hint}",
+                        stage="downloading_artwork",
+                        percent=pct,
+                        current_step="下载预缓存图片包",
+                        current_target=f"{art_entry.version_label}/{art_entry.filename}"
+                        if art_entry.version_label
+                        else art_entry.filename,
+                        downloaded=done,
+                        total=total,
+                        speed_bps=speed,
+                        eta_seconds=eta,
+                        details=art_dl_details,
+                    )
+
+                try:
+                    if inspection.source_type == "http":
+                        art_file = await download_http_seed_file(
+                            entry=art_entry,
+                            dest_path=art_path,
+                            media_root=Path(settings.media_library_path),
+                            progress_cb=_art_dl_cb,
+                            cancel_event=cancel_event,
+                            transport=http_transport_override,
+                        )
+                        retained_art_fid = None
+                    else:
+                        assert adapter is not None
+                        art_file, retained_art_fid = await download_quark_seed_file(
+                            adapter,
+                            settings,
+                            pwd_id=inspection.pwd_id,
+                            stoken=inspection.stoken,
+                            entry=art_entry,
+                            dest_path=art_path,
+                            keep_quark_copy=keep_quark_copy,
+                            check_space=True,
+                            progress_cb=_art_dl_cb,
+                            on_temp_fid_created=lambda fid: _track_temp_fid(fid, add=True),
+                            on_temp_fid_deleted=lambda fid: _track_temp_fid(fid, add=False),
+                            cancel_event=cancel_event,
+                        )
+                    if retained_art_fid:
+                        summary["retained_quark_fids"].append(retained_art_fid)
+                    _set_step(
+                        "artwork_download",
+                        "done",
+                        f"{round(art_entry.size_bytes / (1024 * 1024 * 1024), 2)} GB"
+                        if art_entry.size_bytes >= 1024 * 1024 * 1024
+                        else f"{round(art_entry.size_bytes / (1024 * 1024), 1)} MB",
+                    )
+
+                    _set_step("artwork_extract", "active", "统计图片数…")
+                    await _update_progress(
+                        "图片包校验通过，正在安全解压海报、背景图与剧照到本地目录…",
+                        stage="extracting_artwork",
+                        current_step="解压海报与剧照",
+                        current_target=art_entry.filename,
+                        persist=True,
+                    )
+
+                    async def _extract_detail_cb(info: dict[str, Any]) -> None:
+                        done_files = int(info.get("processed") or 0)
+                        total_files = int(info.get("total") or 0)
+                        pct = _calc_percent(done_files, total_files)
+                        cur_dir = str(info.get("current_dir") or "")
+                        cur_file = str(info.get("current_file") or "")
+                        target_dir = f"{cur_dir}/{cur_file}".strip("/") if cur_dir else cur_file
+                        _set_step("artwork_extract", "active", f"{pct}%" if pct is not None else f"{done_files:,} 张")
+                        await _update_progress(
+                            f"正在解压本地图片（{done_files:,}/{total_files:,}）",
+                            stage="extracting_artwork",
+                            percent=pct,
+                            current_step="解压海报与剧照",
+                            current_target=target_dir or art_entry.filename,
+                            processed_items=done_files,
+                            total_items=total_files,
+                            extracted_files=done_files,
+                            total_extract_files=total_files,
+                            details={
+                                "current_dir": cur_dir,
+                                "current_file": cur_file,
+                                "extracted": int(info.get("extracted") or 0),
+                                "skipped_existing": int(info.get("skipped_existing") or 0),
+                                "episode_thumbs_extracted": int(info.get("episode_thumbs_extracted") or 0),
+                            },
+                        )
+
+                    async with factory() as db:
+                        extract_res = await extract_artwork_archive(
+                            db,
+                            settings,
+                            art_file,
+                            detail_cb=_extract_detail_cb,
+                            cancel_event=cancel_event,
+                        )
+                        st = await ensure_seed_bootstrap_state(db)
+                        st["artwork_imported"] = True
+                        await save_seed_bootstrap_state(db, st)
+                        await db.commit()
+                    summary["artwork_extracted"] = extract_res.to_dict()
+                    _set_step("artwork_extract", "done", f"写入 {extract_res.extracted:,} 张")
+                    with suppress(OSError):
+                        art_file.unlink()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as art_exc:  # noqa: BLE001
+                    if mode == "full" and metadata_just_imported:
+                        artwork_soft_error = redact_text(str(art_exc) or type(art_exc).__name__)[:360]
+                        logger.warning(
+                            "Artwork stage failed after metadata import; falling back to publish metadata first: %s",
+                            artwork_soft_error,
+                        )
+                        _set_step("artwork_extract", "skipped", "失败待重试")
+                    else:
+                        raise
+
+            # 3) Local STRM/NFO publication + Emby library setup & refresh
+            await _run_publish_step()
 
             # 4) Finalize state
             async with factory() as db:
                 st = await ensure_seed_bootstrap_state(db)
                 both_done = bool(st.get("metadata_imported") and st.get("artwork_imported"))
-                if both_done or (mode == "full" and not need_art):
+                if artwork_soft_error:
+                    summary["artwork_error"] = artwork_soft_error
+                    st["decision"] = "partial_metadata_only"
+                    st["completed_at"] = _now_iso()
+                    final_phase = "元数据包已导入并完成 STRM/NFO 建库（图片包未完成，可稍后补下载）"
+                    st["last_error"] = f"图片包未完成：{artwork_soft_error}"
+                elif both_done or (mode == "full" and not need_art):
                     st["decision"] = "completed"
                     st["completed_at"] = _now_iso()
                     final_phase = "种子数据包导入并建库完成！"
+                    st["last_error"] = None
                 elif st.get("metadata_imported"):
                     st["decision"] = "partial_metadata_only"
                     st["completed_at"] = _now_iso()
                     final_phase = "元数据包导入完成（预缓存图片包可随时补下载）"
+                    st["last_error"] = None
                 else:
                     st["decision"] = "completed"
                     st["completed_at"] = _now_iso()
                     final_phase = "预缓存图片包解压完成！"
+                    st["last_error"] = None
                 st["phase"] = final_phase
-                st["last_error"] = None
                 st["last_summary"] = summary
                 st["progress"] = {
                     "stage": "completed",
+                    "percent": 100,
+                    "current_step": "全部完成",
+                    "current_target": "",
+                    "processed_items": 0,
+                    "total_items": 0,
                     "downloaded_bytes": 0,
                     "total_bytes": 0,
                     "speed_bps": 0,
@@ -990,6 +1492,8 @@ class SeedBootstrapManager:
                         if summary.get("artwork_extracted")
                         else 0
                     ),
+                    "details": {},
+                    "steps": [dict(s) for s in step_states],
                 }
                 await save_seed_bootstrap_state(db, st)
                 await record_audit_log(

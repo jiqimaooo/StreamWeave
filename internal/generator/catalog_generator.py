@@ -7,9 +7,11 @@ import xml.etree.ElementTree as ET
 import os
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Awaitable, Callable
 
 from PIL import Image, ImageDraw, ImageFont
 import httpx
@@ -448,6 +450,8 @@ class CatalogGenerator:
         fetch_episode_metadata: bool = True,
         preserve_item_ids: set[str] | None = None,
         preserve_artwork: bool = False,
+        download_artwork: bool = True,
+        progress_cb: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> GenerateResult:
         async with catalog_transaction(self.session), publication_lease(self.settings):
             result = await self._generate_all(
@@ -455,6 +459,8 @@ class CatalogGenerator:
                 cleanup_hot=cleanup_hot, fetch_episode_metadata=fetch_episode_metadata,
                 preserve_item_ids=preserve_item_ids,
                 preserve_artwork=preserve_artwork,
+                download_artwork=download_artwork,
+                progress_cb=progress_cb,
             )
             return result
 
@@ -467,6 +473,8 @@ class CatalogGenerator:
         fetch_episode_metadata: bool = True,
         preserve_item_ids: set[str] | None = None,
         preserve_artwork: bool = False,
+        download_artwork: bool = True,
+        progress_cb: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> GenerateResult:
         self.root.mkdir(parents=True, exist_ok=True)
         self.link_root.mkdir(parents=True, exist_ok=True)
@@ -591,6 +599,35 @@ class CatalogGenerator:
                 unpublishable_item_ids.add(item.id)
 
         work_ids = [mid for mid in target_ids if mid not in preserve_set]
+        total_work = len(work_ids)
+        processed_work = 0
+        last_progress_emit = 0.0
+        current_dir_label = ""
+
+        async def _emit_gen_progress(force: bool = False, *, phase_note: str = "") -> None:
+            nonlocal last_progress_emit
+            if progress_cb is None:
+                return
+            now = time.monotonic()
+            if not force and (now - last_progress_emit) < 0.4:
+                return
+            last_progress_emit = now
+            res = progress_cb(
+                {
+                    "processed": processed_work,
+                    "total": total_work,
+                    "movies": result.movies,
+                    "shows": result.shows,
+                    "episodes": result.episodes,
+                    "strm_files": result.strm_files,
+                    "nfo_files": result.nfo_files,
+                    "current_dir": phase_note or current_dir_label,
+                }
+            )
+            if asyncio.iscoroutine(res):
+                await res
+
+        await _emit_gen_progress(force=True, phase_note="正在加载影视目录…")
         image_client = httpx.AsyncClient(
             timeout=20,
             follow_redirects=True,
@@ -631,7 +668,11 @@ class CatalogGenerator:
                     if not is_publishable_media(item):
                         _snapshot_processed(item, publishable=False)
                         expected_files_by_item[item.id] = set()
+                        processed_work += 1
+                        if processed_work % 25 == 0:
+                            await _emit_gen_progress(force=False)
                         continue
+                    current_dir_label = f"{self._category_root_name(item)}/{self._folder_name(item)}"
                     try:
                         if (
                             fetch_episode_metadata
@@ -677,7 +718,11 @@ class CatalogGenerator:
                         )
                         if item.media_type == MediaType.movie:
                             dirs, files = await self._generate_movie(
-                                item, result, image_client, cache_artwork
+                                item,
+                                result,
+                                image_client,
+                                cache_artwork,
+                                download_artwork=download_artwork,
                             )
                             expected_dirs.update(dirs)
                             expected_files.update(files)
@@ -713,6 +758,7 @@ class CatalogGenerator:
                                 cache_artwork,
                                 fetch_episode_metadata,
                                 episode_image_size,
+                                download_artwork=download_artwork,
                             )
                             expected_dirs.update(dirs)
                             expected_files.update(files)
@@ -779,7 +825,11 @@ class CatalogGenerator:
                             str(exc),
                             detail={"media_item_id": item.id},
                         )
+                    processed_work += 1
+                    if processed_work % 10 == 0:
+                        await _emit_gen_progress(force=False)
                 await self.session.flush()
+                await _emit_gen_progress(force=False)
                 if multi_batch:
                     # Release heavy selectinload graphs between batches so large libraries
                     # never stall the event loop or exhaust worker memory.
@@ -787,6 +837,8 @@ class CatalogGenerator:
                 await asyncio.sleep(0)
         finally:
             await image_client.aclose()
+
+        await _emit_gen_progress(force=True, phase_note="正在清理过期媒体文件与目录…")
 
         # Filesystem traversal can take minutes on large libraries. Snapshot only
         # loaded scalars so the thread never accesses or mutates ORM instances.
@@ -1310,6 +1362,8 @@ class CatalogGenerator:
         result: GenerateResult,
         image_client: httpx.AsyncClient,
         cache_artwork: bool,
+        *,
+        download_artwork: bool = True,
     ) -> tuple[list[Path], list[Path]]:
         folder_name = self._folder_name(item)
         region_dir = ensure_within(
@@ -1354,12 +1408,17 @@ class CatalogGenerator:
         if cache_artwork:
             images_before = result.images
             artwork_paths, artwork_complete = await self._download_artwork(
-                item, folder, image_client, result
+                item, folder, image_client, result, download_remote=download_artwork
             )
             if result.images > images_before:
                 changed = True
             generated.extend(artwork_paths)
             self._set_artwork_cache_state(item, artwork_complete)
+        elif not download_artwork:
+            for name in ("poster.jpg", "fanart.jpg"):
+                candidate = folder / name
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    generated.append(candidate)
         nfo_path = folder / "movie.nfo"
         if await self._write_item_nfo_async(nfo_path, item):
             changed = True
@@ -1377,6 +1436,8 @@ class CatalogGenerator:
         cache_artwork: bool,
         fetch_episode_metadata: bool,
         episode_image_size: str,
+        *,
+        download_artwork: bool = True,
     ) -> tuple[list[Path], list[Path]]:
         root_name = media_type_root(
             "variety"
@@ -1457,17 +1518,23 @@ class CatalogGenerator:
                 result,
                 fetch_remote=fetch_episode_metadata,
                 image_size=episode_image_size,
+                download_artwork=download_artwork,
             ):
                 changed = True
             if cache_artwork:
                 images_before = result.images
                 artwork_paths, artwork_complete = await self._download_artwork(
-                    item, show_dir, image_client, result
+                    item, show_dir, image_client, result, download_remote=download_artwork
                 )
                 if result.images > images_before:
                     changed = True
                 strm_paths.extend(artwork_paths)
                 self._set_artwork_cache_state(item, artwork_complete)
+            elif not download_artwork:
+                for name in ("poster.jpg", "fanart.jpg"):
+                    candidate = show_dir / name
+                    if candidate.is_file() and candidate.stat().st_size > 0:
+                        strm_paths.append(candidate)
             nfo_path = show_dir / "tvshow.nfo"
             if await self._write_item_nfo_async(nfo_path, item):
                 changed = True
@@ -1489,8 +1556,9 @@ class CatalogGenerator:
         *,
         fetch_remote: bool,
         image_size: str,
+        download_artwork: bool = True,
     ) -> bool:
-        """Write NFO from persisted episode metadata and cache its still image."""
+        """Write NFO from persisted episode metadata and optionally cache its still image."""
         del fetch_remote
         try:
             item_metadata = json.loads(item.extra_meta or "{}")
@@ -1511,12 +1579,12 @@ class CatalogGenerator:
             image_ready = not still_url
             if still_url:
                 if (
-                    not image_size_changed
+                    (not image_size_changed or not download_artwork)
                     and thumb_path.is_file()
                     and thumb_path.stat().st_size > 0
                 ):
                     image_ready = True
-                else:
+                elif download_artwork:
                     try:
                         response = await image_client.get(still_url)
                         response.raise_for_status()
@@ -1631,6 +1699,8 @@ class CatalogGenerator:
         folder: Path,
         client: httpx.AsyncClient,
         result: GenerateResult,
+        *,
+        download_remote: bool = True,
     ) -> tuple[list[Path], bool]:
         paths: list[Path] = []
         complete = True
@@ -1643,6 +1713,9 @@ class CatalogGenerator:
             destination = folder / name
             if destination.exists() and destination.stat().st_size > 0:
                 paths.append(destination)
+                continue
+            if not download_remote:
+                complete = False
                 continue
             try:
                 response = await client.get(url)
@@ -1662,7 +1735,7 @@ class CatalogGenerator:
                 logger.warning("Artwork download failed item=%s url=%s: %s", item.id, url, exc)
         if complete:
             result.artwork_items += 1
-        else:
+        elif download_remote:
             result.artwork_failures += 1
         return paths, complete
 

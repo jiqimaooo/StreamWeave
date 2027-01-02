@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
-from fastapi import APIRouter, Query
+import httpx
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import and_, distinct, or_, select
 
 from apps.api.deps import CurrentAdmin, DbSession
@@ -14,8 +17,14 @@ from internal.emby.client import EmbyClient
 from internal.monitoring import TASK_DEFINITIONS, MANUAL_TASK_KEY, MANUAL_TASK_LABEL, add_event
 from internal.openlist.client import OpenListClient
 from internal.security.audit import record_audit_log
+from internal.updater import update_service
 
 router = APIRouter(prefix="/system", tags=["system"])
+
+
+class SystemUpdateApplyRequest(BaseModel):
+    target_tag: str | None = None
+    mode: Literal["prebuilt", "source"] | None = None
 
 
 def _escape_like(value: str) -> str:
@@ -206,5 +215,105 @@ async def emby_refresh(db: DbSession, admin: CurrentAdmin):
         event_type="emby.refresh",
         message="Emby 媒体库刷新完成" if result.get("ok") else "Emby 媒体库刷新失败",
         detail=result,
+    )
+    return result
+
+
+@router.get("/update/check")
+async def check_system_update(
+    db: DbSession,
+    admin: CurrentAdmin,
+    force: bool = False,
+    channel: Literal["auto", "main", "stable"] = "auto",
+):
+    settings = await get_effective_settings(db)
+    return await update_service.check_for_updates(settings, force=force, channel=channel)
+
+
+@router.get("/update/status")
+async def get_system_update_status(db: DbSession, admin: CurrentAdmin):
+    settings = await get_effective_settings(db)
+    return await update_service.get_updater_status(settings)
+
+
+@router.post("/update/apply")
+async def apply_system_update(
+    payload: SystemUpdateApplyRequest,
+    db: DbSession,
+    admin: CurrentAdmin,
+):
+    settings = await get_effective_settings(db)
+    try:
+        result = await update_service.trigger_apply(
+            settings,
+            target_tag=payload.target_tag,
+            mode=payload.mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except httpx.HTTPError:
+        raise HTTPException(
+            status_code=502,
+            detail="无法连接到隔离更新服务（sw-updater），请确认容器正在运行。",
+        ) from None
+    except RuntimeError as exc:
+        msg = str(exc)
+        status_code = 409 if "正在执行" in msg else 503
+        raise HTTPException(status_code=status_code, detail=msg) from None
+
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="system.update.apply",
+        detail={
+            "job_id": result.get("job_id"),
+            "mode": result.get("mode") or payload.mode,
+            "target_tag": result.get("target_tag") or payload.target_tag,
+        },
+    )
+    await add_event(
+        db,
+        level="info",
+        module="system",
+        event_type="system.update.apply",
+        message=f"已触发系统在线更新（目标：{result.get('target_tag') or payload.target_tag or 'latest'}）",
+        detail={"job_id": result.get("job_id"), "mode": result.get("mode")},
+    )
+    return result
+
+
+@router.post("/update/rollback")
+async def rollback_system_update(db: DbSession, admin: CurrentAdmin):
+    settings = await get_effective_settings(db)
+    try:
+        result = await update_service.trigger_rollback(settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except httpx.HTTPError:
+        raise HTTPException(
+            status_code=502,
+            detail="无法连接到隔离更新服务（sw-updater），请确认容器正在运行。",
+        ) from None
+    except RuntimeError as exc:
+        msg = str(exc)
+        status_code = 409 if "正在执行" in msg else 503
+        raise HTTPException(status_code=status_code, detail=msg) from None
+
+    await record_audit_log(
+        db,
+        actor=admin.username,
+        action="system.update.rollback",
+        detail={
+            "job_id": result.get("job_id"),
+            "target_tag": result.get("target_tag"),
+        },
+    )
+    await add_event(
+        db,
+        level="warning",
+        module="system",
+        event_type="system.update.rollback",
+        message="已触发系统版本回滚",
+        detail={"job_id": result.get("job_id")},
     )
     return result

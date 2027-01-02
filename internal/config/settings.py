@@ -145,6 +145,18 @@ class Settings(BaseSettings):
     # CORS
     cors_origins: str = "http://localhost:5173,http://localhost:3000,http://localhost:8080"
 
+    # Build metadata & online updater sidecar
+    app_version: str = ""
+    app_git_sha: str = ""
+    app_build_time: str = ""
+    app_build_source: str = "local"
+    streamweave_install_mode: str = "source"
+    streamweave_image_registry: str = "ghcr.io/jiqimaooo"
+    streamweave_image_tag: str = "latest"
+    streamweave_github_repo: str = "jiqimaooo/StreamWeave"
+    updater_url: str = ""
+    updater_secret: str = Field(default="", repr=False)
+
     # Rate limit
     rate_limit_per_minute: int = Field(default=120, ge=1, le=10000)
 
@@ -244,6 +256,11 @@ _KNOWN_EXTERNAL_ENV_KEYS = frozenset(
         "API_PROXY_IP",
         "API_PROXY_SUBNET",
         "WEB_PROXY_IP",
+        "STREAMWEAVE_API_IMAGE",
+        "STREAMWEAVE_UPDATER_IMAGE",
+        "STREAMWEAVE_HOST_DIR",
+        "UPDATER_ENABLED",
+        "GITHUB_TOKEN",
         "TZ",
     }
 )

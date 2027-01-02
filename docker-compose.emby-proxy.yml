@@ -15,7 +15,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.api
-    image: streamweave_streamweave-api
+    image: ${STREAMWEAVE_API_IMAGE:-streamweave_streamweave-api}
     container_name: sw-emby-proxy
     command:
       - uvicorn

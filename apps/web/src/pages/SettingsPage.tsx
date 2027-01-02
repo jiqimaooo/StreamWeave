@@ -57,8 +57,10 @@ import { reopenOnboardingWizard } from "../components/OnboardingWizard";
 import { DoubanQrLoginModal } from "../components/DoubanQrLoginModal";
 import { QuarkQrLoginModal } from "../components/QuarkQrLoginModal";
 import { SeedBootstrapPanel } from "../components/SeedBootstrapPanel";
+import { SystemUpdatePanel } from "../components/SystemUpdatePanel";
 import { useToast } from "../components/Toast";
-import { navigate } from "../lib/router";
+import { navigate, useLocationSearch } from "../lib/router";
+import type { GlobalSummary } from "../components/Layout";
 
 type SettingValue = { value: unknown; configured: boolean; secret: boolean };
 type RuntimeMeta = {
@@ -66,6 +68,12 @@ type RuntimeMeta = {
   quark_cache_root: string;
   public_api_base: string;
   app_env: string;
+  version?: string;
+  short_sha?: string;
+  build_time?: string;
+  install_mode?: string;
+  image_tag?: string;
+  updater_enabled?: boolean;
 };
 type SettingsResponse = {
   groups: Record<string, Record<string, SettingValue>>;
@@ -96,10 +104,11 @@ type SectionKey =
   | "playback"
   | "tasks"
   | "snapshots"
+  | "update"
   | "system";
 
 type ConfigSection = {
-  key: Exclude<SectionKey, "notifications" | "snapshots" | "system">;
+  key: Exclude<SectionKey, "notifications" | "snapshots" | "update" | "system">;
   title: string;
   desc: string;
   fields: FieldDef[];
@@ -287,6 +296,7 @@ const navGroups: Array<{
       { key: "playback", label: "播放链路", icon: <PlayCircleIcon className="size-4" /> },
       { key: "tasks", label: "任务并发", icon: <SlidersIcon className="size-4" /> },
       { key: "snapshots", label: "目录快照", icon: <DatabaseIcon className="size-4" /> },
+      { key: "update", label: "系统更新", icon: <DownloadIcon className="size-4" /> },
       { key: "system", label: "运行环境与安全", icon: <ShieldIcon className="size-4" /> },
     ],
   },
@@ -302,10 +312,12 @@ const VALID_SECTION_KEYS = new Set<SectionKey>([
   "playback",
   "tasks",
   "snapshots",
+  "update",
   "system",
 ]);
 
 export default function SettingsPage() {
+  const locationSearch = useLocationSearch();
   const [activeKey, setActiveKey] = useState<SectionKey>(() => {
     try {
       const section = new URLSearchParams(window.location.search).get("section") as SectionKey | null;
@@ -315,6 +327,18 @@ export default function SettingsPage() {
     }
     return "quark";
   });
+
+  useEffect(() => {
+    try {
+      const section = new URLSearchParams(locationSearch).get("section") as SectionKey | null;
+      if (section && VALID_SECTION_KEYS.has(section)) {
+        setActiveKey(section);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [locationSearch]);
+
   const query = useQuery({
     queryKey: ["settings"],
     queryFn: () => api<SettingsResponse>("/api/v1/settings"),
@@ -322,6 +346,11 @@ export default function SettingsPage() {
   const notifQuery = useQuery({
     queryKey: ["incident-notifications"],
     queryFn: () => api<NotificationSettings>("/api/v1/incidents/notifications"),
+  });
+  const summaryQuery = useQuery({
+    queryKey: ["global-summary"],
+    queryFn: () => api<GlobalSummary>("/api/v1/dashboard/summary"),
+    staleTime: 15_000,
   });
 
   if (query.isLoading) return <LoadingState label="正在读取系统配置…" />;
@@ -331,10 +360,11 @@ export default function SettingsPage() {
 
   const groups = query.data.groups;
   const runtime = query.data.runtime;
+  const hasUpdateAvailable = Boolean(summaryQuery.data?.update_status?.update_available);
 
   const isSectionReady = (key: SectionKey): boolean | null => {
     if (key === "notifications") return Boolean(notifQuery.data?.enabled && notifQuery.data?.configured);
-    if (key === "system" || key === "playback" || key === "tasks" || key === "snapshots") return null;
+    if (key === "system" || key === "update" || key === "playback" || key === "tasks" || key === "snapshots") return null;
     const sec = configSections[key];
     if (!sec.readyKeys) return null;
     if (key === "quark" && runtime?.quark_adapter_mode === "mock") return true;
@@ -364,7 +394,10 @@ export default function SettingsPage() {
                     <button
                       key={item.key}
                       type="button"
-                      onClick={() => setActiveKey(item.key)}
+                      onClick={() => {
+                        setActiveKey(item.key);
+                        navigate(`/settings?section=${item.key}`, true);
+                      }}
                       className={`sw-focus flex shrink-0 items-center gap-2.5 rounded-field px-3 py-2 text-left text-sm transition ${
                         active
                           ? "bg-surface font-medium text-ink shadow-card ring-1 ring-inset ring-line"
@@ -373,6 +406,9 @@ export default function SettingsPage() {
                     >
                       <span className={active ? "text-accent" : "text-ink-faint"}>{item.icon}</span>
                       <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {item.key === "update" && hasUpdateAvailable && (
+                        <StatusDot tone="info" pulse />
+                      )}
                       {ready !== null && (
                         <StatusDot
                           tone={ready ? "success" : item.key === "openlist" || item.key === "notifications" ? "default" : "warning"}
@@ -411,8 +447,13 @@ export default function SettingsPage() {
             )
           ) : activeKey === "snapshots" ? (
             <CatalogSnapshotPanel />
+          ) : activeKey === "update" ? (
+            <SystemUpdatePanel />
           ) : activeKey === "system" ? (
-            <SystemAndSecurityPanel runtime={runtime} />
+            <SystemAndSecurityPanel
+              runtime={runtime}
+              onGoUpdate={() => setActiveKey("update")}
+            />
           ) : (
             <InlineSettingsForm
               key={activeKey}
@@ -447,6 +488,10 @@ function InlineSettingsForm({
   const [visibleSecrets, setVisibleSecrets] = useState<Set<string>>(new Set());
   const [revealedLoaded, setRevealedLoaded] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [embyUsername, setEmbyUsername] = useState("admin");
+  const [embyPassword, setEmbyPassword] = useState("");
+  const [embyEnsureLibraries, setEmbyEnsureLibraries] = useState(true);
+  const [embyAutoResult, setEmbyAutoResult] = useState<{ ok: boolean; message: string } | null>(null);
   const hasEmbyUserField = section.fields.some((field) => field.type === "emby_user");
   const embyUsersQuery = useQuery({
     queryKey: ["settings-emby-users"],
@@ -477,6 +522,10 @@ function InlineSettingsForm({
     setVisibleSecrets(new Set());
     setRevealedLoaded(false);
     setTestResult(null);
+    if (sectionChanged) {
+      setEmbyPassword("");
+      setEmbyAutoResult(null);
+    }
   }, [section, group]);
 
   const hasConfiguredSecrets = section.fields.some(
@@ -626,6 +675,108 @@ function InlineSettingsForm({
 
   const [confirmQuarkLogout, setConfirmQuarkLogout] = useState(false);
 
+  const embyAutoConfig = useMutation({
+    mutationFn: () =>
+      api<{
+        ok: boolean;
+        emby_url: string;
+        server_name: string;
+        version: string;
+        wizard_completed: boolean;
+        key_created: boolean;
+        message: string;
+        libraries?: {
+          ok: boolean;
+          created: string[];
+          existing: string[];
+          errors: string[];
+        } | null;
+      }>("/api/v1/settings/emby/auto-configure", {
+        method: "POST",
+        body: JSON.stringify({
+          emby_url: (values.emby_url || "").trim() || undefined,
+          username: embyUsername.trim() || "admin",
+          password: embyPassword,
+          allow_wizard: true,
+          ensure_libraries: embyEnsureLibraries,
+          refresh_libraries: embyEnsureLibraries,
+        }),
+      }),
+    onSuccess: async (res) => {
+      setEmbyPassword("");
+      hasDraftRef.current = false;
+      setDirty((prev) => {
+        const next = new Set(prev);
+        next.delete("emby_url");
+        next.delete("emby_api_key");
+        return next;
+      });
+      setClearedSecrets((prev) => {
+        const next = new Set(prev);
+        next.delete("emby_api_key");
+        return next;
+      });
+      const createdLibs = res.libraries?.created ?? [];
+      const libHint =
+        createdLibs.length > 0
+          ? `；已自动创建 ${createdLibs.length} 个媒体库（${createdLibs.join("、")}）`
+          : res.libraries && res.libraries.ok
+            ? "；标准媒体库均已就绪"
+            : res.libraries?.errors?.length
+              ? `；媒体库补全提醒：${res.libraries.errors[0]}`
+              : "";
+      const summary = `${res.message}${res.server_name ? `（${res.server_name}）` : ""}${libHint}`;
+      setEmbyAutoResult({ ok: true, message: summary });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: ["settings-emby-users"] }),
+        client.invalidateQueries({ queryKey: ["dashboard"] }),
+        client.invalidateQueries({ queryKey: ["dashboard-onboarding"] }),
+        client.invalidateQueries({ queryKey: ["global-summary"] }),
+      ]);
+      toast.success("Emby API Key 自动获取成功", summary);
+    },
+    onError: (err: Error) => {
+      setEmbyAutoResult({ ok: false, message: err.message });
+      toast.error("自动获取 Emby API Key 失败", err.message);
+    },
+  });
+
+  const embyEnsureLibs = useMutation({
+    mutationFn: () =>
+      api<{
+        ok: boolean;
+        created: string[];
+        existing: string[];
+        refreshed: boolean;
+        errors: string[];
+      }>("/api/v1/settings/emby/ensure-libraries", {
+        method: "POST",
+        body: JSON.stringify({ refresh: true }),
+      }),
+    onSuccess: async (res) => {
+      const created = res.created || [];
+      const msg =
+        created.length > 0
+          ? `已自动补全 ${created.length} 个 Emby 媒体库（${created.join("、")}），并已触发 Emby 扫描刷新。`
+          : res.errors?.length
+            ? `部分媒体库配置返回提醒：${res.errors[0]}`
+            : `全部标准媒体库均已就绪（共 ${res.existing?.length ?? 0} 个），已触发 Emby 刷新扫描。`;
+      setEmbyAutoResult({ ok: res.ok, message: msg });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["dashboard"] }),
+        client.invalidateQueries({ queryKey: ["dashboard-onboarding"] }),
+        client.invalidateQueries({ queryKey: ["global-summary"] }),
+      ]);
+      if (res.ok) toast.success("Emby 媒体库已同步", msg);
+      else toast.error("Emby 媒体库同步存在提醒", msg);
+    },
+    onError: (err: Error) => {
+      setEmbyAutoResult({ ok: false, message: err.message });
+      toast.error("自动补全 Emby 媒体库失败", err.message);
+    },
+  });
+
   const quarkLogout = useMutation({
     mutationFn: () =>
       api<{ ok: boolean; remote_revoked: boolean; message: string }>(
@@ -717,6 +868,116 @@ function InlineSettingsForm({
         >
           确认后将立即清除本机数据库保存的夸克登录 Cookie，并尝试通知夸克服务端注销当前网页会话。本操作<strong>不会删除</strong>你夸克网盘中的任何文件或缓存目录；如需在云端进一步确认下线，可在手机夸克 App「设置 → 账号与安全 → 登录设备管理」检查。
         </ConfirmModal>
+      )}
+
+      {/* Emby 管理员账号密码一键获取 API Key 与补全媒体库主卡片 */}
+      {section.key === "emby" && (
+        <div className="sw-card space-y-3 border-accent-line bg-accent-soft/35 p-4 sm:p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 items-start gap-3">
+              <IconChip tone="accent">
+                <KeyIcon className="size-5" />
+              </IconChip>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-ink">
+                    一键使用 Emby 账号密码自动获取 API Key（推荐）
+                  </h2>
+                  <Badge tone={group.emby_api_key?.configured ? "success" : "warning"} dot>
+                    {group.emby_api_key?.configured ? "API Key 已配置" : "待配置"}
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs leading-5 text-ink-soft">
+                  输入 Emby 管理员账号和密码，系统会自动完成全新 Emby 初始化向导（若尚未初始化）、向 Emby 签发专属的{" "}
+                  <code className="font-mono">StreamWeave</code> 永久 API Key 并加密保存，同时自动补齐全部标准影视媒体库。
+                  <strong>密码仅用于本次临时认证，绝不会被保存或写入日志。</strong>
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="emby-auto-username"
+                className="mb-1 block text-xs font-medium text-ink-soft"
+              >
+                Emby 管理员用户名
+              </label>
+              <input
+                id="emby-auto-username"
+                type="text"
+                autoComplete="username"
+                value={embyUsername}
+                onChange={(e) => setEmbyUsername(e.target.value)}
+                placeholder="默认内置 Emby 为 admin"
+                className={fieldClassLg}
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="emby-auto-password"
+                className="mb-1 block text-xs font-medium text-ink-soft"
+              >
+                Emby 管理员密码
+              </label>
+              <input
+                id="emby-auto-password"
+                type="password"
+                autoComplete="current-password"
+                value={embyPassword}
+                onChange={(e) => setEmbyPassword(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (!embyAutoConfig.isPending) embyAutoConfig.mutate();
+                  }
+                }}
+                placeholder="输入 Emby 管理员密码（内置默认 admin）"
+                className={fieldClassLg}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-ink-soft">
+              <input
+                type="checkbox"
+                checked={embyEnsureLibraries}
+                onChange={(e) => setEmbyEnsureLibraries(e.target.checked)}
+                className="rounded border-line-strong"
+              />
+              <span>获取密钥后自动补全并刷新 StreamWeave 标准 Emby 媒体库</span>
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              {group.emby_api_key?.configured && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  loading={embyEnsureLibs.isPending}
+                  disabled={embyEnsureLibs.isPending || embyAutoConfig.isPending}
+                  onClick={() => embyEnsureLibs.mutate()}
+                >
+                  <RefreshIcon className="size-4" />
+                  自动补全并刷新媒体库
+                </Button>
+              )}
+              <Button
+                type="button"
+                loading={embyAutoConfig.isPending}
+                disabled={embyAutoConfig.isPending || !embyUsername.trim()}
+                onClick={() => embyAutoConfig.mutate()}
+              >
+                <KeyIcon className="size-4" />
+                {group.emby_api_key?.configured ? "重新自动获取 API Key" : "自动获取并保存 API Key"}
+              </Button>
+            </div>
+          </div>
+
+          {embyAutoResult && (
+            <Alert tone={embyAutoResult.ok ? "success" : "danger"}>{embyAutoResult.message}</Alert>
+          )}
+        </div>
       )}
 
       {/* 豆瓣精选榜单合集直通卡片 */}
@@ -1824,7 +2085,13 @@ function CatalogSnapshotPanel() {
   );
 }
 
-function SystemAndSecurityPanel({ runtime }: { runtime?: RuntimeMeta }) {
+function SystemAndSecurityPanel({
+  runtime,
+  onGoUpdate,
+}: {
+  runtime?: RuntimeMeta;
+  onGoUpdate: () => void;
+}) {
   const [cpOpen, setCpOpen] = useState(false);
   const meQuery = useQuery({
     queryKey: ["auth-me"],
@@ -1858,8 +2125,31 @@ function SystemAndSecurityPanel({ runtime }: { runtime?: RuntimeMeta }) {
       </Card>
 
       {runtime && (
-        <Card title="服务端运行环境（只读）" desc="来自服务端 .env 环境变量配置，修改需在服务端重启容器生效">
+        <Card
+          title="服务端运行环境（只读）"
+          desc="来自服务端 .env 环境变量配置与构建元数据，修改需在服务端重启容器生效"
+          action={
+            <Button type="button" size="sm" variant="secondary" onClick={onGoUpdate}>
+              <DownloadIcon className="size-3.5" />
+              检查系统更新
+            </Button>
+          }
+        >
           <dl className="divide-y divide-line text-sm">
+            {runtime.version && (
+              <div className="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0">
+                <dt className="text-ink-soft">当前版本与安装方式</dt>
+                <dd className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs font-medium text-ink">
+                    {runtime.version}
+                    {runtime.short_sha ? ` (${runtime.short_sha})` : ""}
+                  </span>
+                  <Badge tone={runtime.install_mode === "prebuilt" ? "info" : "outline"}>
+                    {runtime.install_mode === "prebuilt" ? "GitHub 预构建" : "本地源码构建"}
+                  </Badge>
+                </dd>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0">
               <dt className="text-ink-soft">夸克适配器模式</dt>
               <dd>

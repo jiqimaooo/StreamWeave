@@ -96,11 +96,20 @@ case "$ACTION" in
     upsert_env EMBY_HOST_BIND "127.0.0.1:18096"
     upsert_env COMPOSE_PROFILES "bundled-emby"
     update_compose_file_list add
+    install_mode="$(get_env STREAMWEAVE_INSTALL_MODE)"
+    if [[ "$install_mode" == "prebuilt" ]]; then
+      reg="$(get_env STREAMWEAVE_IMAGE_REGISTRY)"
+      tag="$(get_env STREAMWEAVE_IMAGE_TAG)"
+      upsert_env STREAMWEAVE_API_IMAGE "${reg:-ghcr.io/jiqimaooo}/streamweave-api:${tag:-latest}"
+    fi
 
     echo "[2/3] Switching sw-emby to 127.0.0.1:18096 and starting sw-emby-proxy on :8096 ..."
     docker rm -f sw-emby sw-emby-proxy >/dev/null 2>&1 || true
     # shellcheck disable=SC1090
     set -a && source "$ENV_FILE" && set +a
+    if [[ "${install_mode:-}" == "prebuilt" ]]; then
+      "${COMPOSE_CMD[@]}" pull emby-proxy || true
+    fi
     "${COMPOSE_CMD[@]}" up -d --no-deps --no-build emby emby-proxy
 
     echo "[3/3] Waiting for health check ..."

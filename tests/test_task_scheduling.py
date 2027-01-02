@@ -454,6 +454,9 @@ async def test_first_reconcile_preserves_persisted_wake_and_clamps_past_time(
         def remove_job(self, key):
             self.jobs.pop(key, None)
 
+    from internal.catalog.seed_bootstrap import save_seed_bootstrap_state
+
+    await save_seed_bootstrap_state(session, {"decision": "skipped_self_scrape"})
     await ensure_task_states(session)
     state = await session.get(TaskState, "tmdb_sync")
     assert state is not None

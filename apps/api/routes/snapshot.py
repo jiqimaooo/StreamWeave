@@ -160,14 +160,21 @@ async def _publish_imported_catalog() -> None:
             gen_res = await gen.generate_all(
                 fetch_episode_metadata=False,
                 preserve_artwork=True,
+                download_artwork=False,
             )
             await db.commit()
+            try:
+                from apps.api.routes.dashboard import invalidate_catalog_cache
+
+                invalidate_catalog_cache(settings.media_library_path)
+            except Exception:  # noqa: BLE001
+                pass
             emby = EmbyClient(settings)
             if emby.enabled:
                 try:
-                    await emby.refresh_library()
+                    await emby.ensure_default_libraries(refresh=True)
                 except Exception:  # noqa: BLE001
-                    logger.warning("Emby refresh after snapshot import failed", exc_info=True)
+                    logger.warning("Emby library setup/refresh after snapshot import failed", exc_info=True)
             await add_event(
                 db,
                 level="info",
@@ -397,8 +404,15 @@ async def import_snapshot(
                 gen_res = await gen.generate_all(
                     fetch_episode_metadata=False,
                     preserve_artwork=True,
+                    download_artwork=False,
                 )
                 await db.commit()
+                try:
+                    from apps.api.routes.dashboard import invalidate_catalog_cache
+
+                    invalidate_catalog_cache(settings.media_library_path)
+                except Exception:  # noqa: BLE001
+                    pass
                 publish_summary = {
                     "strm_files": gen_res.strm_files,
                     "nfo_files": gen_res.nfo_files,

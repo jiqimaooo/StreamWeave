@@ -36,6 +36,17 @@ LIBRARY_ORDER = (
     "纪录片",
     "短剧",
 )
+# (library_name, collection_type, strm_subdir, always_create)
+DEFAULT_EMBY_LIBRARIES: tuple[tuple[str, str, str, bool], ...] = (
+    ("豆瓣热门电影", "movies", "豆瓣热门电影", True),
+    ("豆瓣热门剧集", "tvshows", "豆瓣热门剧集", True),
+    ("豆瓣热门综艺", "tvshows", "豆瓣热门综艺", True),
+    ("电影", "movies", "电影", True),
+    ("电视剧", "tvshows", "电视剧", True),
+    ("综艺", "tvshows", "综艺", True),
+    ("动漫", "tvshows", "动漫", True),
+    ("纪录片", "tvshows", "纪录片", False),
+)
 FEATURED_CHART_SEGMENTS = (
     "/STRM/豆瓣电影Top250/",
     "/STRM/豆瓣热门电影/",
@@ -608,6 +619,132 @@ class EmbyClient:
         except Exception as exc:  # noqa: BLE001
             logger.exception("Emby variety library path synchronization failed")
             return {"ok": False, "ready": False, "message": str(exc)}
+
+    async def ensure_default_libraries(
+        self,
+        *,
+        mount_root: str | None = None,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Idempotently create missing standard StreamWeave Emby virtual folders.
+
+        Never deletes or overwrites user-created libraries. After creating any
+        missing folders, aligns region subpaths (if STRM files already exist),
+        excludes mirrored featured libraries from global search, and orders
+        views for all active users.
+        """
+        if not self.enabled:
+            return {
+                "ok": False,
+                "ready": False,
+                "created": [],
+                "existing": [],
+                "refreshed": False,
+                "errors": ["Emby not configured"],
+                "message": "Emby not configured",
+            }
+        url = self.settings.emby_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=self.transport) as client:
+                libraries = await self.get_libraries()
+                resolved_mount = str(mount_root or "").strip().rstrip("/")
+                if not resolved_mount:
+                    resolved_mount = "/media"
+                    for lib in libraries:
+                        for loc in lib.get("Locations") or []:
+                            norm = str(loc).replace("\\", "/").rstrip("/")
+                            if "/STRM/" in norm:
+                                resolved_mount = norm.split("/STRM/", 1)[0] or "/media"
+                                break
+                            if norm.endswith("/STRM"):
+                                resolved_mount = norm[: -len("/STRM")] or "/media"
+                                break
+                        if resolved_mount != "/media":
+                            break
+
+                existing_names = {str(row.get("Name") or "").strip() for row in libraries}
+                local_strm_root = Path(self.settings.media_library_path) / "STRM"
+                created: list[str] = []
+                skipped_existing: list[str] = []
+
+                for lib_name, collection_type, subdir, always_create in DEFAULT_EMBY_LIBRARIES:
+                    if lib_name in existing_names:
+                        skipped_existing.append(lib_name)
+                        continue
+                    local_dir = local_strm_root / subdir
+                    if not always_create:
+                        if not (local_dir.is_dir() and any(local_dir.rglob("*.strm"))):
+                            continue
+                    local_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        local_dir.chmod(0o755)
+                    except OSError:
+                        pass
+                    target_path = f"{resolved_mount}/STRM/{subdir}"
+                    resp = await client.post(
+                        f"{url}/Library/VirtualFolders",
+                        headers=self._headers(),
+                        params={
+                            "name": lib_name,
+                            "collectionType": collection_type,
+                            "paths": target_path,
+                            "refreshLibrary": "false",
+                        },
+                        json={
+                            "LibraryOptions": {
+                                "EnablePhotos": True,
+                                "EnableRealtimeMonitor": False,
+                                "SaveLocalMetadata": False,
+                                "PreferredMetadataLanguage": "zh-CN",
+                                "MetadataCountryCode": "CN",
+                            }
+                        },
+                    )
+                    if resp.status_code == 400:
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "created": created,
+                            "existing": skipped_existing,
+                            "refreshed": False,
+                            "errors": [
+                                f"Emby 端未找到目录 {target_path}（HTTP 400），请确认 Emby 容器已正确挂载 StreamWeave 媒体库目录"
+                            ],
+                            "message": f"Emby 端未找到目录 {target_path}",
+                        }
+                    resp.raise_for_status()
+                    created.append(lib_name)
+
+            region_res = await self.sync_region_paths()
+            visibility_res = await self.exclude_featured_libraries_from_search()
+            order_res = await self.order_featured_libraries()
+            refresh_res: dict[str, Any] | None = None
+            if refresh:
+                refresh_res = await self.refresh_library()
+            return {
+                "ok": True,
+                "ready": True,
+                "mount_root": resolved_mount,
+                "created": created,
+                "existing": skipped_existing,
+                "refreshed": bool(refresh_res and refresh_res.get("ok")),
+                "errors": [],
+                "region_sync": region_res,
+                "visibility": visibility_res,
+                "order": order_res,
+                **({"refresh": refresh_res} if refresh_res is not None else {}),
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Emby default libraries setup failed")
+            return {
+                "ok": False,
+                "ready": False,
+                "created": [],
+                "existing": [],
+                "refreshed": False,
+                "errors": [str(exc)],
+                "message": str(exc),
+            }
 
     async def order_featured_libraries(self) -> dict[str, Any]:
         """Keep Emby libraries in the product-defined order for every user."""
@@ -1873,6 +2010,17 @@ class EmbyClient:
                                 "IsLocked": "false",
                             },
                         )
+                        if create_resp.status_code >= 500 and not cleaned_bootstrap_id:
+                            logger.info(
+                                "Emby deferred empty collection creation name=%s (HTTP %s; no libraries/items yet)",
+                                name,
+                                create_resp.status_code,
+                            )
+                            return {
+                                "ok": False,
+                                "skipped": True,
+                                "message": "Emby 尚未建立媒体库或暂无可关联影片，暂缓创建空合集",
+                            }
                         create_resp.raise_for_status()
                         created_payload = create_resp.json() if create_resp.content else {}
                         resolved_col_id = str(created_payload.get("Id") or "").strip()
@@ -1918,6 +2066,17 @@ class EmbyClient:
                                 },
                             )
                             used_bootstrap = True
+                        if create_resp.status_code >= 500 and not cleaned_bootstrap_id:
+                            logger.info(
+                                "Emby deferred empty collection creation name=%s (HTTP %s; no libraries/items yet)",
+                                name,
+                                create_resp.status_code,
+                            )
+                            return {
+                                "ok": False,
+                                "skipped": True,
+                                "message": "Emby 尚未建立媒体库或暂无可关联影片，暂缓创建空合集",
+                            }
                         create_resp.raise_for_status()
                         created_payload = create_resp.json() if create_resp.content else {}
                         resolved_col_id = str(created_payload.get("Id") or "").strip()
