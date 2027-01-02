@@ -29,6 +29,7 @@ services:
       - ${STREAMWEAVE_HOST_DIR:?Set STREAMWEAVE_HOST_DIR to the absolute host path of StreamWeave}:${STREAMWEAVE_HOST_DIR:?Set STREAMWEAVE_HOST_DIR to the absolute host path of StreamWeave}
     networks:
       - default
+      - api_proxy
     restart: unless-stopped
     logging:
       driver: json-file

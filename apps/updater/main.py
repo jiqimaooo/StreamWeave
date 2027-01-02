@@ -383,15 +383,28 @@ class UpdaterEngine:
             raise RuntimeError(f"命令执行失败 ({cmd[0]}): {self._redact(summary)}")
         return proc
 
+    def _run_quiet_cmd(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        timeout: int = 30,
+    ) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
     def _inspect_container(self, name: str) -> dict[str, Any] | None:
-        proc = subprocess.run(
-            ["docker", "inspect", name],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if proc.returncode != 0:
+        proc = self._run_quiet_cmd(["docker", "inspect", name], timeout=15)
+        if not proc or proc.returncode != 0:
             return None
         try:
             items = json.loads(proc.stdout)
@@ -454,26 +467,30 @@ class UpdaterEngine:
             image_id = str(info.get("Image") or "")
             image_name = str((info.get("Config") or {}).get("Image") or "")
             rollback_ref = f"{ROLLBACK_TAG_PREFIX}-{service}:prev"
-            if image_id:
-                self._run_cmd(["docker", "tag", image_id, rollback_ref], check=False, timeout=30)
+            tagged = False
+            for candidate_ref in dict.fromkeys(r for r in (image_id, image_name) if r):
+                tag_proc = self._run_quiet_cmd(
+                    ["docker", "tag", candidate_ref, rollback_ref],
+                    timeout=30,
+                )
+                if tag_proc and tag_proc.returncode == 0:
+                    tagged = True
+                    break
             images[service] = {
                 "container": container,
                 "image_id": image_id,
                 "image_name": image_name,
-                "rollback_ref": rollback_ref,
+                "rollback_ref": rollback_ref if tagged else "",
             }
 
         git_head = ""
         if (self.config.host_dir / ".git").exists():
-            proc = subprocess.run(
+            proc = self._run_quiet_cmd(
                 ["git", "rev-parse", "HEAD"],
                 cwd=str(self.config.host_dir),
-                capture_output=True,
-                text=True,
                 timeout=15,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc and proc.returncode == 0:
                 git_head = proc.stdout.strip()
 
         snapshot = {
@@ -490,6 +507,23 @@ class UpdaterEngine:
         }
         self._save_rollback_snapshot(snapshot)
         return snapshot
+
+    def _check_web_container_health(self) -> bool:
+        """Fallback health check for sw-web when updater is not attached to api_proxy network."""
+        info = self._inspect_container("sw-web")
+        if not info:
+            return False
+        state = info.get("State") or {}
+        if not state.get("Running"):
+            return False
+        health_status = str((state.get("Health") or {}).get("Status") or "").lower()
+        if health_status == "healthy":
+            return True
+        proc = self._run_quiet_cmd(
+            ["docker", "exec", "sw-web", "wget", "-qO-", "-T", "3", "http://127.0.0.1/"],
+            timeout=6,
+        )
+        return bool(proc and proc.returncode == 0)
 
     def _poll_health(self) -> tuple[bool, dict[str, Any]]:
         deadline = time.monotonic() + self.config.health_timeout_seconds
@@ -519,12 +553,14 @@ class UpdaterEngine:
                         if 200 <= resp.status < 400:
                             web_ok = True
                 except (urllib.error.URLError, TimeoutError, OSError):
-                    pass
+                    if self._check_web_container_health():
+                        web_ok = True
 
             if api_ok and web_ok:
                 return True, last_api_data
             time.sleep(self.config.health_poll_interval)
 
+        self._append_log(f"健康检查未就绪（api_ok={api_ok}, web_ok={web_ok}）")
         return False, last_api_data
 
     def _restore_from_snapshot(

@@ -97,6 +97,9 @@ class UpdateService:
         latest_manifest_url = (
             f"https://github.com/{repo}/releases/download/latest/RELEASE_MANIFEST.json"
         )
+        stable_latest_manifest_url = (
+            f"https://github.com/{repo}/releases/latest/download/RELEASE_MANIFEST.json"
+        )
         main_commit_url = f"https://api.github.com/repos/{repo}/commits/main"
 
         client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(12.0, connect=6.0)}
@@ -107,16 +110,18 @@ class UpdateService:
             releases: list[dict[str, Any]] = []
             releases_status = 0
             manifest_data: dict[str, Any] | None = None
+            stable_manifest_fallback: dict[str, Any] | None = None
             manifest_error: str | None = None
 
             try:
-                rel_res, man_res = await asyncio.gather(
+                rel_res, man_res, stable_man_res = await asyncio.gather(
                     self._fetch_json(client, releases_url, headers=gh_headers),
                     (
                         self._fetch_json(client, latest_manifest_url)
                         if channel == "main"
                         else asyncio.sleep(0, result=(0, None))
                     ),
+                    self._fetch_json(client, stable_latest_manifest_url),
                     return_exceptions=True,
                 )
                 if isinstance(rel_res, tuple):
@@ -132,6 +137,15 @@ class UpdateService:
                         manifest_data = man_payload
                 elif isinstance(man_res, Exception) and not manifest_error:
                     manifest_error = str(man_res)
+
+                if isinstance(stable_man_res, tuple):
+                    _, sm_payload = stable_man_res
+                    if isinstance(sm_payload, dict) and sm_payload.get("version"):
+                        sm_tag = str(sm_payload.get("tag") or sm_payload.get("version") or "").strip()
+                        if sm_tag.startswith("v"):
+                            stable_manifest_fallback = sm_payload
+                elif isinstance(stable_man_res, Exception) and not manifest_error:
+                    manifest_error = str(stable_man_res)
             except Exception as exc:  # noqa: BLE001
                 return None, f"检查 GitHub 更新失败：{exc}"
 
@@ -152,9 +166,39 @@ class UpdateService:
                 tag_name = str(rel.get("tag_name") or "").strip()
                 if tag_name and tag_name not in available_tags:
                     available_tags.append(tag_name)
+            if stable_manifest_fallback:
+                fb_tag = str(
+                    stable_manifest_fallback.get("tag") or stable_manifest_fallback.get("version") or ""
+                ).strip()
+                if fb_tag and fb_tag not in available_tags:
+                    available_tags.append(fb_tag)
 
             if channel == "stable":
                 if not stable_releases:
+                    if stable_manifest_fallback:
+                        fb_tag = str(
+                            stable_manifest_fallback.get("tag")
+                            or stable_manifest_fallback.get("version")
+                            or ""
+                        ).strip()
+                        git_sha = str(stable_manifest_fallback.get("git_sha") or "").strip()
+                        commit_msg = str(stable_manifest_fallback.get("commit_message") or "").strip()
+                        return {
+                            "channel": "stable",
+                            "version": str(stable_manifest_fallback.get("version") or fb_tag),
+                            "tag": fb_tag,
+                            "git_sha": git_sha,
+                            "short_sha": str(stable_manifest_fallback.get("short_sha") or git_sha[:7]),
+                            "build_time": str(stable_manifest_fallback.get("build_time") or "").strip(),
+                            "release_name": f"StreamWeave {fb_tag}",
+                            "release_notes": f"最新正式版提交：{commit_msg}" if commit_msg else "",
+                            "release_url": str(
+                                stable_manifest_fallback.get("release_url")
+                                or f"https://github.com/{repo}/releases/tag/{fb_tag}"
+                            ),
+                            "prebuilt_available": True,
+                            "available_tags": available_tags or [fb_tag],
+                        }, None
                     if releases_status == 403:
                         return None, "GitHub API 触发匿名限流，请稍后再试或切换至最新构建通道"
                     return {

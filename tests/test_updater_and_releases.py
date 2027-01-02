@@ -405,6 +405,7 @@ def test_compose_overlays_and_workflow_structure():
     updater_svc = updater["services"]["streamweave-updater"]
     # Security boundary: updater must never expose host ports
     assert "ports" not in updater_svc
+    assert set(updater_svc["networks"]) == {"default", "api_proxy"}
     assert updater["services"]["streamweave-api"]["environment"]["UPDATER_URL"] == "http://streamweave-updater:8099"
 
     emby_proxy = yaml.safe_load((ROOT / "docker-compose.emby-proxy.yml").read_text())
@@ -419,3 +420,81 @@ def test_compose_overlays_and_workflow_structure():
     }
     assert matrix_services == {"api", "worker", "web", "updater"}
     assert "publish-release" in workflow["jobs"]
+
+
+@pytest.mark.asyncio
+async def test_stable_channel_falls_back_to_release_manifest_on_github_api_rate_limit():
+    service = UpdateService()
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        app_version="0.1.0",
+        app_git_sha="",
+        app_build_source="local",
+        streamweave_install_mode="source",
+        streamweave_github_repo="jiqimaooo/StreamWeave",
+    )
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/releases"):
+            return httpx.Response(403, json={"message": "API rate limit exceeded"})
+        if request.url.path.endswith("/releases/latest/download/RELEASE_MANIFEST.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "channel": "stable",
+                    "version": "v1.0.0",
+                    "tag": "v1.0.0",
+                    "git_sha": "751998eefbf828298d191f31d3132ae8f51acf0f",
+                    "short_sha": "751998e",
+                    "build_time": "2027-01-02T08:24:26Z",
+                    "commit_message": "发布 v1.0.0",
+                },
+            )
+        return httpx.Response(404)
+
+    res = await service.check_for_updates(
+        settings,
+        force=True,
+        channel="stable",
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+    assert res["check_error"] is None
+    assert res["update_available"] is True
+    assert res["latest"]["version"] == "v1.0.0"
+    assert res["latest"]["tag"] == "v1.0.0"
+    assert "v1.0.0" in res["latest"]["available_tags"]
+
+
+def test_updater_poll_health_falls_back_to_web_container_check(tmp_path: Path, monkeypatch):
+    (tmp_path / "data" / "logs").mkdir(parents=True)
+    config = UpdaterConfig(
+        host_dir=tmp_path,
+        secret="s" * 32,
+        api_health_url="http://api.test/health",
+        web_health_url="http://unreachable-web.test/",
+        health_timeout_seconds=2.0,
+        health_poll_interval=0.05,
+    )
+    engine = UpdaterEngine(config)
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return json.dumps({"status": "ok", "version": "v1.0.0", "git_sha": "abc1234"}).encode()
+
+    def fake_urlopen(url, timeout=4):
+        if "api.test" in str(url):
+            return _FakeResp()
+        raise OSError("Name or service not known")
+
+    monkeypatch.setattr("apps.updater.main.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(engine, "_check_web_container_health", lambda: True)
+
+    ok, api_data = engine._poll_health()
+    assert ok is True
+    assert api_data["version"] == "v1.0.0"
