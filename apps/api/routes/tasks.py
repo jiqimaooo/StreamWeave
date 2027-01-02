@@ -432,9 +432,14 @@ async def update_quality_upgrade_config(
 class CacheCleanupConfigPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["time", "after_playback"]
-    retention_hours: Literal[24, 72, 168, 720]
-    playback_grace_hours: int
+    mode: Literal["time", "after_playback", "capacity"]
+    retention_hours: Literal[24, 72, 168, 720] = 72
+    playback_grace_hours: int = 2
+    min_free_gb: int = 500
+    target_free_gb: int = 800
+    max_cache_gb: int = 2500
+    target_cache_gb: int = 2000
+    protect_recent_hours: int = 24
 
 
 class CacheCleanupConfirm(BaseModel):
@@ -458,7 +463,21 @@ async def update_cache_cleanup_config(
     state = await db.get(TaskState, "quark_cache_cleanup")
     assert state is not None
     previous_config = _json_dict(state.task_config)
-    new_config = payload.model_dump()
+    watermark_fields = {
+        "min_free_gb",
+        "target_free_gb",
+        "max_cache_gb",
+        "target_cache_gb",
+        "protect_recent_hours",
+    }
+    if payload.mode == "capacity" or (payload.model_fields_set & watermark_fields):
+        new_config = payload.model_dump()
+    else:
+        new_config = {
+            "mode": payload.mode,
+            "retention_hours": payload.retention_hours,
+            "playback_grace_hours": payload.playback_grace_hours,
+        }
     state.task_config = json.dumps(new_config, separators=(",", ":"))
     if previous_config != new_config:
         state.result_detail = None

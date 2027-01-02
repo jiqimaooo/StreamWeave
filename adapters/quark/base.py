@@ -20,6 +20,7 @@ class StorageInfo:
     total_bytes: int
     used_bytes: int
     free_bytes: int
+    member_type: str | None = None
 
 
 @dataclass

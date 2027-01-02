@@ -23,7 +23,12 @@ from internal.db.models import (
     MediaType,
     SourceStatus,
 )
-from internal.discovery.supplement import _is_transient_rate_limit_error, _target_failure
+from internal.discovery.supplement import (
+    _is_transient_network_error,
+    _is_transient_rate_limit_error,
+    _target_failure,
+    reset_catalog_failure_counts,
+)
 from internal.emby.client import EmbyClient
 
 
@@ -111,6 +116,95 @@ async def test_target_failure_defers_403_rate_limit_without_marking_skipped(sess
         )
     ).scalars().all()
     assert incidents == []
+
+
+@pytest.mark.asyncio
+async def test_target_failure_defers_transient_network_errors_and_only_alerts_when_stopped(session):
+    reset_catalog_failure_counts()
+    try:
+        assert _is_transient_network_error(httpx.ConnectError("connection refused"))
+        assert _is_transient_network_error(TimeoutError("timed out"))
+        assert _is_transient_network_error("ConnectError")
+        assert _is_transient_network_error("public channel search incomplete: 0/62")
+        assert _is_transient_network_error("无法连接到上游服务（网络连接被拒绝或重置），请稍后重试")
+        assert not _is_transient_network_error(
+            share_guard.QuarkSharePermanentError("分享链接已失效", status_code=403, code=41031)
+        )
+        assert not _is_transient_network_error("电视剧来源的标题或年份与媒体身份不一致")
+
+        net_target = CatalogTarget(
+            media_type=MediaType.tv,
+            tmdb_id="999002",
+            title="网络抖动测试剧",
+            year=2025,
+            source="repair",
+            status=CatalogTargetStatus.pending,
+        )
+        biz_target = CatalogTarget(
+            media_type=MediaType.tv,
+            tmdb_id="999003",
+            title="持续失败测试剧",
+            year=2025,
+            source="douban_hot",
+            status=CatalogTargetStatus.pending,
+        )
+        session.add_all([net_target, biz_target])
+        await session.flush()
+
+        now = datetime.now(timezone.utc)
+        for _ in range(8):
+            await _target_failure(
+                session,
+                net_target,
+                httpx.ConnectError("connection reset by peer"),
+                now,
+            )
+        assert net_target.status == CatalogTargetStatus.pending
+        assert net_target.next_search_at is not None
+        assert 1700 <= (net_target.next_search_at - now).total_seconds() <= 1900
+        net_incidents = (
+            await session.execute(
+                select(Incident).where(Incident.dedup_key == f"catalog_failure:{net_target.id}")
+            )
+        ).scalars().all()
+        assert net_incidents == []
+
+        # Non-network failures: first 5 attempts stay pending without spamming catalog_failure incidents.
+        for attempt in range(1, 6):
+            await _target_failure(
+                session,
+                biz_target,
+                "电视剧来源的标题或年份与媒体身份不一致",
+                now,
+            )
+            assert biz_target.status == CatalogTargetStatus.pending
+            assert biz_target.next_search_at is not None and biz_target.next_search_at > now
+            mid_incidents = (
+                await session.execute(
+                    select(Incident).where(Incident.dedup_key == f"catalog_failure:{biz_target.id}")
+                )
+            ).scalars().all()
+            assert mid_incidents == [], f"attempt {attempt} should not emit catalog_failure incident"
+
+        # 6th failure reaches MAX_RESOURCE_FAILURES -> mark skipped and emit a single stopped incident.
+        await _target_failure(
+            session,
+            biz_target,
+            "电视剧来源的标题或年份与媒体身份不一致",
+            now,
+        )
+        assert biz_target.status == CatalogTargetStatus.skipped
+        assert biz_target.next_search_at is None
+        stopped_incidents = (
+            await session.execute(
+                select(Incident).where(Incident.dedup_key == f"catalog_failure:{biz_target.id}")
+            )
+        ).scalars().all()
+        assert len(stopped_incidents) == 1
+        assert stopped_incidents[0].title == "自动补源已停止：持续失败测试剧"
+        assert stopped_incidents[0].occurrences == 1
+    finally:
+        reset_catalog_failure_counts()
 
 
 @pytest.mark.asyncio

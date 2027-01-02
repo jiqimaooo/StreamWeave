@@ -20,6 +20,8 @@ from internal.db.base import get_session_factory
 from internal.db.models import ItemStatus, MediaEpisode, MediaFile, MediaItem
 from internal.emby.client import EmbyClient
 from internal.incidents import (
+    DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS,
+    DEFAULT_PLAYBACK_START_SERIES_MODE,
     is_notification_configured,
     notification_config,
     send_playback_start_notification,
@@ -42,11 +44,18 @@ DEFAULT_REPEAT_COOLDOWN_SECONDS = 3600.0
 _CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS = 60.0
 _CLAIM_LEASE_SECONDS = 90
 _ACTIVE_REFRESH_INTERVAL_SECONDS = 60.0
+_SERIES_ACTIVE_REFRESH_INTERVAL_SECONDS = 20.0
+_SERIES_CONTINUOUS_GRACE_SECONDS = 90.0
+_STREAM_ONLY_SERIES_GRACE_SECONDS = 360.0
+_REDIS_LOCAL_DEBOUNCE_SECONDS = 15.0
+_STREAM_TOUCH_THROTTLE_SECONDS = 30.0
 _RECENT_EMBY_USER_WINDOW_SECONDS = 90.0
 _RANGE_START_RE = re.compile(r"^\s*bytes\s*=\s*(\d+)\s*-", re.I)
 
 _LOCAL_DEDUP: dict[str, float] = {}
 _LOCAL_DEDUP_TTL: dict[str, float] = {}
+_EMBY_ITEM_TO_MF: dict[str, str] = {}
+_MF_ACTIVE_SERIES: dict[str, tuple[list[tuple[str, str]], float, float]] = {}
 _INFLIGHT_STREAM_TASKS: set[asyncio.Task] = set()
 _INFLIGHT_MEDIA_FILE_IDS: set[str] = set()
 _HARD_PROBE_UA_MARKERS = (
@@ -146,9 +155,178 @@ def _extract_title_ep_key(title: str, season: int | None = None, episode: int | 
     return base
 
 
+def _series_policy(config: dict, *, has_live_session: bool) -> tuple[bool, int, float]:
+    """Return (series_once_enabled, cooldown_seconds, effective_series_ttl)."""
+    mode = str(
+        config.get("playback_start_series_mode") or DEFAULT_PLAYBACK_START_SERIES_MODE
+    ).strip().lower()
+    series_once = mode == "series_once"
+    try:
+        cooldown_seconds = int(
+            config.get(
+                "playback_start_series_cooldown_seconds",
+                DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS,
+            )
+            or 0
+        )
+    except (TypeError, ValueError):
+        cooldown_seconds = DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS
+    if not series_once:
+        return False, max(0, cooldown_seconds), 0.0
+    if cooldown_seconds > 0:
+        return True, cooldown_seconds, float(cooldown_seconds)
+    grace = _SERIES_CONTINUOUS_GRACE_SECONDS if has_live_session else _STREAM_ONLY_SERIES_GRACE_SECONDS
+    return True, 0, grace
+
+
+def _build_series_tokens(
+    *,
+    titles: list[str | None] | None = None,
+    emby_series_id: str | None = None,
+    media_item_id: str | None = None,
+) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw_title in titles or ():
+        norm = _normalize_dedup_token(raw_title or "")
+        if norm:
+            tok = f"name:{norm}"
+            if tok not in seen:
+                seen.add(tok)
+                tokens.append(tok)
+    sid = str(emby_series_id or "").strip()
+    if sid:
+        tok = f"emby:{sid}"
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    mid = str(media_item_id or "").strip()
+    if mid:
+        tok = f"mi:{mid}"
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens
+
+
 def _dedup_redis_key(scope: str, raw_key: str) -> str:
     digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
     return f"playback:notify:{scope}:{digest}"
+
+
+def _item_mf_redis_key(emby_item_id: str) -> str:
+    digest = hashlib.sha256(str(emby_item_id).encode("utf-8")).hexdigest()[:24]
+    return f"playback:notify:item_mf:{digest}"
+
+
+async def _record_emby_item_media_file(emby_item_id: str, media_file_id: str, *, ttl: float) -> None:
+    eid = str(emby_item_id or "").strip()
+    mfid = str(media_file_id or "").strip()
+    if not eid or not mfid:
+        return
+    if len(_EMBY_ITEM_TO_MF) > 512:
+        _EMBY_ITEM_TO_MF.clear()
+    _EMBY_ITEM_TO_MF[eid] = mfid
+    try:
+        redis = await get_redis_client()
+    except Exception:  # noqa: BLE001
+        redis = None
+    if redis is not None:
+        try:
+            await redis.set(_item_mf_redis_key(eid), mfid, ex=max(60, int(ttl)))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _pop_emby_item_media_file(emby_item_id: str) -> str | None:
+    eid = str(emby_item_id or "").strip()
+    if not eid:
+        return None
+    mfid = _EMBY_ITEM_TO_MF.pop(eid, None)
+    try:
+        redis = await get_redis_client()
+    except Exception:  # noqa: BLE001
+        redis = None
+    if redis is not None:
+        rkey = _item_mf_redis_key(eid)
+        try:
+            if not mfid and hasattr(redis, "get"):
+                raw = await redis.get(rkey)
+                if raw:
+                    mfid = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            await redis.delete(rkey)
+        except Exception:  # noqa: BLE001
+            pass
+    return mfid
+
+
+def _register_stream_series_activity(
+    media_file_id: str,
+    series_keys: list[tuple[str, str]],
+    series_ttl: float,
+    now_mono: float,
+) -> None:
+    if not media_file_id or not series_keys or series_ttl <= 0:
+        return
+    if len(_MF_ACTIVE_SERIES) > 256:
+        _MF_ACTIVE_SERIES.clear()
+    _MF_ACTIVE_SERIES[media_file_id] = (_unique_dedup_keys(series_keys), float(series_ttl), now_mono)
+
+
+async def touch_stream_playback_activity(
+    media_file_id: str,
+    *,
+    now_mono: float | None = None,
+) -> bool:
+    """Extend already-active series TTL when mid-file Range traffic proves playback continues."""
+    entry = _MF_ACTIVE_SERIES.get(media_file_id)
+    if not entry:
+        return False
+    series_keys, series_ttl, last_touched = entry
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    if (now_m - last_touched) < _STREAM_TOUCH_THROTTLE_SECONDS:
+        return False
+
+    ttl_int = max(30, int(series_ttl))
+    touched = False
+    redis = None
+    try:
+        redis = await get_redis_client()
+    except Exception:  # noqa: BLE001
+        redis = None
+
+    if redis is not None:
+        for scope, raw_key in series_keys:
+            rkey = _dedup_redis_key(scope, raw_key)
+            try:
+                if hasattr(redis, "expire"):
+                    if await redis.expire(rkey, ttl_int):
+                        touched = True
+                elif await redis.exists(rkey):
+                    await redis.set(rkey, "1", ex=ttl_int)
+                    touched = True
+            except Exception:  # noqa: BLE001
+                pass
+        if touched:
+            local_ttl = min(float(ttl_int), _REDIS_LOCAL_DEBOUNCE_SECONDS)
+            for scope, raw_key in series_keys:
+                lk = f"{scope}:{raw_key}"
+                if lk in _LOCAL_DEDUP:
+                    _LOCAL_DEDUP[lk] = now_m
+                    _LOCAL_DEDUP_TTL[lk] = local_ttl
+    else:
+        for scope, raw_key in series_keys:
+            if _local_key_is_active(scope, raw_key, cooldown=series_ttl, now_mono=now_m):
+                lk = f"{scope}:{raw_key}"
+                _LOCAL_DEDUP[lk] = now_m
+                _LOCAL_DEDUP_TTL[lk] = float(ttl_int)
+                touched = True
+
+    if touched:
+        _MF_ACTIVE_SERIES[media_file_id] = (series_keys, series_ttl, now_m)
+    else:
+        _MF_ACTIVE_SERIES.pop(media_file_id, None)
+    return touched
 
 
 async def _is_recently_notified(
@@ -158,12 +336,18 @@ async def _is_recently_notified(
     now_mono: float,
     short_keys: list[tuple[str, str]] | None = None,
     short_cooldown: float = _CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS,
+    series_keys: list[tuple[str, str]] | None = None,
+    series_ttl: float = 0.0,
 ) -> bool:
     _prune_local_dedup(now_mono, default_cooldown=cooldown)
     primary = _unique_dedup_keys(keys)
+    series_primary = _unique_dedup_keys(series_keys or []) if series_ttl > 0 else []
     secondary = _unique_dedup_keys(short_keys or [])
     for scope, raw_key in primary:
         if _local_key_is_active(scope, raw_key, cooldown=cooldown, now_mono=now_mono):
+            return True
+    for scope, raw_key in series_primary:
+        if _local_key_is_active(scope, raw_key, cooldown=series_ttl, now_mono=now_mono):
             return True
     for scope, raw_key in secondary:
         if _local_key_is_active(scope, raw_key, cooldown=short_cooldown, now_mono=now_mono):
@@ -174,7 +358,7 @@ async def _is_recently_notified(
     except Exception:  # noqa: BLE001
         redis = None
     if redis is not None:
-        for scope, raw_key in [*primary, *secondary]:
+        for scope, raw_key in [*primary, *series_primary, *secondary]:
             try:
                 if await redis.exists(_dedup_redis_key(scope, raw_key)):
                     return True
@@ -190,33 +374,79 @@ async def _mark_notified(
     now_mono: float,
     short_keys: list[tuple[str, str]] | None = None,
     short_cooldown: float = _CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS,
+    series_keys: list[tuple[str, str]] | None = None,
+    series_ttl: float = 0.0,
 ) -> None:
     ttl = max(30, int(cooldown))
+    s_ttl = max(30, int(series_ttl)) if series_ttl > 0 else 0
     short_ttl = max(15, int(min(short_cooldown, cooldown)))
     primary = _unique_dedup_keys(keys)
+    series_primary = _unique_dedup_keys(series_keys or []) if s_ttl > 0 else []
     secondary = _unique_dedup_keys(short_keys or [])
+    redis = None
+    try:
+        redis = await get_redis_client()
+    except Exception:  # noqa: BLE001
+        redis = None
+    redis_ok = False
+    if redis is not None:
+        for scope, raw_key in primary:
+            try:
+                await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=ttl)
+                redis_ok = True
+            except Exception:  # noqa: BLE001
+                pass
+        for scope, raw_key in series_primary:
+            try:
+                await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=s_ttl)
+                redis_ok = True
+            except Exception:  # noqa: BLE001
+                pass
+        for scope, raw_key in secondary:
+            try:
+                await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=short_ttl)
+                redis_ok = True
+            except Exception:  # noqa: BLE001
+                pass
+
+    # When Redis is healthy, keep in-process cache short so cross-process clears
+    # (e.g. zero-cooldown playback stop cleared by worker) propagate immediately.
+    local_primary_ttl = min(float(ttl), _REDIS_LOCAL_DEBOUNCE_SECONDS) if redis_ok else float(ttl)
+    local_series_ttl = min(float(s_ttl), _REDIS_LOCAL_DEBOUNCE_SECONDS) if redis_ok else float(s_ttl)
+    local_short_ttl = min(float(short_ttl), _REDIS_LOCAL_DEBOUNCE_SECONDS) if redis_ok else float(short_ttl)
     for scope, raw_key in primary:
         lk = f"{scope}:{raw_key}"
         _LOCAL_DEDUP[lk] = now_mono
-        _LOCAL_DEDUP_TTL[lk] = float(ttl)
+        _LOCAL_DEDUP_TTL[lk] = local_primary_ttl
+    for scope, raw_key in series_primary:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP[lk] = now_mono
+        _LOCAL_DEDUP_TTL[lk] = local_series_ttl
     for scope, raw_key in secondary:
         lk = f"{scope}:{raw_key}"
         _LOCAL_DEDUP[lk] = now_mono
-        _LOCAL_DEDUP_TTL[lk] = float(short_ttl)
+        _LOCAL_DEDUP_TTL[lk] = local_short_ttl
+
+
+async def _clear_notified(keys: list[tuple[str, str]]) -> None:
+    unique = _unique_dedup_keys(keys)
+    if not unique:
+        return
+    for scope, raw_key in unique:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP.pop(lk, None)
+        _LOCAL_DEDUP_TTL.pop(lk, None)
+        if scope == "mf":
+            _MF_ACTIVE_SERIES.pop(raw_key, None)
     redis = None
     try:
         redis = await get_redis_client()
     except Exception:  # noqa: BLE001
         redis = None
     if redis is not None:
-        for scope, raw_key in primary:
+        for scope, raw_key in unique:
             try:
-                await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=ttl)
-            except Exception:  # noqa: BLE001
-                pass
-        for scope, raw_key in secondary:
-            try:
-                await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=short_ttl)
+                await redis.delete(_dedup_redis_key(scope, raw_key))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -229,25 +459,33 @@ async def _claim_notified(
     check_short_keys: list[tuple[str, str]] | None = None,
     write_short_keys: list[tuple[str, str]] | None = None,
     short_cooldown: float = _CROSS_CHANNEL_TITLE_ANY_COOLDOWN_SECONDS,
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]] | None:
+    series_keys: list[tuple[str, str]] | None = None,
+    series_ttl: float = 0.0,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[str]] | None:
     """Atomically claim notification keys before external I/O to eliminate cross-process races."""
     _prune_local_dedup(now_mono, default_cooldown=cooldown)
     primary = _unique_dedup_keys(keys)
+    series_primary = _unique_dedup_keys(series_keys or []) if series_ttl > 0 else []
     check_short = _unique_dedup_keys(check_short_keys or [])
     write_short = _unique_dedup_keys(write_short_keys or [])
-    # Only fallback keys require mutual exclusion; title_recent is a shared advisory
-    # marker so two distinct real users watching the same title never block each other.
-    exclusive_short = [(s, k) for s, k in write_short if s == "title_fallback"]
-    advisory_short = [(s, k) for s, k in write_short if s != "title_fallback"]
+    # Only fallback keys require mutual exclusion; *_recent markers are shared advisory
+    # markers so two distinct real users watching the same title/series never block each other.
+    exclusive_scopes = {"title_fallback", "series_fallback"}
+    exclusive_short = [(s, k) for s, k in write_short if s in exclusive_scopes]
+    advisory_short = [(s, k) for s, k in write_short if s not in exclusive_scopes]
 
     for scope, raw_key in primary:
         if _local_key_is_active(scope, raw_key, cooldown=cooldown, now_mono=now_mono):
+            return None
+    for scope, raw_key in series_primary:
+        if _local_key_is_active(scope, raw_key, cooldown=series_ttl, now_mono=now_mono):
             return None
     for scope, raw_key in _unique_dedup_keys([*check_short, *exclusive_short]):
         if _local_key_is_active(scope, raw_key, cooldown=short_cooldown, now_mono=now_mono):
             return None
 
     claim_ttl = max(30, min(int(cooldown), _CLAIM_LEASE_SECONDS))
+    series_claim_ttl = max(30, min(int(series_ttl), _CLAIM_LEASE_SECONDS)) if series_primary else 0
     short_claim_ttl = max(15, min(int(short_cooldown), _CLAIM_LEASE_SECONDS))
     claimed_redis_keys: list[str] = []
 
@@ -257,6 +495,7 @@ async def _claim_notified(
     except Exception:  # noqa: BLE001
         redis = None
 
+    redis_ok = False
     if redis is not None:
         # Check cross-channel short keys first so a real-user event yields to a recent fallback ping.
         for scope, raw_key in check_short:
@@ -265,12 +504,12 @@ async def _claim_notified(
                     return None
             except Exception:  # noqa: BLE001
                 pass
-        # Atomically claim primary + exclusive fallback keys via SET NX.
-        claim_targets: list[tuple[str, int]] = [
-            (_dedup_redis_key(scope, raw_key), claim_ttl) for scope, raw_key in primary
-        ] + [
-            (_dedup_redis_key(scope, raw_key), short_claim_ttl) for scope, raw_key in exclusive_short
-        ]
+        # Atomically claim primary + series + exclusive fallback keys via SET NX.
+        claim_targets: list[tuple[str, int]] = (
+            [(_dedup_redis_key(scope, raw_key), claim_ttl) for scope, raw_key in primary]
+            + [(_dedup_redis_key(scope, raw_key), series_claim_ttl) for scope, raw_key in series_primary]
+            + [(_dedup_redis_key(scope, raw_key), short_claim_ttl) for scope, raw_key in exclusive_short]
+        )
         seen_rkeys: set[str] = set()
         for rkey, rttl in claim_targets:
             if rkey in seen_rkeys:
@@ -278,6 +517,7 @@ async def _claim_notified(
             seen_rkeys.add(rkey)
             try:
                 acquired = await redis.set(rkey, "1", ex=rttl, nx=True)
+                redis_ok = True
             except Exception:  # noqa: BLE001
                 continue
             if not acquired:
@@ -304,8 +544,8 @@ async def _claim_notified(
                     return None
             except Exception:  # noqa: BLE001
                 pass
-        # Write advisory short keys (e.g. title_recent) non-exclusively so concurrent
-        # fallback pings immediately see a real user is already notifying.
+        # Write advisory short keys (e.g. title_recent, series_recent) non-exclusively so
+        # concurrent fallback pings immediately see a real user is already notifying.
         for scope, raw_key in advisory_short:
             try:
                 await redis.set(_dedup_redis_key(scope, raw_key), "1", ex=short_claim_ttl)
@@ -313,23 +553,35 @@ async def _claim_notified(
                 pass
 
     # Mark in-process local claim immediately after Redis NX succeeds.
+    local_claim_ttl = min(float(claim_ttl), _REDIS_LOCAL_DEBOUNCE_SECONDS) if redis_ok else float(claim_ttl)
+    local_series_claim_ttl = (
+        min(float(series_claim_ttl), _REDIS_LOCAL_DEBOUNCE_SECONDS) if redis_ok else float(series_claim_ttl)
+    )
+    local_short_claim_ttl = (
+        min(float(short_claim_ttl), _REDIS_LOCAL_DEBOUNCE_SECONDS) if redis_ok else float(short_claim_ttl)
+    )
     for scope, raw_key in primary:
         lk = f"{scope}:{raw_key}"
         _LOCAL_DEDUP[lk] = now_mono
-        _LOCAL_DEDUP_TTL[lk] = float(claim_ttl)
+        _LOCAL_DEDUP_TTL[lk] = local_claim_ttl
+    for scope, raw_key in series_primary:
+        lk = f"{scope}:{raw_key}"
+        _LOCAL_DEDUP[lk] = now_mono
+        _LOCAL_DEDUP_TTL[lk] = local_series_claim_ttl
     for scope, raw_key in write_short:
         lk = f"{scope}:{raw_key}"
         _LOCAL_DEDUP[lk] = now_mono
-        _LOCAL_DEDUP_TTL[lk] = float(short_claim_ttl)
-    return primary, write_short, claimed_redis_keys
+        _LOCAL_DEDUP_TTL[lk] = local_short_claim_ttl
+    return primary, series_primary, write_short, claimed_redis_keys
 
 
 async def _release_claimed_notified(
     primary: list[tuple[str, str]],
+    series_primary: list[tuple[str, str]],
     write_short: list[tuple[str, str]],
     claimed_redis_keys: list[str],
 ) -> None:
-    for scope, raw_key in [*primary, *write_short]:
+    for scope, raw_key in [*primary, *series_primary, *write_short]:
         lk = f"{scope}:{raw_key}"
         _LOCAL_DEDUP.pop(lk, None)
         _LOCAL_DEDUP_TTL.pop(lk, None)
@@ -631,6 +883,7 @@ def parse_activity_playback_start(entry: dict[str, Any]) -> dict[str, Any] | Non
         "title": base_title,
         "dedup_title_key": dedup_title_key,
         "item_id": str(entry.get("ItemId") or ""),
+        "is_episode": season_num is not None or ep_num is not None,
     }
 
 
@@ -740,17 +993,26 @@ async def notify_playback_started_from_stream(
 
             extra_emby_keys: list[tuple[str, str]] = []
             title_tokens: list[str] = []
+            emby_item_id = ""
+            emby_series_id = ""
+            emby_series_name = ""
+            has_live_now_playing = False
+            now_item: dict[str, Any] | None = None
             if matched_session is not None:
                 user_name = str(matched_session.get("UserName") or "未知用户").strip()
                 device_label = format_device_label(matched_session)
-                now_item = matched_session.get("NowPlayingItem")
-                if isinstance(now_item, dict):
+                raw_now_item = matched_session.get("NowPlayingItem")
+                if isinstance(raw_now_item, dict):
+                    now_item = raw_now_item
+                    has_live_now_playing = True
                     emby_label, emby_spec = format_emby_playing_item(now_item)
                     if emby_label:
                         media_label = emby_label
                     if emby_spec:
                         spec_label = emby_spec
                     emby_item_id = str(now_item.get("Id") or "").strip()
+                    emby_series_id = str(now_item.get("SeriesId") or "").strip()
+                    emby_series_name = str(now_item.get("SeriesName") or "").strip()
                     norm_user = _normalize_dedup_token(user_name)
                     if emby_item_id:
                         extra_emby_keys.append(("emby_item", f"{norm_user}:{emby_item_id}"))
@@ -767,6 +1029,31 @@ async def notify_playback_started_from_stream(
                 user_name = "直连观众"
                 device_label = _humanize_user_agent(user_agent, client_ip)
 
+            norm_user = _normalize_dedup_token(user_name)
+            item_media_type = str(
+                getattr(item.media_type, "value", item.media_type) if item is not None else ""
+            ).strip().lower()
+            is_episode = (
+                ep is not None
+                or item_media_type == "tv"
+                or (isinstance(now_item, dict) and str(now_item.get("Type") or "").strip().lower() == "episode")
+            )
+            series_once_enabled, _, series_ttl = _series_policy(
+                config, has_live_session=has_live_now_playing
+            )
+            series_tokens = (
+                _build_series_tokens(
+                    titles=[title, emby_series_name],
+                    emby_series_id=emby_series_id,
+                    media_item_id=item.id if item is not None else None,
+                )
+                if (series_once_enabled and is_episode)
+                else []
+            )
+            series_keys = _unique_dedup_keys(
+                [("series", f"{norm_user}:{tok}") for tok in series_tokens]
+            )
+
             title_ep_key = _extract_title_ep_key(
                 title,
                 ep.season_number if ep is not None else None,
@@ -775,11 +1062,17 @@ async def notify_playback_started_from_stream(
             title_tokens.append(title_ep_key)
             dedup_keys = _unique_dedup_keys([
                 ("mf", media_file_id),
-                ("title", f"{_normalize_dedup_token(user_name)}:{title_ep_key}"),
+                ("title", f"{norm_user}:{title_ep_key}"),
                 *extra_emby_keys,
             ])
-            fallback_short_keys = _unique_dedup_keys([("title_fallback", tok) for tok in title_tokens])
-            recent_short_keys = _unique_dedup_keys([("title_recent", tok) for tok in title_tokens])
+            fallback_short_keys = _unique_dedup_keys(
+                [("title_fallback", tok) for tok in title_tokens]
+                + [("series_fallback", tok) for tok in series_tokens]
+            )
+            recent_short_keys = _unique_dedup_keys(
+                [("title_recent", tok) for tok in title_tokens]
+                + [("series_recent", tok) for tok in series_tokens]
+            )
 
             now_m2 = time.monotonic() if now_mono is None else float(now_mono)
             if matched_session is None:
@@ -794,10 +1087,33 @@ async def notify_playback_started_from_stream(
                 now_mono=now_m2,
                 check_short_keys=check_short,
                 write_short_keys=write_short,
+                series_keys=series_keys,
+                series_ttl=series_ttl,
             )
             if claimed is None:
+                # If suppressed because the user is binge-watching the next episode of the
+                # same series, refresh the series lease and bind this media_file_id so
+                # mid-file Range traffic keeps the binge session alive.
+                if series_keys and series_ttl > 0 and await _is_recently_notified(
+                    [],
+                    cooldown=cooldown_seconds,
+                    now_mono=now_m2,
+                    series_keys=series_keys,
+                    series_ttl=series_ttl,
+                ):
+                    await _mark_notified(
+                        dedup_keys,
+                        cooldown=cooldown_seconds,
+                        now_mono=now_m2,
+                        short_keys=write_short,
+                        series_keys=series_keys,
+                        series_ttl=series_ttl,
+                    )
+                    _register_stream_series_activity(media_file_id, series_keys, series_ttl, now_m2)
+                    if emby_item_id:
+                        await _record_emby_item_media_file(emby_item_id, media_file_id, ttl=cooldown_seconds)
                 return False
-            claimed_primary, claimed_short, claimed_rkeys = claimed
+            claimed_primary, claimed_series, claimed_short, claimed_rkeys = claimed
 
             started_str = datetime.now(_CN_TZ).strftime("%H:%M:%S")
             ok = False
@@ -820,7 +1136,7 @@ async def notify_playback_started_from_stream(
                     transport=notify_transport,
                 )
             except Exception:
-                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
+                await _release_claimed_notified(claimed_primary, claimed_series, claimed_short, claimed_rkeys)
                 raise
             if ok:
                 await _mark_notified(
@@ -828,9 +1144,15 @@ async def notify_playback_started_from_stream(
                     cooldown=cooldown_seconds,
                     now_mono=now_m2,
                     short_keys=claimed_short,
+                    series_keys=claimed_series,
+                    series_ttl=series_ttl,
                 )
+                if claimed_series and series_ttl > 0:
+                    _register_stream_series_activity(media_file_id, claimed_series, series_ttl, now_m2)
+                if emby_item_id:
+                    await _record_emby_item_media_file(emby_item_id, media_file_id, ttl=cooldown_seconds)
             else:
-                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
+                await _release_claimed_notified(claimed_primary, claimed_series, claimed_short, claimed_rkeys)
             return ok
     finally:
         _INFLIGHT_MEDIA_FILE_IDS.discard(media_file_id)
@@ -847,9 +1169,27 @@ def schedule_stream_playback_notification(
     ua_low = str(user_agent or "").lower()
     if any(marker in ua_low for marker in _HARD_PROBE_UA_MARKERS):
         return
-    if _is_non_initial_range(range_header):
-        return
     if _is_prewarm_suppressed(media_file_id, user_agent):
+        return
+    if _is_non_initial_range(range_header):
+        entry = _MF_ACTIVE_SERIES.get(media_file_id)
+        if entry is not None:
+            now_m = time.monotonic()
+            if (now_m - entry[2]) >= _STREAM_TOUCH_THROTTLE_SECONDS:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+
+                async def _touch_runner() -> None:
+                    try:
+                        await touch_stream_playback_activity(media_file_id)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("stream series keepalive failed mf=%s", media_file_id, exc_info=True)
+
+                task = loop.create_task(_touch_runner())
+                _INFLIGHT_STREAM_TASKS.add(task)
+                task.add_done_callback(_INFLIGHT_STREAM_TASKS.discard)
         return
     # Fast local short-circuit for hot Range requests.
     if media_file_id in _INFLIGHT_MEDIA_FILE_IDS:
@@ -885,13 +1225,17 @@ class PlaybackSessionMonitor:
         self._repeat_cooldown = float(repeat_cooldown_seconds)
         self._seeded = False
         self._active: dict[str, str] = {}
+        self._active_meta: dict[str, dict[str, Any]] = {}
         self._active_refreshed_at: dict[str, float] = {}
+        self._stopped_sessions: dict[str, dict[str, Any]] = {}
         self._last_activity_id: int | None = None
 
     def reset(self) -> None:
         self._seeded = False
         self._active.clear()
+        self._active_meta.clear()
         self._active_refreshed_at.clear()
+        self._stopped_sessions.clear()
         self._last_activity_id = None
 
     async def poll_once(
@@ -926,7 +1270,73 @@ class PlaybackSessionMonitor:
                 activities = []
 
         now_m = time.monotonic() if now_mono is None else float(now_mono)
+        series_once_enabled, series_cooldown_seconds, live_series_ttl = _series_policy(
+            config, has_live_session=True
+        )
+        _, _, stream_series_ttl = _series_policy(config, has_live_session=False)
+
+        # Pre-collect live series keys per session so expired stop cleanup never clears
+        # a series that the same user is still actively watching on another device.
+        live_series_by_sess: dict[str, set[tuple[str, str]]] = {}
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            item = sess.get("NowPlayingItem")
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("Type") or "").strip().lower() != "episode":
+                continue
+            u_name = str(sess.get("UserName") or "未知用户").strip()
+            dev_lbl = format_device_label(sess)
+            s_key = str(sess.get("Id") or f"{u_name}|{dev_lbl}").strip()
+            s_tokens = _build_series_tokens(
+                titles=[str(item.get("SeriesName") or item.get("Name") or "")],
+                emby_series_id=str(item.get("SeriesId") or ""),
+            )
+            norm_u = _normalize_dedup_token(u_name)
+            live_series_by_sess[s_key] = {("series", f"{norm_u}:{tok}") for tok in s_tokens}
+
+        # 0. In zero-cooldown mode, release dedup/series keys once a stopped episode session
+        # stays idle past the continuous-watch grace window, so resuming later notifies again.
+        for stopped_key, stopped_info in list(self._stopped_sessions.items()):
+            stopped_age = now_m - float(stopped_info.get("stopped_at") or 0.0)
+            if series_once_enabled and series_cooldown_seconds == 0 and stopped_info.get("is_episode"):
+                if stopped_age >= _SERIES_CONTINUOUS_GRACE_SECONDS:
+                    other_live_series: set[tuple[str, str]] = set()
+                    for other_sess_key, skeys in live_series_by_sess.items():
+                        if other_sess_key != stopped_key:
+                            other_live_series.update(skeys)
+                    clear_targets: list[tuple[str, str]] = list(stopped_info.get("dedup_keys") or [])
+                    for pair in stopped_info.get("series_keys") or []:
+                        if pair not in other_live_series:
+                            clear_targets.append(pair)
+                    stopped_item_id = str(stopped_info.get("item_id") or "").strip()
+                    stopped_norm_user = _normalize_dedup_token(str(stopped_info.get("user_name") or ""))
+                    if stopped_item_id:
+                        linked_mf = await _pop_emby_item_media_file(stopped_item_id)
+                        if linked_mf:
+                            clear_targets.append(("mf", linked_mf))
+                            try:
+                                mf_row = await db.get(MediaFile, linked_mf)
+                                if mf_row is not None and mf_row.media_item_id and stopped_norm_user:
+                                    mi_row = await db.get(MediaItem, mf_row.media_item_id)
+                                    extra_tokens = _build_series_tokens(
+                                        titles=[mi_row.title if mi_row is not None else None],
+                                        media_item_id=mf_row.media_item_id,
+                                    )
+                                    for tok in extra_tokens:
+                                        pair = ("series", f"{stopped_norm_user}:{tok}")
+                                        if pair not in other_live_series:
+                                            clear_targets.append(pair)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    await _clear_notified(clear_targets)
+                    self._stopped_sessions.pop(stopped_key, None)
+            elif stopped_age >= 600.0:
+                self._stopped_sessions.pop(stopped_key, None)
+
         current_active: dict[str, str] = {}
+        current_active_meta: dict[str, dict[str, Any]] = {}
         new_events: list[dict[str, Any]] = []
 
         # 1. Inspect live Emby /Sessions NowPlayingItem
@@ -943,10 +1353,12 @@ class PlaybackSessionMonitor:
             device_label = format_device_label(sess)
             sess_key = str(sess.get("Id") or f"{user_name}|{device_label}").strip()
             current_active[sess_key] = item_id
+            self._stopped_sessions.pop(sess_key, None)
 
+            is_episode = str(item.get("Type") or "").strip().lower() == "episode"
             title = str(item.get("SeriesName") or item.get("Name") or "")
-            season_num = item.get("ParentIndexNumber") if str(item.get("Type") or "").lower() == "episode" else None
-            ep_num = item.get("IndexNumber") if str(item.get("Type") or "").lower() == "episode" else None
+            season_num = item.get("ParentIndexNumber") if is_episode else None
+            ep_num = item.get("IndexNumber") if is_episode else None
             norm_user = _normalize_dedup_token(user_name)
             title_ep_key = _extract_title_ep_key(title, season_num, ep_num)
             dedup_keys = _unique_dedup_keys([
@@ -954,8 +1366,34 @@ class PlaybackSessionMonitor:
                 ("emby_item", f"{norm_user}:{item_id}"),
                 ("title", f"{norm_user}:{title_ep_key}"),
             ])
-            check_short_keys = _unique_dedup_keys([("title_fallback", title_ep_key)])
-            write_short_keys = _unique_dedup_keys([("title_recent", title_ep_key)])
+            series_tokens = (
+                _build_series_tokens(
+                    titles=[title],
+                    emby_series_id=str(item.get("SeriesId") or ""),
+                )
+                if (series_once_enabled and is_episode)
+                else []
+            )
+            series_keys = _unique_dedup_keys(
+                [("series", f"{norm_user}:{tok}") for tok in series_tokens]
+            )
+            series_ttl = live_series_ttl if series_keys else 0.0
+            check_short_keys = _unique_dedup_keys(
+                [("title_fallback", title_ep_key)]
+                + [("series_fallback", tok) for tok in series_tokens]
+            )
+            write_short_keys = _unique_dedup_keys(
+                [("title_recent", title_ep_key)]
+                + [("series_recent", tok) for tok in series_tokens]
+            )
+            current_active_meta[sess_key] = {
+                "item_id": item_id,
+                "user_name": user_name,
+                "is_episode": is_episode,
+                "dedup_keys": dedup_keys,
+                "series_keys": series_keys,
+                "write_short_keys": write_short_keys,
+            }
 
             if not self._seeded:
                 await _mark_notified(
@@ -963,18 +1401,27 @@ class PlaybackSessionMonitor:
                     cooldown=self._repeat_cooldown,
                     now_mono=now_m,
                     short_keys=write_short_keys,
+                    series_keys=series_keys,
+                    series_ttl=series_ttl,
                 )
                 self._active_refreshed_at[sess_key] = now_m
                 continue
 
             if self._active.get(sess_key) == item_id:
+                refresh_interval = (
+                    _SERIES_ACTIVE_REFRESH_INTERVAL_SECONDS
+                    if (series_keys and series_cooldown_seconds == 0)
+                    else _ACTIVE_REFRESH_INTERVAL_SECONDS
+                )
                 last_ref = self._active_refreshed_at.get(sess_key, 0.0)
-                if (now_m - last_ref) >= _ACTIVE_REFRESH_INTERVAL_SECONDS:
+                if (now_m - last_ref) >= refresh_interval:
                     await _mark_notified(
                         dedup_keys,
                         cooldown=self._repeat_cooldown,
                         now_mono=now_m,
                         short_keys=write_short_keys,
+                        series_keys=series_keys,
+                        series_ttl=series_ttl,
                     )
                     self._active_refreshed_at[sess_key] = now_m
                 continue
@@ -984,7 +1431,20 @@ class PlaybackSessionMonitor:
                 cooldown=self._repeat_cooldown,
                 now_mono=now_m,
                 short_keys=check_short_keys,
+                series_keys=series_keys,
+                series_ttl=series_ttl,
             ):
+                # Refresh dedup/series leases when seamlessly advancing to the next episode
+                # under series_once so ActivityLog and subsequent episodes stay suppressed.
+                if series_keys and series_ttl > 0:
+                    await _mark_notified(
+                        dedup_keys,
+                        cooldown=self._repeat_cooldown,
+                        now_mono=now_m,
+                        short_keys=write_short_keys,
+                        series_keys=series_keys,
+                        series_ttl=series_ttl,
+                    )
                 self._active_refreshed_at[sess_key] = now_m
                 continue
 
@@ -996,6 +1456,8 @@ class PlaybackSessionMonitor:
                     "device_label": device_label,
                     "spec_label": spec_label,
                     "dedup_keys": dedup_keys,
+                    "series_keys": series_keys,
+                    "series_ttl": series_ttl,
                     "check_short_keys": check_short_keys,
                     "write_short_keys": write_short_keys,
                     "sess_key": sess_key,
@@ -1030,20 +1492,53 @@ class PlaybackSessionMonitor:
             if not parsed:
                 continue
             user_name = parsed["user_name"]
+            norm_user = _normalize_dedup_token(user_name)
             dedup_keys = [
-                ("title", f"{_normalize_dedup_token(user_name)}:{parsed['dedup_title_key']}"),
+                ("title", f"{norm_user}:{parsed['dedup_title_key']}"),
             ]
             if parsed.get("item_id"):
-                dedup_keys.append(("emby_item", f"{_normalize_dedup_token(user_name)}:{parsed['item_id']}"))
+                dedup_keys.append(("emby_item", f"{norm_user}:{parsed['item_id']}"))
             dedup_keys = _unique_dedup_keys(dedup_keys)
-            check_short_keys = _unique_dedup_keys([("title_fallback", parsed["dedup_title_key"])])
-            write_short_keys = _unique_dedup_keys([("title_recent", parsed["dedup_title_key"])])
+            act_series_tokens = (
+                _build_series_tokens(titles=[parsed["title"]])
+                if (series_once_enabled and parsed.get("is_episode"))
+                else []
+            )
+            act_series_keys = _unique_dedup_keys(
+                [("series", f"{norm_user}:{tok}") for tok in act_series_tokens]
+            )
+            act_series_ttl = stream_series_ttl if act_series_keys else 0.0
+            check_short_keys = _unique_dedup_keys(
+                [("title_fallback", parsed["dedup_title_key"])]
+                + [("series_fallback", tok) for tok in act_series_tokens]
+            )
+            write_short_keys = _unique_dedup_keys(
+                [("title_recent", parsed["dedup_title_key"])]
+                + [("series_recent", tok) for tok in act_series_tokens]
+            )
             if await _is_recently_notified(
                 dedup_keys,
                 cooldown=self._repeat_cooldown,
                 now_mono=now_m,
                 short_keys=check_short_keys,
+                series_keys=act_series_keys,
+                series_ttl=act_series_ttl,
             ):
+                if act_series_keys and act_series_ttl > 0 and await _is_recently_notified(
+                    [],
+                    cooldown=self._repeat_cooldown,
+                    now_mono=now_m,
+                    series_keys=act_series_keys,
+                    series_ttl=act_series_ttl,
+                ):
+                    await _mark_notified(
+                        dedup_keys,
+                        cooldown=self._repeat_cooldown,
+                        now_mono=now_m,
+                        short_keys=write_short_keys,
+                        series_keys=act_series_keys,
+                        series_ttl=act_series_ttl,
+                    )
                 continue
             # Also match DeviceName with a Session Client name if available (e.g. iPhone -> iPhone · SenPlayer)
             dev = parsed["device_label"]
@@ -1062,6 +1557,8 @@ class PlaybackSessionMonitor:
                     "device_label": dev,
                     "spec_label": "",
                     "dedup_keys": dedup_keys,
+                    "series_keys": act_series_keys,
+                    "series_ttl": act_series_ttl,
                     "check_short_keys": check_short_keys,
                     "write_short_keys": write_short_keys,
                     "activity_id": act_id,
@@ -1074,7 +1571,17 @@ class PlaybackSessionMonitor:
                 }
             )
 
+        # Track sessions that just stopped playing so zero-cooldown mode can release
+        # their dedup keys once they stay idle past the episode-transition grace window.
+        for prev_key, prev_meta in self._active_meta.items():
+            if prev_key not in current_active and prev_key not in self._stopped_sessions:
+                self._stopped_sessions[prev_key] = {
+                    **prev_meta,
+                    "stopped_at": now_m,
+                }
+
         self._active = current_active
+        self._active_meta = current_active_meta
         for stale_key in list(self._active_refreshed_at):
             if stale_key not in current_active:
                 self._active_refreshed_at.pop(stale_key, None)
@@ -1085,16 +1592,20 @@ class PlaybackSessionMonitor:
         failed_activity_id: int | None = None
         started_str = datetime.now(_CN_TZ).strftime("%H:%M:%S")
         for ev in new_events:
+            ev_series_keys = ev.get("series_keys") or []
+            ev_series_ttl = float(ev.get("series_ttl") or 0.0)
             claimed = await _claim_notified(
                 ev["dedup_keys"],
                 cooldown=self._repeat_cooldown,
                 now_mono=now_m,
                 check_short_keys=ev.get("check_short_keys") or [],
                 write_short_keys=ev.get("write_short_keys") or [],
+                series_keys=ev_series_keys,
+                series_ttl=ev_series_ttl,
             )
             if claimed is None:
                 continue
-            claimed_primary, claimed_short, claimed_rkeys = claimed
+            claimed_primary, claimed_series, claimed_short, claimed_rkeys = claimed
             ev_ctx = dict(ev["context"])
             ev_title = str(ev_ctx.get("title") or "").strip()
             if ev_title and not ev_ctx.get("media_item_id"):
@@ -1128,7 +1639,7 @@ class PlaybackSessionMonitor:
                     transport=notify_transport,
                 )
             except Exception:
-                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
+                await _release_claimed_notified(claimed_primary, claimed_series, claimed_short, claimed_rkeys)
                 raise
             if ok:
                 await _mark_notified(
@@ -1136,12 +1647,14 @@ class PlaybackSessionMonitor:
                     cooldown=self._repeat_cooldown,
                     now_mono=now_m,
                     short_keys=claimed_short,
+                    series_keys=claimed_series,
+                    series_ttl=ev_series_ttl,
                 )
                 if ev.get("sess_key"):
                     self._active_refreshed_at[str(ev["sess_key"])] = now_m
                 sent_count += 1
             else:
-                await _release_claimed_notified(claimed_primary, claimed_short, claimed_rkeys)
+                await _release_claimed_notified(claimed_primary, claimed_series, claimed_short, claimed_rkeys)
                 if ev.get("activity_id") is not None and failed_activity_id is None:
                     failed_activity_id = int(ev["activity_id"])
         if max_seen_id > 0:

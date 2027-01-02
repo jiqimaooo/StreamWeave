@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     quark_expand_batch_size: int = Field(default=200, ge=1, le=2000)
     quark_min_video_size_mb: int = Field(default=20, ge=0, le=10240)
 
+    # Quark seed bundle bootstrap (public share folder with manifest.json + snapshot + artwork)
+    seed_bundle_share_url: str = ""
+    seed_bundle_share_password: str = ""
+    seed_bundle_temp_dir: str = "/StreamWeaveCache/_seed_tmp"
+
     # TMDB metadata-driven discovery (API Read Access Token)
     tmdb_read_access_token: str = Field(default="", repr=False)
     tmdb_api_key: str = Field(default="", repr=False)

@@ -160,20 +160,29 @@ data/media-library/
 ## 快速开始
 
 ### 前置要求
-- Docker 20.10+ 与 Docker Compose
-- Python 3.12+（仅用于初始化 `.env` 或本地开发）
+- Docker 20.10+ 与 Docker Compose（Linux 环境使用一键脚本时，如未安装 Docker 会自动提示引导安装）
+- 无需预先安装 `git`（一键脚本会自动创建 `StreamWeave` 目录并拉取源码）
 - TMDB API Read Access Token / API Key（[申请地址](https://www.themoviedb.org/settings/api)）
-- 个人夸克网盘账号（仅 `direct` 模式需要，支持在 Web 后台通过 **夸克 App 扫码一键登录** 自动保存 Cookie；也可先用默认 `mock` 模式零凭据体验）
+- 个人夸克网盘账号（仅 `direct` 模式需要，支持在安装终端或 Web 后台通过 **夸克 App 扫码一键登录** 自动保存 Cookie，并可一键导入预置目录种子包；也可先用默认 `mock` 模式零凭据体验）
 
 ### 1. 一键交互式安装（推荐）
 
-脚本会自动检测 Docker/Compose 版本与宿主机局域网 IP、生成安全 `.env`、自动判断是否启用 `/dev/dri` 硬件转码（无核显 VPS / Mac / ARM 机器零报错），并支持自由勾选是否安装内置 **Emby** 与 **Emby 透明去重反代**：
+脚本支持**免 `git` 单行一键安装**：会自动创建 `StreamWeave` 目录并拉取源码（若系统未装 `git` 自动改用压缩包下载解压），随后自动检测/引导安装 Docker 与 Compose、识别宿主机局域网 IP、生成安全 `.env`、自动判断是否启用 `/dev/dri` 硬件转码（无核显 VPS / Mac / ARM 机器零报错），并支持自由勾选是否安装内置 **Emby** 与 **Emby 透明去重反代**：
 
 ```bash
-git clone https://github.com/jiqimaooo/StreamWeave.git
-cd StreamWeave
-./scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
 ```
+
+> 如系统未安装 `curl`，可用 `wget` 替代：
+> ```bash
+> wget -qO- https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
+> ```
+> 如需自定义安装目录，可附加 `STREAMWEAVE_DIR=/你的路径`（例如 `curl -fsSL ... | STREAMWEAVE_DIR=/opt/StreamWeave bash`）。若本机已安装 `git`，也可以先克隆再运行：
+> ```bash
+> git clone https://github.com/jiqimaooo/StreamWeave.git
+> cd StreamWeave
+> ./scripts/install.sh
+> ```
 
 > 安装完成后，你可以随时使用以下命令**一键开启或取消 Emby 透明去重反代**（无需手改配置）：
 >
@@ -231,8 +240,8 @@ docker compose up -d --build
 
 ### 4. 首次初始化配置
 
-1. 打开 `http://<服务器IP>:3001`，使用 `.env` 中的 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录；
-2. 进入 **系统设置**，配置夸克 Cookie、TMDB Token、Emby URL（内置模式填 `http://emby:8096`）与 Emby API Key，并点击测试连通；
+1. 若使用一键安装脚本并选择了 `direct` 模式，服务启动后可直接在终端通过 **夸克 App 扫码登录** 并按需导入预置脱敏目录种子包（会员支持高速下载，非会员可选择仅下元数据小包、断点续传下载或自行刮削）；
+2. 打开 `http://<服务器IP>:3001`，使用 `.env` 中的 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录，按首页开箱向导完成夸克扫码、预置包导入（或跳过自行刮削）、TMDB Token、Emby URL（内置模式填 `http://emby:8096`）与 Emby API Key 配置；
 3. 进入 **搜索来源**，同步或导入你合法使用的公开搜索频道；
 4. 进入 **仪表盘**，触发一次 **热门影视同步** 与 **资源补库**，系统会自动抓取榜单、搜刮高清源、生成 STRM 目录并在 Emby 中自动创建与刷新媒体库。
 

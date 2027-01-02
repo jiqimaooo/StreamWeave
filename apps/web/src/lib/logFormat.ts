@@ -21,6 +21,7 @@ export const logModuleLabels: Record<string, string> = {
   emby: "Emby 媒体库",
   catalog: "片库管理",
   quark: "夸克网盘",
+  transfer: "转存服务",
 };
 
 export const logTaskLabels: Record<string, string> = {
@@ -61,8 +62,14 @@ export const logEventTypeLabels: Record<string, string> = {
   "search_sources.provider_updated": "切换搜索提供方",
   "search_sources.pansou_synced": "同步盘搜频道",
   "search_sources.custom_imported": "导入自定义频道",
+  "search_sources.curated_imported": "导入精选夸克频道",
+  "search_sources.noise_cleaned": "清理噪声频道",
+  "search_sources.cleanup_muted": "一键清理并屏蔽频道",
+  "search_sources.channels_muted": "屏蔽搜索频道",
+  "search_sources.channels_unmuted": "恢复屏蔽频道",
   "search_sources.channels_batch_updated": "批量更新频道状态",
   "search_sources.channel_updated": "更新搜索频道",
+  "transfer.space_reclaimed": "空间不足自动应急释放缓存",
   "resource_match_audit.scan_requested": "启动历史错配扫描",
   "resource_match_audit.repair_requested": "提交错配修复队列",
 };

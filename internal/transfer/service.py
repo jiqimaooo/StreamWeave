@@ -31,7 +31,11 @@ from internal.db.models import (
 from internal.discovery.search_index import mark_index_invalid
 from internal.discovery.source_health import is_permanent_source_error
 from internal.failures.registry import FailureRegistry
-from internal.monitoring import request_task_run
+from internal.monitoring import add_event, request_task_run
+from internal.transfer.cache_cleanup import (
+    is_quark_insufficient_space_error,
+    reclaim_space_for_transfer,
+)
 from internal.transfer.locks import TransferLock
 
 logger = get_logger(__name__)
@@ -296,6 +300,62 @@ class TransferService:
         self._active_job_id = job.id
         last_error = "no_available_source"
         transient_backoff = min(1.0, max(0.05, float(self.settings.transfer_poll_interval or 0.5) * 2))
+        emergency_reclaimed = False
+
+        async def _try_emergency_reclaim(error_obj: object) -> bool:
+            nonlocal emergency_reclaimed
+            if emergency_reclaimed or not is_quark_insufficient_space_error(error_obj):
+                return False
+            emergency_reclaimed = True
+            logger.warning(
+                "Quark insufficient space during transfer media_file_id=%s; triggering emergency LRU cache cleanup",
+                media_file_id,
+            )
+            try:
+                await self.lock.assert_owned(media_file_id)
+                await self.session.commit()
+                reclaim_result = await reclaim_space_for_transfer(
+                    self.session,
+                    self.adapter,
+                    cache_root=self.settings.quark_cache_root,
+                    required_bytes=media_file.file_size,
+                    exclude_media_file_id=media_file_id,
+                    redis=self.lock.redis,
+                )
+                await self.lock.assert_owned(media_file_id)
+                if reclaim_result.deleted > 0:
+                    await add_event(
+                        self.session,
+                        level="warning",
+                        module="transfer",
+                        event_type="transfer.space_reclaimed",
+                        message=(
+                            f"转存遇夸克空间不足，已自动应急清理 {reclaim_result.deleted} 个旧缓存"
+                            f"（释放 {reclaim_result.actual_release_bytes / (1024**3):.2f} GB）并重试转存"
+                        ),
+                        detail={
+                            "media_file_id": media_file_id,
+                            "deleted": reclaim_result.deleted,
+                            "released_bytes": reclaim_result.actual_release_bytes,
+                            "target_release_bytes": reclaim_result.target_release_bytes,
+                        },
+                    )
+                    await self.session.commit()
+                    return True
+                logger.warning(
+                    "Emergency LRU cache cleanup found no deletable copies for media_file_id=%s",
+                    media_file_id,
+                )
+            except LeaseUnavailable:
+                raise
+            except Exception as reclaim_exc:  # noqa: BLE001
+                logger.warning(
+                    "Emergency LRU cache cleanup failed media_file_id=%s reason=%s",
+                    media_file_id,
+                    redact_text(str(reclaim_exc)),
+                )
+            return False
+
         for source in sources:
             if source.status == SourceStatus.invalid:
                 continue
@@ -305,7 +365,8 @@ class TransferService:
             active_target_file_id: str | None = None
             active_target_path: str | None = None
             active_tx_message: str | None = None
-            for attempt in range(max_attempts):
+            attempt = 0
+            while attempt < max_attempts:
                 job.source_id = source.id
                 job.retry_count += 1
                 await self.session.flush()
@@ -363,6 +424,12 @@ class TransferService:
                         active_target_path = target_path
                         if err:
                             last_error = err
+                            if await _try_emergency_reclaim(err):
+                                active_transfer_id = None
+                                active_status = None
+                                active_target_file_id = None
+                                active_target_path = None
+                                continue
                             confirmed_invalid = await self._invalidate_source_if_confirmed(source, src, err)
                             is_poll_timeout = "timeout" in str(err).lower() or "timed out" in str(err).lower()
                             if (
@@ -384,6 +451,7 @@ class TransferService:
                                     redact_text(str(err)),
                                 )
                                 await asyncio.sleep(transient_backoff)
+                                attempt += 1
                                 continue
                             break
 
@@ -465,6 +533,12 @@ class TransferService:
                         return job
 
                     last_error = active_tx_message or f"source {source.id} failed"
+                    if await _try_emergency_reclaim(last_error):
+                        active_transfer_id = None
+                        active_status = None
+                        active_target_file_id = None
+                        active_target_path = None
+                        continue
                     confirmed_invalid = await self._invalidate_source_if_confirmed(
                         source, src, last_error
                     )
@@ -484,6 +558,7 @@ class TransferService:
                             redact_text(str(last_error)),
                         )
                         await asyncio.sleep(transient_backoff)
+                        attempt += 1
                         continue
                     break
                 except LeaseUnavailable:
@@ -499,10 +574,17 @@ class TransferService:
                     )
                     if attempt + 1 < max_attempts:
                         await asyncio.sleep(transient_backoff)
+                        attempt += 1
                         continue
                     break
                 except Exception as exc:  # noqa: BLE001
                     last_error = format_exception_safe(exc)
+                    if await _try_emergency_reclaim(exc):
+                        active_transfer_id = None
+                        active_status = None
+                        active_target_file_id = None
+                        active_target_path = None
+                        continue
                     confirmed_invalid = await self._invalidate_source_if_confirmed(
                         source, src, exc
                     )
@@ -520,6 +602,7 @@ class TransferService:
                         and attempt + 1 < max_attempts
                     ):
                         await asyncio.sleep(transient_backoff)
+                        attempt += 1
                         continue
                     break
 

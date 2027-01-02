@@ -464,11 +464,34 @@ async def poll_quark_qr_login(
             detail={"nickname": poll.nickname} if poll.nickname else {},
         )
         await db.flush()
+        invalidate_service_probe_cache()
+        member_type: str | None = None
+        is_vip: bool | None = None
+        free_bytes: int | None = None
+        total_bytes: int | None = None
+        try:
+            eff = await get_effective_settings(db)
+            if eff.quark_adapter_mode == "direct" and eff.quark_cookie:
+                adapter = DirectQuarkAdapter(eff)
+                try:
+                    profile = await adapter.get_member_profile()
+                    member_type = profile.get("member_type")
+                    is_vip = profile.get("is_vip")
+                    free_bytes = profile.get("free_bytes")
+                    total_bytes = profile.get("total_bytes")
+                finally:
+                    await adapter.aclose()
+        except Exception:  # noqa: BLE001
+            pass
         return {
             "status": "confirmed",
             "message": poll.message,
             "nickname": poll.nickname,
             "configured": True,
+            "member_type": member_type,
+            "is_vip": is_vip,
+            "free_bytes": free_bytes,
+            "total_bytes": total_bytes,
         }
 
     return {

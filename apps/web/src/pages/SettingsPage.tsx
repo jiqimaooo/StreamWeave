@@ -41,15 +41,20 @@ import {
 import { ChangePasswordModal } from "../components/ChangePasswordModal";
 import {
   FeishuSetupGuide,
+  normalizeSeriesCooldownSeconds,
+  normalizeSeriesMode,
   notificationChannelLabels,
   NotificationTypeSwitches,
   type ChannelType,
   type NotificationSettings,
   type NotificationTypeFlags,
+  type PlaybackStartSeriesCooldownSeconds,
+  type PlaybackStartSeriesMode,
 } from "../components/NotificationSettingsModal";
 import { reopenOnboardingWizard } from "../components/OnboardingWizard";
 import { DoubanQrLoginModal } from "../components/DoubanQrLoginModal";
 import { QuarkQrLoginModal } from "../components/QuarkQrLoginModal";
+import { SeedBootstrapPanel } from "../components/SeedBootstrapPanel";
 import { useToast } from "../components/Toast";
 import { navigate } from "../lib/router";
 
@@ -977,7 +982,15 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
     notify_on_playback_start: initial.notify_on_playback_start ?? false,
     notify_on_system_error: initial.notify_on_system_error ?? true,
     notify_on_ingest: Boolean(initial.notify_on_ingest),
+    notify_on_catalog_failure: Boolean(initial.notify_on_catalog_failure),
   });
+  const [seriesMode, setSeriesMode] = useState<PlaybackStartSeriesMode>(
+    normalizeSeriesMode(initial.playback_start_series_mode),
+  );
+  const [seriesCooldownSeconds, setSeriesCooldownSeconds] =
+    useState<PlaybackStartSeriesCooldownSeconds>(
+      normalizeSeriesCooldownSeconds(initial.playback_start_series_cooldown_seconds),
+    );
   const toggleFlag = (key: keyof NotificationTypeFlags) =>
     setTypeFlags((prev) => ({ ...prev, [key]: !prev[key] }));
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -1046,6 +1059,8 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
           enabled: notifEnabled,
           channel_type: channelType,
           ...typeFlags,
+          playback_start_series_mode: seriesMode,
+          playback_start_series_cooldown_seconds: seriesCooldownSeconds,
           ...(webhookUrl.trim() ? { webhook_url: webhookUrl.trim() } : {}),
           ...(tgToken.trim() ? { telegram_bot_token: tgToken.trim() } : {}),
           ...(channelType === "telegram"
@@ -1402,7 +1417,14 @@ function InlineNotificationPanel({ initial }: { initial: NotificationSettings })
             </Field>
           )}
 
-          <NotificationTypeSwitches flags={typeFlags} onToggle={toggleFlag} />
+          <NotificationTypeSwitches
+            flags={typeFlags}
+            onToggle={toggleFlag}
+            seriesMode={seriesMode}
+            onChangeSeriesMode={setSeriesMode}
+            seriesCooldownSeconds={seriesCooldownSeconds}
+            onChangeSeriesCooldownSeconds={setSeriesCooldownSeconds}
+          />
 
           {initial.last_delivery_at && (
             <p className="text-xs text-ink-faint">
@@ -1570,6 +1592,8 @@ function CatalogSnapshotPanel() {
 
   return (
     <div className="space-y-4">
+      <SeedBootstrapPanel variant="settings" />
+
       <Card
         title="导出脱敏目录快照"
         desc="生成可安全迁移或分享的 .swsnap.gz 快照包；强制白名单脱敏并通过零敏感信息审计。"

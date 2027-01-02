@@ -41,6 +41,7 @@ import {
   WrenchIcon,
 } from "../components/icons";
 import { useToast } from "../components/Toast";
+import { QuarkStorageCard } from "../components/QuarkStorageCard";
 import SearchSourcesPage from "./SearchSourcesPage";
 
 type AutomationTab = "tasks" | "sources";
@@ -150,7 +151,16 @@ type Task = {
     } | null;
   } | null;
   cache_cleanup?: {
-    config: { mode: "time" | "after_playback"; retention_hours: 24 | 72 | 168 | 720; playback_grace_hours: number };
+    config: {
+      mode: "time" | "after_playback" | "capacity";
+      retention_hours: 24 | 72 | 168 | 720;
+      playback_grace_hours: number;
+      min_free_gb?: number;
+      target_free_gb?: number;
+      max_cache_gb?: number;
+      target_cache_gb?: number;
+      protect_recent_hours?: number;
+    };
     result?: {
       dry_run: boolean;
       scanned: number;
@@ -164,6 +174,12 @@ type Task = {
       actual_release_bytes: number;
       cache_root: string;
       generated_at: string;
+      storage_total_bytes?: number | null;
+      storage_used_bytes?: number | null;
+      storage_free_bytes?: number | null;
+      cache_used_bytes?: number;
+      target_release_bytes?: number;
+      triggered_reasons?: string[];
       preview_token?: string;
       preview_expires_at?: string;
     } | null;
@@ -1157,6 +1173,7 @@ function TaskCard({ task }: { task: Task }) {
       );
       client.invalidateQueries({ queryKey: ["tasks"] });
       client.invalidateQueries({ queryKey: ["global-summary"] });
+      client.invalidateQueries({ queryKey: ["quark-storage"] });
       toast.success("已提交夸克缓存删除任务");
     },
   });
@@ -1289,6 +1306,32 @@ function TaskCard({ task }: { task: Task }) {
             </>
           )}
         </div>
+
+        {quarkCleanup && (
+          <>
+            <QuarkStorageCard variant="compact" cleanupConfig={task.cache_cleanup?.config} />
+            {cleanupResult?.failure_reasons?.storage_info_unavailable ? (
+              <div className="mt-2 rounded-field border border-critical-line bg-critical-soft/60 px-3 py-1.5 text-2xs text-critical-ink">
+                上次读取夸克实时容量失败，已安全中止清理（未删除任何文件）。
+              </div>
+            ) : cleanupResult?.triggered_reasons?.length ? (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-2xs text-ink-soft">
+                <span>触发原因：</span>
+                {cleanupResult.triggered_reasons.map((reason) => (
+                  <Badge key={reason} tone="warning">
+                    {reason === "free_below_watermark"
+                      ? "全盘剩余低于水位"
+                      : reason === "cache_above_limit"
+                        ? "缓存目录超上限"
+                        : reason === "emergency_space_shortage"
+                          ? "空间不足应急释放"
+                          : reason}
+                  </Badge>
+                ))}
+              </div>
+            ) : null}
+          </>
+        )}
 
         {Boolean(task.stages?.length) && (
           <details className="mt-3 rounded-field border border-line px-3 py-2 text-xs">
@@ -1582,7 +1625,7 @@ function TaskCard({ task }: { task: Task }) {
             toggle.mutate(true);
           }}
         >
-          启用后，计划任务会按当前保留时间或宽限期规则自动删除夸克缓存副本（STRM 与媒体库条目不受影响）。
+          启用后，计划任务会按当前容量水位、保留时间或播后宽限规则自动删除夸克缓存副本（STRM 与媒体库条目不受影响）。
         </ConfirmModal>
       )}
       {confirmingCleanup && cleanupResult?.preview_token && (
@@ -1626,7 +1669,7 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
     },
   );
   const [autoCatalog, setAutoCatalog] = useState(task.catalog_update?.auto_catalog || false);
-  const [cleanupMode, setCleanupMode] = useState<"time" | "after_playback">(
+  const [cleanupMode, setCleanupMode] = useState<"time" | "after_playback" | "capacity">(
     task.cache_cleanup?.config.mode || "time",
   );
   const [retentionHours, setRetentionHours] = useState<24 | 72 | 168 | 720>(
@@ -1634,6 +1677,21 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
   );
   const [graceHours, setGraceHours] = useState(
     task.cache_cleanup?.config.playback_grace_hours || 2,
+  );
+  const [minFreeGb, setMinFreeGb] = useState(
+    task.cache_cleanup?.config.min_free_gb ?? 500,
+  );
+  const [targetFreeGb, setTargetFreeGb] = useState(
+    task.cache_cleanup?.config.target_free_gb ?? 800,
+  );
+  const [maxCacheGb, setMaxCacheGb] = useState(
+    task.cache_cleanup?.config.max_cache_gb ?? 2500,
+  );
+  const [targetCacheGb, setTargetCacheGb] = useState(
+    task.cache_cleanup?.config.target_cache_gb ?? 2000,
+  );
+  const [protectRecentHours, setProtectRecentHours] = useState(
+    task.cache_cleanup?.config.protect_recent_hours ?? 24,
   );
   const qualityLibsMeta = task.quality_upgrade?.libraries_meta || FALLBACK_QUALITY_LIBRARIES;
   const [qualityConfig, setQualityConfig] = useState<QualityUpgradeConfig>(
@@ -1666,7 +1724,35 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
       Number.isInteger(qualityConfig.cooldown_days) &&
       qualityConfig.cooldown_days >= 0 &&
       qualityConfig.cooldown_days <= 90);
-  const formValid = Boolean(startAt) && cronValid && resourceValid && qualityValid;
+  const capacityValidationError = (() => {
+    if (task.key !== "quark_cache_cleanup" || cleanupMode !== "capacity") return null;
+    if (
+      !Number.isInteger(minFreeGb) ||
+      !Number.isInteger(targetFreeGb) ||
+      !Number.isInteger(maxCacheGb) ||
+      !Number.isInteger(targetCacheGb) ||
+      !Number.isInteger(protectRecentHours)
+    ) {
+      return "所有容量和保护时长参数必须为整数";
+    }
+    if (minFreeGb < 0 || targetFreeGb < 0 || maxCacheGb < 0 || targetCacheGb < 0) {
+      return "容量阈值不能小于 0";
+    }
+    if (minFreeGb === 0 && maxCacheGb === 0) {
+      return "请至少设置全盘剩余下限或缓存目录上限之一（设为 0 表示不限制）";
+    }
+    if (minFreeGb > 0 && targetFreeGb < minFreeGb) {
+      return "全盘清理目标剩余空间必须大于或等于触发下限";
+    }
+    if (maxCacheGb > 0 && targetCacheGb > maxCacheGb) {
+      return "缓存清理目标占用必须小于或等于触发上限";
+    }
+    if (protectRecentHours < 0 || protectRecentHours > 168) {
+      return "近期缓存保护时间必须在 0 到 168 小时之间";
+    }
+    return null;
+  })();
+  const formValid = Boolean(startAt) && cronValid && resourceValid && qualityValid && !capacityValidationError;
 
   const save = useMutation({
     mutationFn: async () => {
@@ -1676,7 +1762,12 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
           !previous ||
           previous.mode !== cleanupMode ||
           previous.retention_hours !== retentionHours ||
-          previous.playback_grace_hours !== graceHours;
+          previous.playback_grace_hours !== graceHours ||
+          previous.min_free_gb !== minFreeGb ||
+          previous.target_free_gb !== targetFreeGb ||
+          previous.max_cache_gb !== maxCacheGb ||
+          previous.target_cache_gb !== targetCacheGb ||
+          previous.protect_recent_hours !== protectRecentHours;
         if (cleanupChanged) {
           await api("/api/v1/tasks/quark_cache_cleanup/cache-cleanup/config", {
             method: "PATCH",
@@ -1684,6 +1775,11 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
               mode: cleanupMode,
               retention_hours: retentionHours,
               playback_grace_hours: graceHours,
+              min_free_gb: minFreeGb,
+              target_free_gb: targetFreeGb,
+              max_cache_gb: maxCacheGb,
+              target_cache_gb: targetCacheGb,
+              protect_recent_hours: protectRecentHours,
             }),
           });
         }
@@ -1955,19 +2051,20 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
         {task.key === "quark_cache_cleanup" && (
           <div className="rounded-card border border-line bg-fill/60 p-4">
             <div className="text-xs font-semibold uppercase tracking-eyebrow text-ink-faint">清理规则</div>
-            <div className="mt-3 grid grid-cols-2 gap-2">
+            <div className="mt-3 grid grid-cols-3 gap-2">
               {(
                 [
+                  ["capacity", "按容量水位 (LRU)"],
                   ["time", "按时间清理"],
                   ["after_playback", "播放后清理"],
-                ] as Array<["time" | "after_playback", string]>
+                ] as Array<["capacity" | "time" | "after_playback", string]>
               ).map(([value, label]) => (
                 <button
                   key={value}
                   type="button"
                   aria-pressed={cleanupMode === value}
                   onClick={() => setCleanupMode(value)}
-                  className={`sw-choice min-h-11 px-3 py-2 text-center text-sm font-medium ${
+                  className={`sw-choice min-h-11 px-2.5 py-2 text-center text-xs font-medium sm:text-sm ${
                     cleanupMode === value ? "is-active text-accent-ink" : "text-ink-soft"
                   }`}
                 >
@@ -1975,7 +2072,77 @@ function TaskScheduleDialog({ task, onClose }: { task: Task; onClose: () => void
                 </button>
               ))}
             </div>
-            {cleanupMode === "time" ? (
+            {cleanupMode === "capacity" ? (
+              <div className="mt-3 space-y-3">
+                <p className="text-xs leading-5 text-ink-soft">
+                  空间充足时不删除缓存；当全盘剩余跌破下限或缓存目录超出上限时，按最久未播放（LRU）自动淘汰直至达到安全目标水位。转存遇空间不足也会自动应急释放并重试。
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="全盘剩余下限（GB，0 表示不限）" htmlFor={`cleanup-min-free-${task.key}`}>
+                    <input
+                      id={`cleanup-min-free-${task.key}`}
+                      type="number"
+                      min={0}
+                      max={102400}
+                      value={minFreeGb}
+                      onChange={(event) => setMinFreeGb(Math.max(0, Number(event.target.value) || 0))}
+                      className={`${fieldClassLg} sw-num`}
+                    />
+                  </Field>
+                  <Field label="清理后目标剩余（GB，滞回缓冲）" htmlFor={`cleanup-target-free-${task.key}`}>
+                    <input
+                      id={`cleanup-target-free-${task.key}`}
+                      type="number"
+                      min={0}
+                      max={102400}
+                      value={targetFreeGb}
+                      onChange={(event) => setTargetFreeGb(Math.max(0, Number(event.target.value) || 0))}
+                      className={`${fieldClassLg} sw-num`}
+                    />
+                  </Field>
+                  <Field label="缓存目录上限（GB，0 表示不限）" htmlFor={`cleanup-max-cache-${task.key}`}>
+                    <input
+                      id={`cleanup-max-cache-${task.key}`}
+                      type="number"
+                      min={0}
+                      max={102400}
+                      value={maxCacheGb}
+                      onChange={(event) => setMaxCacheGb(Math.max(0, Number(event.target.value) || 0))}
+                      className={`${fieldClassLg} sw-num`}
+                    />
+                  </Field>
+                  <Field label="清理后缓存目标占用（GB）" htmlFor={`cleanup-target-cache-${task.key}`}>
+                    <input
+                      id={`cleanup-target-cache-${task.key}`}
+                      type="number"
+                      min={0}
+                      max={102400}
+                      value={targetCacheGb}
+                      onChange={(event) => setTargetCacheGb(Math.max(0, Number(event.target.value) || 0))}
+                      className={`${fieldClassLg} sw-num`}
+                    />
+                  </Field>
+                </div>
+                <Field
+                  label="新缓存保护期（小时，0–168）"
+                  htmlFor={`cleanup-protect-${task.key}`}
+                  hint="常规水位清理优先跳过此时间内刚转存或刚播过的副本"
+                >
+                  <input
+                    id={`cleanup-protect-${task.key}`}
+                    type="number"
+                    min={0}
+                    max={168}
+                    value={protectRecentHours}
+                    onChange={(event) =>
+                      setProtectRecentHours(Math.max(0, Math.min(168, Number(event.target.value) || 0)))
+                    }
+                    className={`${fieldClassLg} sw-num`}
+                  />
+                </Field>
+                {capacityValidationError && <Alert tone="warning">{capacityValidationError}</Alert>}
+              </div>
+            ) : cleanupMode === "time" ? (
               <Field label="保留时间" htmlFor={`cleanup-ret-${task.key}`} className="mt-3">
                 <select
                   id={`cleanup-ret-${task.key}`}

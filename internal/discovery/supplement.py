@@ -77,7 +77,9 @@ from internal.discovery.resource_matching import (
     normalize_resource_text,
 )
 from internal.discovery.search_sources import (
+    active_providers,
     get_search_source_config,
+    is_non_media_or_non_quark_channel,
     record_channel_probes,
 )
 from internal.discovery.source_health import is_permanent_source_error
@@ -409,6 +411,7 @@ class IndependentSearchClient:
         *,
         pages_per_channel: int,
         concurrency: int,
+        only_cursor_channels: bool = False,
     ) -> PrefetchBatch:
         """Fetch only messages newer than each channel's persisted cursor."""
         semaphore = asyncio.Semaphore(max(1, concurrency))
@@ -516,8 +519,14 @@ class IndependentSearchClient:
                     error=str(exc) or type(exc).__name__,
                 )
 
+        allowed = {cid.lower() for cid in last_message_by_channel} if only_cursor_channels else None
+        target_channels = (
+            [ch for ch in self.channels if str(ch.get("channel_id") or "").lower() in allowed]
+            if allowed is not None
+            else self.channels
+        )
         batches = await asyncio.gather(
-            *(crawl(channel) for channel in self.channels)
+            *(crawl(channel) for channel in target_channels)
         )
         return PrefetchBatch(
             candidates=[candidate for candidates, _ in batches for candidate in candidates],
@@ -1184,25 +1193,45 @@ async def prefetch_search_index(
     """Store newly published links and atomically advance channel cursors."""
     await invalidate_excluded_index_entries(session)
     config = await get_search_source_config(session)
+    buckets = active_providers(config.provider)
     rows = (
         await session.execute(
             select(
                 SearchSourceChannel.channel_id,
+                SearchSourceChannel.name,
                 SearchSourceChannel.last_message_id,
+                SearchSourceChannel.fetch_count,
+                SearchSourceChannel.quark_links_found,
             )
             .where(
-                SearchSourceChannel.provider == config.provider,
+                SearchSourceChannel.provider.in_(buckets),
                 SearchSourceChannel.enabled.is_(True),
             )
         )
     ).all()
-    cursors = {str(channel): message_id for channel, message_id in rows}
+    cursors: dict[str, int | None] = {}
+    for channel, name, message_id, fetch_count, quark_links_found in rows:
+        if is_non_media_or_non_quark_channel(
+            str(channel),
+            str(name or ""),
+            fetch_count=int(fetch_count or 0),
+            quark_links_found=int(quark_links_found or 0),
+        ):
+            continue
+        channel_key = str(channel)
+        if channel_key not in cursors:
+            cursors[channel_key] = message_id
+        elif message_id is not None and (
+            cursors[channel_key] is None or message_id > cursors[channel_key]
+        ):
+            cursors[channel_key] = message_id
     # No database transaction should remain open while remote channels respond.
     await session.commit()
     batch = await search_client.prefetch(
         cursors,
         pages_per_channel=3,
         concurrency=max(1, settings.search_index_prefetch_concurrency),
+        only_cursor_channels=True,
     )
     if outcome is not None:
         outcome.update(
@@ -1212,6 +1241,78 @@ async def prefetch_search_index(
     await record_channel_probes(session, config.provider, batch.probes)
     inserted = await store_candidates(session, batch.candidates)
     return len({candidate.share_url for candidate in batch.candidates}), inserted
+
+
+_CATALOG_FAILURE_COUNT_TTL_SECONDS = 7 * 24 * 3600
+_LOCAL_CATALOG_FAILURE_COUNTS: dict[str, int] = {}
+
+
+def reset_catalog_failure_counts() -> None:
+    """Clear in-process catalog failure counters (primarily for tests)."""
+    _LOCAL_CATALOG_FAILURE_COUNTS.clear()
+
+
+def _catalog_failure_redis_key(target_id: str) -> str:
+    return f"catalog:target:failures:{target_id}"
+
+
+async def _next_catalog_failure_count(session: AsyncSession, target_id: str) -> int:
+    """Increment and return consecutive non-transient failure count for a target."""
+    key = f"catalog_failure:{target_id}"
+    redis_client = None
+    try:
+        from internal.common.redis import get_redis_client
+
+        redis_client = await get_redis_client()
+    except Exception:  # noqa: BLE001
+        redis_client = None
+
+    count: int | None = None
+    if redis_client is not None:
+        try:
+            raw = await redis_client.get(_catalog_failure_redis_key(target_id))
+            if raw is not None:
+                count = int(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+        except Exception:  # noqa: BLE001
+            redis_client = None
+
+    if count is None and target_id in _LOCAL_CATALOG_FAILURE_COUNTS:
+        count = _LOCAL_CATALOG_FAILURE_COUNTS[target_id]
+
+    if count is None:
+        previous = await session.scalar(select(Incident).where(Incident.dedup_key == key))
+        if previous is not None and previous.status != "resolved":
+            try:
+                count = int(json.loads(previous.context or "{}").get("failures", 0) or 0)
+            except (TypeError, ValueError):
+                count = 0
+        else:
+            count = 0
+
+    next_count = max(1, count + 1)
+    _LOCAL_CATALOG_FAILURE_COUNTS[target_id] = next_count
+    if redis_client is not None:
+        try:
+            await redis_client.set(
+                _catalog_failure_redis_key(target_id),
+                str(next_count),
+                ex=_CATALOG_FAILURE_COUNT_TTL_SECONDS,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return next_count
+
+
+async def _clear_catalog_failure_count(target_id: str) -> None:
+    _LOCAL_CATALOG_FAILURE_COUNTS.pop(target_id, None)
+    try:
+        from internal.common.redis import get_redis_client
+
+        redis_client = await get_redis_client()
+        if redis_client is not None:
+            await redis_client.delete(_catalog_failure_redis_key(target_id))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _is_transient_rate_limit_error(error: object) -> bool:
@@ -1246,6 +1347,51 @@ def _is_transient_rate_limit_error(error: object) -> bool:
     )
 
 
+def _is_transient_network_error(error: object) -> bool:
+    """Detect transient upstream connectivity / proxy / timeout errors."""
+    from adapters.quark.share_guard import QuarkSharePermanentError
+
+    if isinstance(error, QuarkSharePermanentError) or is_permanent_source_error(error):
+        return False
+    if isinstance(error, (httpx.TransportError, TimeoutError, ConnectionError)):
+        return True
+    text = str(error or "").lower()
+    if not text:
+        return False
+    return any(
+        token in text
+        for token in (
+            "connecterror",
+            "connecttimeout",
+            "readtimeout",
+            "writetimeout",
+            "pooltimeout",
+            "timeouterror",
+            "remoteprotocolerror",
+            "networkerror",
+            "proxyerror",
+            "readerror",
+            "writeerror",
+            "connection refused",
+            "connection reset",
+            "connectionrefused",
+            "connectionreset",
+            "broken pipe",
+            "timed out",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "nodename nor servname",
+            "public channel search incomplete",
+            "网络连接被拒绝",
+            "请求上游接口超时",
+            "请求超时",
+            "unexpected_eof_while_reading",
+            "eof occurred in violation of protocol",
+            "server disconnected without sending a response",
+        )
+    )
+
+
 async def _target_failure(session: AsyncSession, target: CatalogTarget, error: object, now: datetime) -> None:
     if _is_transient_rate_limit_error(error):
         # Upstream rate-limiting / 403 circuit breaker is an environment condition,
@@ -1254,32 +1400,37 @@ async def _target_failure(session: AsyncSession, target: CatalogTarget, error: o
         target.status = CatalogTargetStatus.pending
         target.next_search_at = now + timedelta(hours=2)
         return
+    if _is_transient_network_error(error):
+        # Transient proxy / DNS / upstream TCP disconnect is an environment
+        # outage rather than a per-title permanent failure. Defer retry cleanly
+        # without burning MAX_RESOURCE_FAILURES or flooding incidents/notifications.
+        target.status = CatalogTargetStatus.pending
+        target.next_search_at = now + timedelta(minutes=30)
+        return
     key = f"catalog_failure:{target.id}"
-    previous = await session.scalar(select(Incident).where(Incident.dedup_key == key))
-    failures = (
-        json.loads(previous.context or "{}").get("failures", 0)
-        if previous and previous.status != "resolved"
-        else 0
-    ) + 1
+    failures = await _next_catalog_failure_count(session, target.id)
     stopped = failures >= MAX_RESOURCE_FAILURES
     target.status = CatalogTargetStatus.skipped if stopped else CatalogTargetStatus.pending
     target.next_search_at = None if stopped else now + resource_retry_delay(failures)
+    if not stopped:
+        # Mid-retry backoff is normal self-healing; only emit a catalog_failure
+        # incident once consecutive failures exhaust MAX_RESOURCE_FAILURES.
+        return
+    await _clear_catalog_failure_count(target.id)
     await record_incident(
         session,
         kind="catalog_failure",
         dedup_key=key,
-        title=f"自动补源{'已停止' if stopped else '等待重试'}：{target.title}",
+        title=f"自动补源已停止：{target.title}",
         message=(
             "连续失败达到上限，已停止自动搜索；已有资源保留，可手动重新搜索。"
-            if stopped
-            else "上游验证暂不可用，已降低重试频率。"
-        )
-        + humanize_error_message(error, fallback=str(error)[:1000], max_length=1000),
-        fingerprint=f"{target.id}:{failures}:{stopped}",
+            + humanize_error_message(error, fallback=str(error)[:1000], max_length=1000)
+        ),
+        fingerprint=f"{target.id}:stopped",
         context={
             "target_id": target.id,
             "failures": failures,
-            "status": "stopped" if stopped else "retry",
+            "status": "stopped",
             "max_failures": MAX_RESOURCE_FAILURES,
         },
         action_path="/watchlist",
@@ -1543,17 +1694,26 @@ async def supplement_catalog(
                 continue
             result.searched += 1
             if outcome.error:
-                # Infrastructure/rate-limit failures are not evidence that a title
-                # has no resource. Transient 403/429 rate-limits simply defer retry;
-                # repeated non-rate-limit failures back off and stop after the cap.
+                # Infrastructure/rate-limit/network failures are not evidence that a title
+                # has no resource. Transient 403/429 rate-limits and network outages simply
+                # defer retry; repeated non-transient failures back off and stop after the cap.
                 err_text = str(outcome.error).strip() or type(outcome.error).__name__
                 is_rate_limit = _is_transient_rate_limit_error(outcome.error) or _is_transient_rate_limit_error(err_text)
-                if not is_rate_limit:
+                is_network_err = (not is_rate_limit) and (
+                    _is_transient_network_error(outcome.error) or _is_transient_network_error(err_text)
+                )
+                is_transient_env = is_rate_limit or is_network_err
+                if not is_transient_env:
                     target.search_attempts += 1
                 target.last_searched_at = now
-                await _target_failure(session, target, outcome.error if is_rate_limit else err_text, datetime.now(timezone.utc))
+                await _target_failure(
+                    session,
+                    target,
+                    outcome.error if is_transient_env else err_text,
+                    datetime.now(timezone.utc),
+                )
                 result.errors.append(f"{target.title}: {err_text}")
-                if not is_rate_limit:
+                if not is_transient_env:
                     failures.record(
                         "resource",
                         f"catalog_target:{target.id}",
@@ -1565,6 +1725,7 @@ async def supplement_catalog(
             target.search_attempts += 1
             target.last_searched_at = now
             if not outcome.verified:
+                await _clear_catalog_failure_count(target.id)
                 await resolve_incident(session, f"catalog_failure:{target.id}", reset_fingerprint=True)
                 target.status = CatalogTargetStatus.not_found
                 target.next_search_at = _retry_at(target.search_attempts, target=target)
@@ -1728,21 +1889,25 @@ async def supplement_catalog(
                 result.matched += 1
                 result.media_item_ids.add(item.id)
                 failures.resolve("resource", f"catalog_target:{target.id}")
+                await _clear_catalog_failure_count(target.id)
                 await resolve_incident(session, f"catalog_failure:{target.id}", reset_fingerprint=True)
             except Exception as exc:
                 # A failed flush rolls back only this target's savepoint. Refresh
                 # expired ORM state before reporting it and continue the batch.
                 await session.refresh(target)
-                target.search_attempts = int(target.search_attempts or 0) + 1
+                is_transient_exc = _is_transient_rate_limit_error(exc) or _is_transient_network_error(exc)
+                if not is_transient_exc:
+                    target.search_attempts = int(target.search_attempts or 0) + 1
                 target.last_searched_at = now
                 await _target_failure(session, target, exc, datetime.now(timezone.utc))
                 result.errors.append(f"{target.title}: {exc}")
-                failures.record(
-                    "resource",
-                    f"catalog_target:{target.id}",
-                    f"{target.title} ({target.year})" if target.year else target.title,
-                    str(exc),
-                    detail={"target_id": target.id, "tmdb_id": target.tmdb_id},
-                )
+                if not is_transient_exc:
+                    failures.record(
+                        "resource",
+                        f"catalog_target:{target.id}",
+                        f"{target.title} ({target.year})" if target.year else target.title,
+                        str(exc),
+                        detail={"target_id": target.id, "tmdb_id": target.tmdb_id},
+                    )
         await session.flush()
     return result

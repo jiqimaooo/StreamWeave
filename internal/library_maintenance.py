@@ -265,9 +265,14 @@ async def run_library_maintenance(settings, *, availability, metadata, repair):
 
 
 async def prefetch_if_due(prefetch):
+    from internal.discovery.search_sources import active_providers, get_search_source_config
+
     async with get_session_factory()() as session:
+        config = await get_search_source_config(session)
+        buckets = active_providers(config.provider)
         cutoff = datetime.now(timezone.utc) - timedelta(hours=6)
         stale = await session.scalar(select(SearchSourceChannel.id).where(
+            SearchSourceChannel.provider.in_(buckets),
             SearchSourceChannel.enabled.is_(True),
             (SearchSourceChannel.last_checked_at.is_(None) | (SearchSourceChannel.last_checked_at < cutoff)),
         ).limit(1))

@@ -10,11 +10,15 @@ type StartResponse = {
   expires_in: number;
 };
 
-type PollResponse = {
+export type QuarkQrPollResponse = {
   status: "pending" | "confirmed" | "expired" | "error";
   message: string;
   nickname?: string | null;
   configured?: boolean;
+  member_type?: string | null;
+  is_vip?: boolean | null;
+  free_bytes?: number | null;
+  total_bytes?: number | null;
 };
 
 export function QuarkQrLoginModal({
@@ -23,7 +27,7 @@ export function QuarkQrLoginModal({
   adapterMode,
 }: {
   onClose: () => void;
-  onSuccess?: (message: string) => void;
+  onSuccess?: (message: string, info?: QuarkQrPollResponse) => void;
   adapterMode?: string;
 }) {
   const client = useQueryClient();
@@ -104,7 +108,7 @@ export function QuarkQrLoginModal({
       if (cancelled) return;
       pollController = new AbortController();
       try {
-        const res = await api<PollResponse>(
+        const res = await api<QuarkQrPollResponse>(
           `/api/v1/settings/quark/qr/${encodeURIComponent(session.session_id)}`,
           {
             cache: "no-store",
@@ -118,10 +122,12 @@ export function QuarkQrLoginModal({
           await Promise.all([
             client.invalidateQueries({ queryKey: ["settings"] }),
             client.invalidateQueries({ queryKey: ["dashboard-onboarding"] }),
+            client.invalidateQueries({ queryKey: ["seed-bootstrap-status"] }),
+            client.invalidateQueries({ queryKey: ["quark-storage"] }),
             client.invalidateQueries({ queryKey: ["global-summary"] }),
             client.invalidateQueries({ queryKey: ["incidents"] }),
           ]);
-          onSuccessRef.current?.(res.message);
+          onSuccessRef.current?.(res.message, res);
           return;
         }
         if (res.status === "expired") {

@@ -312,3 +312,71 @@ async def test_expired_cdn_access_does_not_prove_corrupt_media(monkeypatch, stat
         assert str(status) in validation.message
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_get_storage_info_prefers_member_endpoint():
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path.endswith("/1/clouddrive/member"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": 200,
+                    "code": 0,
+                    "data": {
+                        "member_type": "SUPER_VIP",
+                        "total_capacity": 6598118342656,
+                        "use_capacity": 3606497685875,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    settings = get_settings().model_copy(update={"quark_cookie": "test-cookie"})
+    adapter = DirectQuarkAdapter(settings, transport=httpx.MockTransport(handler))
+    try:
+        info = await adapter.get_storage_info()
+        assert info.total_bytes == 6598118342656
+        assert info.used_bytes == 3606497685875
+        assert info.free_bytes == 6598118342656 - 3606497685875
+        assert info.member_type == "SUPER_VIP"
+        assert seen_paths == ["/1/clouddrive/member"]
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_get_storage_info_falls_back_to_growth_info_when_member_empty():
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path.endswith("/1/clouddrive/member"):
+            return httpx.Response(200, json={"status": 200, "code": 0, "data": {}})
+        if request.url.path.endswith("/1/clouddrive/capacity/growth/info"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": 200,
+                    "code": 0,
+                    "data": {
+                        "total_capacity": 1000,
+                        "use_capacity": 350,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    settings = get_settings().model_copy(update={"quark_cookie": "test-cookie"})
+    adapter = DirectQuarkAdapter(settings, transport=httpx.MockTransport(handler))
+    try:
+        info = await adapter.get_storage_info()
+        assert info.total_bytes == 1000
+        assert info.used_bytes == 350
+        assert info.free_bytes == 650
+        assert seen_paths == ["/1/clouddrive/member", "/1/clouddrive/capacity/growth/info"]
+    finally:
+        await adapter.aclose()

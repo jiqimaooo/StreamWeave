@@ -414,3 +414,48 @@ def render_qr_svg_data_url(text: str, *, quiet_zone: int = 4) -> str:
     svg = render_qr_svg(text, quiet_zone=quiet_zone).encode("utf-8")
     encoded = base64.b64encode(svg).decode("ascii")
     return f"data:image/svg+xml;base64,{encoded}"
+
+
+def render_qr_terminal(
+    text: str,
+    *,
+    quiet_zone: int = 2,
+    invert: bool = False,
+) -> str:
+    """Render ``text`` as a compact UTF-8 half-block QR code for terminals.
+
+    Two module rows are packed into each terminal line using ``█``, ``▀``,
+    ``▄`` and space so the QR code stays roughly square on standard monospace
+    fonts.  By default ``invert=False`` renders white modules as filled blocks
+    so dark terminals display a standard high-contrast white-background QR.
+    """
+    matrix = encode_qr_matrix(text)
+    size = len(matrix)
+    qz = max(1, int(quiet_zone))
+    total = size + qz * 2
+    padded = [[0] * total for _ in range(total)]
+    for r, row in enumerate(matrix):
+        for c, bit in enumerate(row):
+            padded[r + qz][c + qz] = 1 if bit else 0
+
+    lines: list[str] = []
+    for r in range(0, total, 2):
+        top_row = padded[r]
+        bot_row = padded[r + 1] if r + 1 < total else [0] * total
+        chars: list[str] = []
+        for top_dark, bot_dark in zip(top_row, bot_row):
+            # On dark terminals (default invert=False), light modules are drawn
+            # with filled foreground blocks so phone cameras detect a white
+            # quiet zone around dark finder squares.
+            top_lit = bool(top_dark) if invert else (not bool(top_dark))
+            bot_lit = bool(bot_dark) if invert else (not bool(bot_dark))
+            if top_lit and bot_lit:
+                chars.append("█")
+            elif top_lit:
+                chars.append("▀")
+            elif bot_lit:
+                chars.append("▄")
+            else:
+                chars.append(" ")
+        lines.append("".join(chars))
+    return "\n".join(lines)

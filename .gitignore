@@ -13,6 +13,7 @@
 .deployment-backups/
 .deploy-backups/
 .claude/
+scripts/local/
 docker-compose.override.yml
 LOCAL_ACCESS.md
 LOCAL_CHANGELOG.md

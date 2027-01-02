@@ -38,6 +38,7 @@ from apps.api.routes import (
     incidents,
     playback,
     search_sources,
+    seed_bootstrap,
     settings as settings_routes,
     snapshot,
     system,
@@ -137,6 +138,7 @@ app.include_router(douban_collections.router, prefix="/api/v1")
 app.include_router(incidents.router, prefix="/api/v1")
 app.include_router(catalog.router, prefix="/api/v1")
 app.include_router(snapshot.router, prefix="/api/v1")
+app.include_router(seed_bootstrap.router, prefix="/api/v1")
 app.include_router(playback.router, prefix="/api/v1")
 app.include_router(search_sources.router, prefix="/api/v1")
 app.include_router(settings_routes.router, prefix="/api/v1")

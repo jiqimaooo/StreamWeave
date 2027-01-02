@@ -4,6 +4,7 @@ import { api } from "../lib/api";
 import { navigate } from "../lib/router";
 import { Alert, Badge, Button, Progress } from "./ui";
 import { QuarkQrLoginModal } from "./QuarkQrLoginModal";
+import { SeedBootstrapPanel } from "./SeedBootstrapPanel";
 import { useToast } from "./Toast";
 
 type OnboardingStep = {
@@ -20,6 +21,15 @@ type OnboardingResponse = {
   total: number;
   all_ready: boolean;
   quark_adapter_mode: string;
+  seed_bootstrap?: {
+    decision: string;
+    cold_start_hold: boolean;
+    show_onboarding_panel: boolean;
+    metadata_imported: boolean;
+    artwork_imported: boolean;
+    needs_artwork: boolean;
+    busy: boolean;
+  };
 };
 
 const DISMISS_KEY = "streamweave_onboarding_dismissed_v1";
@@ -88,8 +98,11 @@ export function OnboardingWizard({ forceHighlightQuark = false }: { forceHighlig
 
   const data = query.data;
   if (!data) return null;
-  if (data.all_ready && !forceHighlightQuark && !forcedOpen) return null;
-  if (dismissed && !forceHighlightQuark && !forcedOpen) return null;
+  const showSeedPanel = Boolean(
+    data.seed_bootstrap?.show_onboarding_panel && !forceHighlightQuark,
+  );
+  if (data.all_ready && !showSeedPanel && !forceHighlightQuark && !forcedOpen) return null;
+  if (dismissed && !forceHighlightQuark && !forcedOpen && !data.seed_bootstrap?.busy) return null;
 
   const handleDismiss = () => {
     setDismissed(true);
@@ -151,6 +164,7 @@ export function OnboardingWizard({ forceHighlightQuark = false }: { forceHighlig
       </div>
 
       <div className="px-4 py-3 sm:px-5">
+        {showSeedPanel && <SeedBootstrapPanel variant="wizard" />}
         <Progress
           label="开箱配置进度"
           completed={data.completed}

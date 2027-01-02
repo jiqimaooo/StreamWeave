@@ -593,6 +593,196 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
                 page += 1
         return videos
 
+    async def get_share_stoken(self, source: Source) -> tuple[str, str]:
+        """Resolve public share ``pwd_id`` and ``stoken`` without filtering by file type."""
+        pwd_id = self._share_id(source)
+        token = await self._request(
+            "POST",
+            "/1/clouddrive/share/sharepage/token",
+            params={"pr": "ucpro", "fr": "pc"},
+            json={"pwd_id": pwd_id, "passcode": source.share_password or ""},
+        )
+        stoken = str((token.get("data") or {}).get("stoken") or "").strip()
+        if not stoken:
+            raise RuntimeError("夸克分享接口未返回有效 stoken")
+        return pwd_id, stoken
+
+    async def list_share_files(
+        self,
+        source: Source,
+        *,
+        max_files: int = 200,
+        max_depth: int = 2,
+        max_requests: int = 20,
+    ) -> tuple[str, str, list[dict[str, Any]]]:
+        """Enumerate all files (any extension) from a public Quark share folder."""
+        pwd_id, stoken = await self.get_share_stoken(source)
+        start_fid = source.share_parent_id or "0"
+        pending: deque[tuple[str, str, int]] = deque([(start_fid, "", 0)])
+        visited_fids: set[str] = {str(start_fid)}
+        files: list[dict[str, Any]] = []
+        request_count = 0
+
+        while pending:
+            parent_id, parent_path, depth = pending.popleft()
+            page = 1
+            while page <= 10:
+                if request_count >= max_requests or len(files) >= max_files:
+                    return pwd_id, stoken, files
+                request_count += 1
+                detail = await self._request(
+                    "GET",
+                    "/1/clouddrive/share/sharepage/detail",
+                    params={
+                        "pr": "ucpro",
+                        "fr": "pc",
+                        "pwd_id": pwd_id,
+                        "stoken": stoken,
+                        "pdir_fid": parent_id,
+                        "_page": page,
+                        "_size": 100,
+                        "_fetch_total": 1,
+                        "_sort": "file_type:asc,updated_at:desc",
+                    },
+                )
+                rows = detail.get("data", {}).get("list") or []
+                for item in rows:
+                    name = str(item.get("file_name") or item.get("name") or item.get("fid") or "").strip()
+                    if not name:
+                        continue
+                    relative_path = f"{parent_path}/{name}".lstrip("/")
+                    if item.get("dir"):
+                        child_fid = str(item.get("fid") or "")
+                        if child_fid and child_fid not in visited_fids and depth < max_depth:
+                            visited_fids.add(child_fid)
+                            pending.append((child_fid, relative_path, depth + 1))
+                    else:
+                        files.append(
+                            {
+                                "fid": str(item.get("fid") or ""),
+                                "parent_id": str(parent_id),
+                                "share_fid_token": str(item.get("share_fid_token") or ""),
+                                "file_name": name,
+                                "relative_path": relative_path,
+                                "size": int(item.get("size") or 0),
+                                "updated_at": item.get("updated_at") or item.get("l_updated_at"),
+                            }
+                        )
+                        if len(files) >= max_files:
+                            return pwd_id, stoken, files
+                total = int((detail.get("metadata") or {}).get("_total") or len(rows))
+                if not rows or page * 100 >= total:
+                    break
+                page += 1
+        return pwd_id, stoken, files
+
+    @staticmethod
+    def is_vip_member_type(member_type: str | None) -> bool | None:
+        """Classify Quark member_type into VIP (True), regular (False), or unknown (None)."""
+        raw = str(member_type or "").strip().upper()
+        if not raw or raw == "UNKNOWN":
+            return None
+        if raw in {"SUPER_VIP", "SVIP", "VIP", "Z_VIP", "ZVIP", "YEAR_VIP", "EXP_SVIP"}:
+            return True
+        if "VIP" in raw and "NON" not in raw and "NOT" not in raw:
+            return True
+        if raw in {"NORMAL", "FREE", "COMMON", "NONE", "REGULAR"}:
+            return False
+        return False
+
+    async def get_member_profile(self, ctx: Any = None) -> dict[str, Any]:
+        """Fetch Quark nickname, membership tier, and storage quota together."""
+        nickname = "Quark"
+        account_member_type: str | None = None
+        try:
+            acct = await self.get_account_info(ctx)
+            nickname = acct.nickname or nickname
+            account_member_type = acct.member_type
+        except Exception:  # noqa: BLE001
+            pass
+
+        storage = await self.get_storage_info(ctx)
+        member_type = storage.member_type or account_member_type
+        is_vip = self.is_vip_member_type(member_type)
+        return {
+            "nickname": nickname,
+            "member_type": member_type,
+            "is_vip": is_vip,
+            "total_bytes": max(0, int(storage.total_bytes or 0)),
+            "used_bytes": max(0, int(storage.used_bytes or 0)),
+            "free_bytes": max(0, int(storage.free_bytes or 0)),
+        }
+
+    async def transfer_share_entry(
+        self,
+        *,
+        pwd_id: str,
+        stoken: str,
+        fid: str,
+        share_fid_token: str,
+        parent_id: str,
+        filename: str,
+        target_folder: str,
+    ) -> TransferResult:
+        """Transfer an arbitrary (non-video) share file into a personal Quark folder."""
+        target_id = await self._folder_id(target_folder)
+        saved = await self._request(
+            "POST",
+            "/1/clouddrive/share/sharepage/save",
+            params={
+                "pr": "ucpro",
+                "fr": "pc",
+                "uc_param_str": "",
+                "app": "clouddrive",
+                "__t": int(time.time() * 1000),
+            },
+            json={
+                "fid_list": [fid],
+                "fid_token_list": [share_fid_token],
+                "to_pdir_fid": target_id,
+                "pwd_id": pwd_id,
+                "stoken": stoken,
+                "pdir_fid": parent_id or "0",
+                "scene": "link",
+            },
+        )
+        task_id = saved["data"]["task_id"]
+        if len(self._tasks) >= 512:
+            for stale_key in list(self._tasks.keys())[:256]:
+                self._tasks.pop(stale_key, None)
+        self._tasks[task_id] = (filename, f"{target_folder.rstrip('/')}/{filename}")
+        return TransferResult(transfer_id=task_id, status="pending")
+
+    async def get_download_url(
+        self,
+        file_id: str,
+        *,
+        force_refresh: bool = False,
+    ) -> PlaybackURL:
+        """Resolve an authenticated direct download URL for any personal Quark file."""
+        data, download_cookie = await self._download_data(
+            file_id, force_refresh=force_refresh
+        )
+        rows = data.get("data")
+        if rows == []:
+            raise FileNotFoundError("Personal Quark file not found")
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            raise RuntimeError("Quark returned an unrecognized download URL response")
+        row = rows[0]
+        url = row.get("download_url")
+        if not url or urlparse(url).scheme not in {"http", "https"}:
+            raise RuntimeError("Quark did not return a valid download URL")
+        return PlaybackURL(
+            url=url,
+            expires_in=300,
+            content_type="application/octet-stream",
+            headers={
+                "Cookie": download_cookie,
+                "Referer": "https://pan.quark.cn/",
+                "User-Agent": self.USER_AGENT,
+            },
+        )
+
     async def list_share_video_files(
         self,
         source: Source,
@@ -655,15 +845,62 @@ class DirectQuarkAdapter(QuarkTransferAdapter):
         )
 
     async def get_storage_info(self, ctx: Any = None) -> StorageInfo:
-        data = await self._request(
-            "GET",
-            "/1/clouddrive/capacity/growth/info",
-            params={"pr": "ucpro", "fr": "pc"},
-        )
-        info = data.get("data") or {}
-        total = int(info.get("total_capacity") or 0)
-        used = int(info.get("use_capacity") or info.get("used_capacity") or 0)
-        return StorageInfo(total_bytes=total, used_bytes=used, free_bytes=max(total - used, 0))
+        """Query live Quark quota via `/1/clouddrive/member`, falling back to legacy endpoint."""
+        member_error: Exception | None = None
+        try:
+            data = await self._request(
+                "GET",
+                "/1/clouddrive/member",
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "uc_param_str": "",
+                    "fetch_subscribe": "true",
+                    "_ch": "home",
+                    "fetch_identity": "true",
+                },
+            )
+            info = data.get("data") if isinstance(data, dict) else None
+            if isinstance(info, dict):
+                total = int(info.get("total_capacity") or 0)
+                used = int(info.get("use_capacity") or info.get("used_capacity") or 0)
+                if total > 0:
+                    member_type = info.get("member_type")
+                    return StorageInfo(
+                        total_bytes=total,
+                        used_bytes=used,
+                        free_bytes=max(total - used, 0),
+                        member_type=str(member_type) if member_type else None,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            member_error = exc
+
+        try:
+            data = await self._request(
+                "GET",
+                "/1/clouddrive/capacity/growth/info",
+                params={"pr": "ucpro", "fr": "pc"},
+            )
+            info = data.get("data") if isinstance(data, dict) else None
+            if isinstance(info, dict):
+                total = int(info.get("total_capacity") or 0)
+                used = int(info.get("use_capacity") or info.get("used_capacity") or 0)
+                if total > 0 or member_error is None:
+                    member_type = info.get("member_type")
+                    return StorageInfo(
+                        total_bytes=total,
+                        used_bytes=used,
+                        free_bytes=max(total - used, 0),
+                        member_type=str(member_type) if member_type else None,
+                    )
+        except Exception:  # noqa: BLE001
+            if member_error is not None:
+                raise member_error
+            raise
+
+        if member_error is not None:
+            raise member_error
+        return StorageInfo(total_bytes=0, used_bytes=0, free_bytes=0)
 
     async def check_share_file(self, ctx: Any, source: Source) -> ShareFile:
         try:

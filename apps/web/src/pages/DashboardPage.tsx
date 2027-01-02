@@ -30,6 +30,7 @@ import {
 import type { GlobalSummary } from "../components/Layout";
 import { OnboardingWizard } from "../components/OnboardingWizard";
 import { PosterCard, type PosterMediaItem } from "../components/PosterCard";
+import { QuarkStorageCard } from "../components/QuarkStorageCard";
 import { useToast } from "../components/Toast";
 
 type Dash = {
@@ -224,6 +225,8 @@ export default function DashboardPage() {
               onClick={() => navigate("/incidents")}
             />
           </div>
+
+          <QuarkStorageCard variant="card" />
 
           {visibleCategories.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">

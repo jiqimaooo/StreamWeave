@@ -28,6 +28,10 @@ FEISHU_MEMBER_INVITE_CODE_TTL_SECONDS = 1800
 SUPPORTED_CHANNELS = {"webhook", "telegram", "feishu", "feishu_app", "wecom"}
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_FEISHU_API_BASE = "https://open.feishu.cn"
+PLAYBACK_START_SERIES_MODES = {"series_once", "every_episode"}
+DEFAULT_PLAYBACK_START_SERIES_MODE = "series_once"
+PLAYBACK_START_SERIES_COOLDOWN_CHOICES = (0, 7200, 10800)
+DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS = 0
 # 首次失败后共 4 次自动重试（总计 5 次投递尝试），累计退避窗口 257 分钟（约 4.3 小时）
 NOTIFICATION_RETRY_BACKOFF_MINUTES: tuple[int, ...] = (2, 15, 60, 180)
 
@@ -38,6 +42,23 @@ def _json(value: str | None) -> dict:
         return parsed if isinstance(parsed, dict) else {}
     except (TypeError, ValueError):
         return {}
+
+
+def _normalize_series_mode(value: object) -> str:
+    mode = str(value or "").strip().lower()
+    if mode in PLAYBACK_START_SERIES_MODES:
+        return mode
+    return DEFAULT_PLAYBACK_START_SERIES_MODE
+
+
+def _normalize_series_cooldown(value: object) -> int:
+    try:
+        seconds = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS
+    if seconds in PLAYBACK_START_SERIES_COOLDOWN_CHOICES:
+        return seconds
+    return DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS
 
 
 def _normalize_config(raw: dict) -> dict:
@@ -62,8 +83,13 @@ def _normalize_config(raw: dict) -> dict:
         "notify_on_playback_error": bool(raw.get("notify_on_playback_error", True)),
         "notify_on_repair_result": bool(raw.get("notify_on_repair_result", True)),
         "notify_on_playback_start": bool(raw.get("notify_on_playback_start", False)),
+        "playback_start_series_mode": _normalize_series_mode(raw.get("playback_start_series_mode")),
+        "playback_start_series_cooldown_seconds": _normalize_series_cooldown(
+            raw.get("playback_start_series_cooldown_seconds")
+        ),
         "notify_on_system_error": bool(raw.get("notify_on_system_error", True)),
         "notify_on_ingest": bool(raw.get("notify_on_ingest", False)),
+        "notify_on_catalog_failure": bool(raw.get("notify_on_catalog_failure", False)),
     }
 
 
@@ -78,6 +104,8 @@ def is_notification_kind_enabled(config: dict, kind: str | None) -> bool:
         return bool(config.get("notify_on_repair_result", True))
     if key == "playback_start":
         return bool(config.get("notify_on_playback_start", False))
+    if key == "catalog_failure":
+        return bool(config.get("notify_on_catalog_failure", False))
     if key in {"ingest_summary", "resource_found", "watchlist_found", "douban_wish_ready"}:
         return bool(config.get("notify_on_ingest", False))
     return bool(config.get("notify_on_system_error", True))
@@ -145,8 +173,11 @@ async def save_notification_config(
     notify_on_playback_error: bool | None = None,
     notify_on_repair_result: bool | None = None,
     notify_on_playback_start: bool | None = None,
+    playback_start_series_mode: str | None = None,
+    playback_start_series_cooldown_seconds: int | None = None,
     notify_on_system_error: bool | None = None,
     notify_on_ingest: bool | None = None,
+    notify_on_catalog_failure: bool | None = None,
 ) -> dict:
     existing = await notification_config(session)
     channel = (
@@ -233,6 +264,25 @@ async def save_notification_config(
         if notify_on_playback_start is None
         else bool(notify_on_playback_start)
     )
+    if playback_start_series_mode is None:
+        series_mode = _normalize_series_mode(existing.get("playback_start_series_mode"))
+    else:
+        raw_mode = str(playback_start_series_mode).strip().lower()
+        if raw_mode not in PLAYBACK_START_SERIES_MODES:
+            raise ValueError("不支持的剧集连播通知模式")
+        series_mode = raw_mode
+    if playback_start_series_cooldown_seconds is None:
+        series_cooldown_seconds = _normalize_series_cooldown(
+            existing.get("playback_start_series_cooldown_seconds")
+        )
+    else:
+        try:
+            raw_cooldown = int(playback_start_series_cooldown_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("停播后重播冷却时长无效") from exc
+        if raw_cooldown not in PLAYBACK_START_SERIES_COOLDOWN_CHOICES:
+            raise ValueError("停播后重播冷却时长仅支持无冷却、2 小时或 3 小时")
+        series_cooldown_seconds = raw_cooldown
     system_error_enabled = (
         bool(existing.get("notify_on_system_error", True))
         if notify_on_system_error is None
@@ -242,6 +292,11 @@ async def save_notification_config(
         bool(existing.get("notify_on_ingest", False))
         if notify_on_ingest is None
         else bool(notify_on_ingest)
+    )
+    catalog_failure_enabled = (
+        bool(existing.get("notify_on_catalog_failure", False))
+        if notify_on_catalog_failure is None
+        else bool(notify_on_catalog_failure)
     )
 
     if enabled:
@@ -274,8 +329,11 @@ async def save_notification_config(
         "notify_on_playback_error": playback_error_enabled,
         "notify_on_repair_result": repair_result_enabled,
         "notify_on_playback_start": playback_start_enabled,
+        "playback_start_series_mode": series_mode,
+        "playback_start_series_cooldown_seconds": series_cooldown_seconds,
         "notify_on_system_error": system_error_enabled,
         "notify_on_ingest": ingest_enabled,
+        "notify_on_catalog_failure": catalog_failure_enabled,
     }
     row.value = encrypt_secret(json.dumps(config, ensure_ascii=False))
     row.is_secret = True

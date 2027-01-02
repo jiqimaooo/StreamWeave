@@ -14,6 +14,8 @@ from internal.db.models import Incident
 from internal.feishu.ws_client import FEISHU_STATUS_REDIS_KEY
 from internal.incidents import (
     DEFAULT_FEISHU_API_BASE,
+    DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS,
+    DEFAULT_PLAYBACK_START_SERIES_MODE,
     feishu_bind_code_expires_at,
     feishu_member_invite_code_expires_at,
     incident_payload,
@@ -45,8 +47,11 @@ class NotificationConfig(BaseModel):
     notify_on_playback_error: bool | None = None
     notify_on_repair_result: bool | None = None
     notify_on_playback_start: bool | None = None
+    playback_start_series_mode: Literal["series_once", "every_episode"] | None = None
+    playback_start_series_cooldown_seconds: Literal[0, 7200, 10800] | None = None
     notify_on_system_error: bool | None = None
     notify_on_ingest: bool | None = None
+    notify_on_catalog_failure: bool | None = None
 
 
 class NotificationTestDraft(BaseModel):
@@ -107,8 +112,18 @@ def _public_notification_response(
         "notify_on_playback_error": bool(config.get("notify_on_playback_error", True)),
         "notify_on_repair_result": bool(config.get("notify_on_repair_result", True)),
         "notify_on_playback_start": bool(config.get("notify_on_playback_start", False)),
+        "playback_start_series_mode": config.get(
+            "playback_start_series_mode", DEFAULT_PLAYBACK_START_SERIES_MODE
+        ),
+        "playback_start_series_cooldown_seconds": int(
+            config.get(
+                "playback_start_series_cooldown_seconds",
+                DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS,
+            )
+        ),
         "notify_on_system_error": bool(config.get("notify_on_system_error", True)),
         "notify_on_ingest": bool(config.get("notify_on_ingest", False)),
+        "notify_on_catalog_failure": bool(config.get("notify_on_catalog_failure", False)),
         "configured": is_notification_configured(config),
         "configuration_error": bool(config.get("configuration_error")),
         "last_delivery_at": last_delivery_at,
@@ -239,8 +254,11 @@ async def configure_notifications(body: NotificationConfig, db: DbSession, admin
             notify_on_playback_error=body.notify_on_playback_error,
             notify_on_repair_result=body.notify_on_repair_result,
             notify_on_playback_start=body.notify_on_playback_start,
+            playback_start_series_mode=body.playback_start_series_mode,
+            playback_start_series_cooldown_seconds=body.playback_start_series_cooldown_seconds,
             notify_on_system_error=body.notify_on_system_error,
             notify_on_ingest=body.notify_on_ingest,
+            notify_on_catalog_failure=body.notify_on_catalog_failure,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -254,8 +272,18 @@ async def configure_notifications(body: NotificationConfig, db: DbSession, admin
             "notify_on_playback_error": bool(config.get("notify_on_playback_error", True)),
             "notify_on_repair_result": bool(config.get("notify_on_repair_result", True)),
             "notify_on_playback_start": bool(config.get("notify_on_playback_start", False)),
+            "playback_start_series_mode": config.get(
+                "playback_start_series_mode", DEFAULT_PLAYBACK_START_SERIES_MODE
+            ),
+            "playback_start_series_cooldown_seconds": int(
+                config.get(
+                    "playback_start_series_cooldown_seconds",
+                    DEFAULT_PLAYBACK_START_SERIES_COOLDOWN_SECONDS,
+                )
+            ),
             "notify_on_system_error": bool(config.get("notify_on_system_error", True)),
             "notify_on_ingest": bool(config.get("notify_on_ingest", False)),
+            "notify_on_catalog_failure": bool(config.get("notify_on_catalog_failure", False)),
         },
     )
     feishu_status = await _feishu_bot_runtime_status() if config.get("channel_type") == "feishu_app" else None

@@ -456,6 +456,7 @@ async def test_notification_type_switches_and_emby_playback_start_monitor(sessio
         notify_on_playback_error=False,
         notify_on_repair_result=False,
         notify_on_playback_start=True,
+        playback_start_series_mode="every_episode",
         notify_on_system_error=True,
         notify_on_ingest=False,
     )
@@ -663,6 +664,7 @@ async def test_stream_fast_notify_and_activity_log_dedup_for_senplayer(session):
         feishu_app_secret="sec_sen_test_123",
         feishu_receive_id="ou_sen_user",
         notify_on_playback_start=True,
+        playback_start_series_mode="every_episode",
     )
     item = MediaItem(id="mi_lz_1", media_type=MediaType.tv, title="新聊斋", year=2026, tmdb_id="55555")
     ep = MediaEpisode(id="ep_lz_28", media_item_id="mi_lz_1", season_number=1, episode_number=28)
@@ -2545,6 +2547,7 @@ async def test_playback_notify_blocks_prewarm_probe_mid_ranges_and_cross_channel
         feishu_app_secret="sec_dup_test_123",
         feishu_receive_id="ou_dup_user",
         notify_on_playback_start=True,
+        playback_start_series_mode="every_episode",
     )
     show = MediaItem(id="mi_xlz", media_type=MediaType.tv, title="聊斋", year=2026, tmdb_id="77777")
     ep30 = MediaEpisode(id="ep_xlz_30", media_item_id="mi_xlz", season_number=1, episode_number=30)
@@ -2844,6 +2847,476 @@ async def test_playback_notify_blocks_prewarm_probe_mid_ranges_and_cross_channel
     assert await short_monitor.poll_once(session, settings, emby_client=empty_s, notify_transport=transport, now_mono=730.0) == 0
     assert await short_monitor.poll_once(session, settings, emby_client=dual_emby, notify_transport=transport, now_mono=735.0) == 0
     assert len(sent_cards) == 5
+
+
+@pytest.mark.asyncio
+async def test_playback_start_series_once_and_cooldown_modes(session, monkeypatch):
+    from internal.config.settings import get_settings
+    from internal.emby import playback_monitor as pm
+    from internal.incidents import notification_config
+
+    _TOKEN_CACHE.clear()
+    pm._LOCAL_DEDUP.clear()
+    pm._LOCAL_DEDUP_TTL.clear()
+    pm._EMBY_ITEM_TO_MF.clear()
+    pm._MF_ACTIVE_SERIES.clear()
+
+    sent_cards: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/tenant_access_token/internal"):
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "t-series", "expire": 7200})
+        if "/open-apis/im/v1/messages" in request.url.path:
+            sent_cards.append(json.loads(body["content"]))
+            return httpx.Response(200, json={"code": 0, "data": {"message_id": f"om_ser_{len(sent_cards)}"}})
+        return httpx.Response(404)
+
+    # 1. Defaults: series_once + 0s (no cooldown), and invalid values are rejected.
+    cfg = await save_notification_config(
+        session,
+        enabled=True,
+        channel_type="feishu_app",
+        feishu_app_id="cli_ser_test",
+        feishu_app_secret="sec_ser_test_123",
+        feishu_receive_id="ou_ser_user",
+        notify_on_playback_start=True,
+    )
+    await session.commit()
+    assert cfg["playback_start_series_mode"] == "series_once"
+    assert cfg["playback_start_series_cooldown_seconds"] == 0
+    loaded = await notification_config(session)
+    assert loaded["playback_start_series_mode"] == "series_once"
+    assert loaded["playback_start_series_cooldown_seconds"] == 0
+
+    with pytest.raises(ValueError):
+        await save_notification_config(
+            session,
+            enabled=True,
+            playback_start_series_mode="invalid_mode",
+        )
+    with pytest.raises(ValueError):
+        await save_notification_config(
+            session,
+            enabled=True,
+            playback_start_series_cooldown_seconds=1800,
+        )
+
+    show = MediaItem(id="mi_ser_1", media_type=MediaType.tv, title="聊斋", year=2026, tmdb_id="71001")
+    ep1 = MediaEpisode(id="ep_ser_1", media_item_id="mi_ser_1", season_number=1, episode_number=1)
+    ep2 = MediaEpisode(id="ep_ser_2", media_item_id="mi_ser_1", season_number=1, episode_number=2)
+    ep3 = MediaEpisode(id="ep_ser_3", media_item_id="mi_ser_1", season_number=1, episode_number=3)
+    mf1 = MediaFile(
+        id="mf_ser_1",
+        media_item_id="mi_ser_1",
+        episode_id="ep_ser_1",
+        filename="新聊斋.S01E01.mkv",
+        logical_path="STRM/电视剧/中国/新聊斋 (2026)/Season 1/新聊斋.2026.S01E01.strm",
+        resolution="4K",
+        codec="HEVC",
+        status=ItemStatus.active,
+    )
+    mf2 = MediaFile(
+        id="mf_ser_2",
+        media_item_id="mi_ser_1",
+        episode_id="ep_ser_2",
+        filename="新聊斋.S01E02.mkv",
+        logical_path="STRM/电视剧/中国/新聊斋 (2026)/Season 1/新聊斋.2026.S01E02.strm",
+        resolution="4K",
+        codec="HEVC",
+        status=ItemStatus.active,
+    )
+    mf3 = MediaFile(
+        id="mf_ser_3",
+        media_item_id="mi_ser_1",
+        episode_id="ep_ser_3",
+        filename="新聊斋.S01E03.mkv",
+        logical_path="STRM/电视剧/中国/新聊斋 (2026)/Season 1/新聊斋.2026.S01E03.strm",
+        resolution="4K",
+        codec="HEVC",
+        status=ItemStatus.active,
+    )
+    session.add_all([show, ep1, ep2, ep3, mf1, mf2, mf3])
+    await session.commit()
+
+    class _FakeClockRedis:
+        def __init__(self) -> None:
+            self.now = 100.0
+            self.store: dict[str, tuple[str, float]] = {}
+
+        def _prune(self, key: str) -> None:
+            entry = self.store.get(key)
+            if entry is not None and self.now >= entry[1]:
+                self.store.pop(key, None)
+
+        async def exists(self, key: str) -> int:
+            self._prune(key)
+            return 1 if key in self.store else 0
+
+        async def get(self, key: str) -> str | None:
+            self._prune(key)
+            entry = self.store.get(key)
+            return entry[0] if entry is not None else None
+
+        async def set(self, key: str, value: str, *, ex: int | None = None, nx: bool = False):
+            self._prune(key)
+            if nx and key in self.store:
+                return False
+            exp = self.now + float(ex if ex is not None else 3600)
+            self.store[key] = (value, exp)
+            return True
+
+        async def expire(self, key: str, ex: int) -> int:
+            self._prune(key)
+            entry = self.store.get(key)
+            if entry is None:
+                return 0
+            self.store[key] = (entry[0], self.now + float(ex))
+            return 1
+
+        async def delete(self, key: str) -> int:
+            return 1 if self.store.pop(key, None) is not None else 0
+
+    fake_redis = _FakeClockRedis()
+
+    async def _fake_get_redis():
+        return fake_redis
+
+    monkeypatch.setattr(pm, "get_redis_client", _fake_get_redis)
+
+    class _FakeEmby:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.sessions: list[dict] = []
+            self.activities: list[dict] = []
+
+        async def list_sessions(self) -> list[dict]:
+            return list(self.sessions)
+
+        async def list_activity_log(self, *, limit: int = 20) -> list[dict]:
+            return list(self.activities)
+
+    def _ep_sess(sess_id: str, user: str, ep_num: int, *, series: str = "新聊斋", series_id: str = "ser_100") -> dict:
+        return {
+            "Id": sess_id,
+            "UserName": user,
+            "Client": "SenPlayer",
+            "DeviceName": "Apple TV",
+            "NowPlayingItem": {
+                "Id": f"emby_{series_id}_e{ep_num}",
+                "Type": "Episode",
+                "SeriesId": series_id,
+                "SeriesName": series,
+                "Name": f"第 {ep_num} 集剧情",
+                "ProductionYear": 2026,
+                "ParentIndexNumber": 1,
+                "IndexNumber": ep_num,
+                "Path": f"/media/STRM/电视剧/中国/{series} (2026)/Season 1/{series}.2026.S01E{ep_num:02d}.strm",
+            },
+        }
+
+    transport = httpx.MockTransport(handler)
+    settings = get_settings()
+    emby = _FakeEmby()
+    monitor = pm.PlaybackSessionMonitor(repeat_cooldown_seconds=3600)
+
+    # Seed empty baseline at t=100
+    fake_redis.now = 100.0
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=100.0) == 0
+
+    # 2. Zero-cooldown binge-watching: S01E01 sends 1 notification via stream fast-path.
+    fake_redis.now = 110.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 1)]
+    assert await pm.notify_playback_started_from_stream(
+        "mf_ser_1",
+        user_agent="SenPlayer/1.0",
+        client_ip="192.168.1.20",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=emby,
+        notify_transport=transport,
+        now_mono=110.0,
+    ) is True
+    assert len(sent_cards) == 1
+    assert "S01E01" in sent_cards[0]["header"]["title"]["content"]
+
+    # Monitor polls continuously across 30 minutes (keeping 90s series lease alive).
+    for t in range(120, 1920, 30):
+        fake_redis.now = float(t)
+        assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=float(t)) == 0
+
+    # Seamlessly switch to S01E02 at t=1930 -> suppressed!
+    fake_redis.now = 1930.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 2)]
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=1930.0) == 0
+    assert await pm.notify_playback_started_from_stream(
+        "mf_ser_2",
+        user_agent="SenPlayer/1.0",
+        client_ip="192.168.1.20",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=emby,
+        notify_transport=transport,
+        now_mono=1932.0,
+    ) is False
+    assert len(sent_cards) == 1
+
+    # Brief 30s stop between episodes (<90s grace) then S01E03 -> still treated as continuous binge, suppressed!
+    fake_redis.now = 1960.0
+    emby.sessions = []
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=1960.0) == 0
+    fake_redis.now = 1990.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 3)]
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=1990.0) == 0
+    assert len(sent_cards) == 1
+
+    # Distinct real user (alice) watching same series -> notifies normally!
+    fake_redis.now = 2000.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 3), _ep_sess("sess_alice", "alice", 1)]
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=2000.0) == 1
+    assert len(sent_cards) == 2
+
+    # Admin switches to a different show -> notifies immediately!
+    fake_redis.now = 2010.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 1, series="庆余年", series_id="ser_200")]
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=2010.0) == 1
+    assert len(sent_cards) == 3
+
+    # Return admin to 新聊斋 S01E03 then stop watching completely for >90s -> re-watching same episode S01E03 notifies!
+    fake_redis.now = 2020.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 3)]
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=2020.0) == 0
+    fake_redis.now = 2030.0
+    emby.sessions = []
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=2030.0) == 0
+    # After 95s idle (>= 90s grace), monitor releases stopped session dedup & series keys.
+    fake_redis.now = 2125.0
+    assert await monitor.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=2125.0) == 0
+    # User comes back and resumes S01E03 (even via sw-api stream path!) -> notifies again!
+    fake_redis.now = 2145.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 3)]
+    assert await pm.notify_playback_started_from_stream(
+        "mf_ser_3",
+        user_agent="SenPlayer/1.0",
+        client_ip="192.168.1.20",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=emby,
+        notify_transport=transport,
+        now_mono=2145.0,
+    ) is True
+    assert len(sent_cards) == 4
+    assert "S01E03" in sent_cards[3]["header"]["title"]["content"]
+
+    # 3. 2-hour cooldown mode (7200s): stopping and resuming within 2h stays silent; after 2h notifies again.
+    await save_notification_config(
+        session,
+        enabled=True,
+        notify_on_playback_start=True,
+        playback_start_series_mode="series_once",
+        playback_start_series_cooldown_seconds=7200,
+    )
+    await session.commit()
+    pm._LOCAL_DEDUP.clear()
+    pm._LOCAL_DEDUP_TTL.clear()
+    fake_redis.store.clear()
+    monitor2 = pm.PlaybackSessionMonitor(repeat_cooldown_seconds=3600)
+    emby.sessions = []
+    fake_redis.now = 5000.0
+    assert await monitor2.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=5000.0) == 0
+
+    fake_redis.now = 5010.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 1)]
+    assert await monitor2.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=5010.0) == 1
+    assert len(sent_cards) == 5
+
+    # Stop at t=5020, resume S01E02 at +1h (t=8620 < 5010 + 7200) -> still in 2h cooldown, suppressed!
+    fake_redis.now = 5020.0
+    emby.sessions = []
+    assert await monitor2.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=5020.0) == 0
+    fake_redis.now = 8620.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 2)]
+    assert await monitor2.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=8620.0) == 0
+    assert len(sent_cards) == 5
+
+    # Stop again at t=8630 (series lease refreshed at 8620 for +7200 -> expires at 15820).
+    # Resume S01E03 at t=15900 (> 15820) -> cooldown expired, notifies!
+    fake_redis.now = 8630.0
+    emby.sessions = []
+    assert await monitor2.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=8630.0) == 0
+    fake_redis.now = 15900.0
+    emby.sessions = [_ep_sess("sess_atv", "admin", 3)]
+    assert await monitor2.poll_once(session, settings, emby_client=emby, notify_transport=transport, now_mono=15900.0) == 1
+    assert len(sent_cards) == 6
+    assert "S01E03" in sent_cards[5]["header"]["title"]["content"]
+
+    # 4. Stream-only client (e.g. iPhone SenPlayer with NowPlayingItem=None) in zero-cooldown mode:
+    # mid-file Range touches keep the series alive past the initial 360s TTL; stopping past 360s resets it.
+    await save_notification_config(
+        session,
+        enabled=True,
+        notify_on_playback_start=True,
+        playback_start_series_mode="series_once",
+        playback_start_series_cooldown_seconds=0,
+    )
+    await session.commit()
+    pm._LOCAL_DEDUP.clear()
+    pm._LOCAL_DEDUP_TTL.clear()
+    pm._MF_ACTIVE_SERIES.clear()
+    fake_redis.store.clear()
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    iphone_emby = _FakeEmby()
+    iphone_emby.sessions = [
+        {
+            "Id": "sess_iphone_1",
+            "UserName": "admin",
+            "Client": "SenPlayer",
+            "DeviceName": "iPhone",
+            "LastActivityDate": now_iso,
+            "NowPlayingItem": None,
+        }
+    ]
+    fake_redis.now = 20000.0
+    assert await pm.notify_playback_started_from_stream(
+        "mf_ser_1",
+        user_agent="Lavf/60.16.100",
+        client_ip="172.30.253.1",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=iphone_emby,
+        notify_transport=transport,
+        now_mono=20000.0,
+    ) is True
+    assert len(sent_cards) == 7
+
+    # Mid-file Range keepalives at +200s and +400s keep series alive past initial 360s TTL.
+    fake_redis.now = 20200.0
+    assert await pm.touch_stream_playback_activity("mf_ser_1", now_mono=20200.0) is True
+    fake_redis.now = 20400.0
+    assert await pm.touch_stream_playback_activity("mf_ser_1", now_mono=20400.0) is True
+
+    # Auto-advance to S01E02 at +500s -> still continuous binge, suppressed!
+    fake_redis.now = 20500.0
+    assert await pm.notify_playback_started_from_stream(
+        "mf_ser_2",
+        user_agent="Lavf/60.16.100",
+        client_ip="172.30.253.1",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=iphone_emby,
+        notify_transport=transport,
+        now_mono=20500.0,
+    ) is False
+    assert len(sent_cards) == 7
+
+    # User exits iPhone player; >360s later (t=20900) opens S01E03 -> notifies again!
+    fake_redis.now = 20900.0
+    assert await pm.notify_playback_started_from_stream(
+        "mf_ser_3",
+        user_agent="Lavf/60.16.100",
+        client_ip="172.30.253.1",
+        range_header="bytes=0-1048575",
+        settle_delay=0,
+        emby_client=iphone_emby,
+        notify_transport=transport,
+        now_mono=20900.0,
+    ) is True
+    assert len(sent_cards) == 8
+    assert "S01E03" in sent_cards[7]["header"]["title"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_failure_notification_switch_defaults_off_and_is_isolated_from_system_error(session):
+    """catalog_failure notifications default to OFF without suppressing critical system errors."""
+    from internal.incidents import is_notification_kind_enabled, record_incident
+
+    sent_cards: list[dict] = []
+
+    def feishu_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/v3/tenant_access_token/internal"):
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "t-cat-flag", "expire": 7200})
+        if request.url.path.endswith("/im/v1/messages"):
+            body = json.loads(request.content.decode("utf-8"))
+            sent_cards.append(json.loads(body["content"]))
+            return httpx.Response(200, json={"code": 0, "data": {"message_id": f"om_cf_{len(sent_cards)}"}})
+        raise AssertionError(f"unexpected request {request.url}")
+
+    transport = httpx.MockTransport(feishu_handler)
+
+    cfg = await save_notification_config(
+        session,
+        enabled=True,
+        channel_type="feishu_app",
+        feishu_app_id="cli_sw_cf",
+        feishu_app_secret="sec_sw_cf",
+        feishu_receive_id="ou_sw_admin",
+        notify_on_system_error=True,
+    )
+    await session.commit()
+
+    assert cfg["notify_on_catalog_failure"] is False
+    assert is_notification_kind_enabled(cfg, "catalog_failure") is False
+    assert is_notification_kind_enabled(cfg, "quark_auth") is True
+    assert is_notification_kind_enabled(cfg, "douban_auth_failed") is True
+    assert is_notification_kind_enabled(cfg, "task_failure") is True
+
+    inc_cat = await record_incident(
+        session,
+        kind="catalog_failure",
+        dedup_key="catalog_failure:cf_muted_1",
+        title="自动补源已停止：测试剧",
+        message="连续失败达到上限，已停止自动搜索",
+        fingerprint="cf_muted_1:stopped",
+    )
+    inc_sys = await record_incident(
+        session,
+        kind="quark_auth",
+        dedup_key="quark:cf_iso_test",
+        title="夸克账号凭据可能已过期",
+        message="请重新扫码登录",
+        fingerprint="quark-cf-iso",
+    )
+    await session.commit()
+
+    assert inc_cat.notification_status == "disabled"
+    assert inc_sys.notification_status == "pending"
+
+    res = await deliver_notifications(session, transport=transport)
+    await session.commit()
+    assert res["sent"] == 1
+    assert len(sent_cards) == 1
+    assert "夸克账号凭据" in sent_cards[0]["header"]["title"]["content"]
+
+    # Opting in restores delivery for catalog_failure incidents.
+    cfg_on = await save_notification_config(
+        session,
+        enabled=True,
+        notify_on_catalog_failure=True,
+    )
+    await session.commit()
+    assert cfg_on["notify_on_catalog_failure"] is True
+    assert is_notification_kind_enabled(cfg_on, "catalog_failure") is True
+
+    inc_cat_on = await record_incident(
+        session,
+        kind="catalog_failure",
+        dedup_key="catalog_failure:cf_enabled_1",
+        title="自动补源已停止：已开启测试剧",
+        message="连续失败达到上限，已停止自动搜索",
+        fingerprint="cf_enabled_1:stopped",
+    )
+    await session.commit()
+    assert inc_cat_on.notification_status == "pending"
+
+    res2 = await deliver_notifications(session, transport=transport)
+    await session.commit()
+    assert res2["sent"] == 1
+    assert len(sent_cards) == 2
+    assert "自动补源已停止：已开启测试剧" in sent_cards[1]["header"]["title"]["content"]
+
+
 
 
 

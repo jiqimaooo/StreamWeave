@@ -160,20 +160,29 @@ data/media-library/
 ## Quick Start
 
 ### Prerequisites
-- Docker 20.10+ & Docker Compose
-- Python 3.12+ (for `.env` bootstrap or local development)
+- Docker 20.10+ & Docker Compose (on Linux, the one-click installer can offer to install Docker automatically if missing)
+- No pre-installed `git` required (the one-click installer creates the `StreamWeave` directory and fetches the source automatically)
 - TMDB API Key / Read Access Token ([get one here](https://www.themoviedb.org/settings/api))
-- Personal Quark Drive account (required only for `direct` mode; supports **one-click QR code login** in the Web Console, or evaluate with default `mock` mode first)
+- Personal Quark Drive account (required only for `direct` mode; supports **one-click QR code login** in both the installer terminal and Web Console, plus optional seed bundle bootstrap, or evaluate with default `mock` mode first)
 
 ### 1. Interactive One-Click Installer (Recommended)
 
-The installer detects Docker/Compose versions and your host LAN IP, generates a secure `.env`, automatically checks whether `/dev/dri` exists before enabling hardware transcoding (safe on headless VPS/Mac/ARM hosts), and lets you opt in or out of bundled **Emby** and the **Emby deduplication proxy**:
+The installer supports **single-command self-bootstrapping without `git`**: it automatically creates the `StreamWeave` directory and fetches the source code (falling back to archive download if `git` is not installed), detects or offers to install Docker/Compose, detects your host LAN IP, generates a secure `.env`, checks whether `/dev/dri` exists before enabling hardware transcoding (safe on headless VPS/Mac/ARM hosts), and lets you opt in or out of bundled **Emby** and the **Emby deduplication proxy**:
 
 ```bash
-git clone https://github.com/jiqimaooo/StreamWeave.git
-cd StreamWeave
-./scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
 ```
+
+> If `curl` is not available, use `wget`:
+> ```bash
+> wget -qO- https://raw.githubusercontent.com/jiqimaooo/StreamWeave/main/scripts/install.sh | bash
+> ```
+> Set `STREAMWEAVE_DIR=/custom/path` to choose a custom target directory, or clone with `git` if already installed:
+> ```bash
+> git clone https://github.com/jiqimaooo/StreamWeave.git
+> cd StreamWeave
+> ./scripts/install.sh
+> ```
 
 > You can enable or disable the Emby deduplication proxy at any time with a single command:
 >
@@ -227,8 +236,8 @@ docker compose up -d --build
 | **OpenList / WebDAV** (`sw-openlist`) | `5244` | WebDAV endpoint at `/dav` |
 
 ### 4. Initial Setup
-1. Sign in at `http://<SERVER_IP>:3001` with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`.
-2. Open **Settings** to configure Quark Cookie, TMDB credentials, Emby URL (`http://emby:8096` for bundled mode), and Emby API Key, then test connectivity.
+1. When using the one-click installer in `direct` mode, you can scan the terminal QR code with the Quark App right after startup to import a pre-built sanitized catalog seed bundle (or defer/skip to scrape from scratch).
+2. Sign in at `http://<SERVER_IP>:3001` with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`, and follow the onboarding wizard to finish Quark QR login, optional seed bootstrap, TMDB credentials, Emby URL (`http://emby:8096` for bundled mode), and Emby API Key.
 3. Open **Search Sources** to sync or import your authorized search channels.
 4. Trigger **Trending Sync** and **Catalog Supplement** from the **Dashboard**; StreamWeave will discover titles, verify high-quality sources, publish STRM/NFO directories, and create/refresh Emby libraries automatically.
 

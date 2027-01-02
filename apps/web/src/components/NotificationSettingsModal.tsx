@@ -6,6 +6,20 @@ import { useToast } from "./Toast";
 import { Alert, Button, Field, Modal, Segmented, Switch } from "./ui";
 
 export type ChannelType = "webhook" | "telegram" | "feishu" | "feishu_app" | "wecom";
+export type PlaybackStartSeriesMode = "series_once" | "every_episode";
+export type PlaybackStartSeriesCooldownSeconds = 0 | 7200 | 10800;
+
+export function normalizeSeriesMode(value: unknown): PlaybackStartSeriesMode {
+  return value === "every_episode" ? "every_episode" : "series_once";
+}
+
+export function normalizeSeriesCooldownSeconds(
+  value: unknown,
+): PlaybackStartSeriesCooldownSeconds {
+  const num = Number(value);
+  if (num === 7200 || num === 10800) return num;
+  return 0;
+}
 
 export type FeishuBotRuntimeStatus = {
   connected?: boolean;
@@ -35,8 +49,11 @@ export type NotificationSettings = {
   notify_on_playback_error?: boolean;
   notify_on_repair_result?: boolean;
   notify_on_playback_start?: boolean;
+  playback_start_series_mode?: PlaybackStartSeriesMode;
+  playback_start_series_cooldown_seconds?: PlaybackStartSeriesCooldownSeconds;
   notify_on_system_error?: boolean;
   notify_on_ingest?: boolean;
+  notify_on_catalog_failure?: boolean;
   configured?: boolean;
   last_delivery_at: string | null;
   configuration_error?: boolean;
@@ -56,6 +73,7 @@ export type NotificationTypeFlags = {
   notify_on_playback_start: boolean;
   notify_on_system_error: boolean;
   notify_on_ingest: boolean;
+  notify_on_catalog_failure: boolean;
 };
 
 const notificationTypeItems: Array<{
@@ -87,6 +105,11 @@ const notificationTypeItems: Array<{
     key: "notify_on_ingest",
     label: "新片入库与资源找到通知",
     desc: "自动补库上架新作品摘要，或追更/想看清单匹配到可用资源时推送。",
+  },
+  {
+    key: "notify_on_catalog_failure",
+    label: "自动补源失败通知",
+    desc: "自动补库或历史补源连续失败达到上限停止时推送提醒（临时网络抖动会自动延后重试，不再刷屏）。",
   },
 ];
 
@@ -171,10 +194,30 @@ export function FeishuSetupGuide() {
 export function NotificationTypeSwitches({
   flags,
   onToggle,
+  seriesMode,
+  onChangeSeriesMode,
+  seriesCooldownSeconds,
+  onChangeSeriesCooldownSeconds,
 }: {
   flags: NotificationTypeFlags;
   onToggle: (key: keyof NotificationTypeFlags) => void;
+  seriesMode: PlaybackStartSeriesMode;
+  onChangeSeriesMode: (mode: PlaybackStartSeriesMode) => void;
+  seriesCooldownSeconds: PlaybackStartSeriesCooldownSeconds;
+  onChangeSeriesCooldownSeconds: (seconds: PlaybackStartSeriesCooldownSeconds) => void;
 }) {
+  const seriesModeDesc =
+    seriesMode === "series_once"
+      ? "同一用户连续观看同一部剧时，仅首次开播推送一次，后续切集不再打扰；电影、换剧或其他用户观影不受影响。"
+      : "每次切换到新一集都会推送一条开播通知（单集播放期间仍会自动防重）。";
+
+  const seriesCooldownDesc =
+    seriesCooldownSeconds === 0
+      ? "中途停播退出后，再次打开观看就会重新提醒；连续追剧切集仍只提醒一次。"
+      : seriesCooldownSeconds === 7200
+        ? "停播后 2 小时内再次观看同一部剧不再重复提醒，超过 2 小时重新提醒。"
+        : "停播后 3 小时内再次观看同一部剧不再重复提醒，超过 3 小时重新提醒。";
+
   return (
     <div className="rounded-card border border-line">
       <div className="border-b border-line bg-fill/40 px-3.5 py-2.5">
@@ -183,16 +226,60 @@ export function NotificationTypeSwitches({
       </div>
       <div className="divide-y divide-line">
         {notificationTypeItems.map((item) => (
-          <div key={item.key} className="flex items-center justify-between gap-4 px-3.5 py-3">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-ink">{item.label}</p>
-              <p className="mt-0.5 text-xs text-ink-faint">{item.desc}</p>
+          <div key={item.key} className="px-3.5 py-3">
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-ink">{item.label}</p>
+                <p className="mt-0.5 text-xs text-ink-faint">{item.desc}</p>
+              </div>
+              <Switch
+                label={item.label}
+                checked={flags[item.key]}
+                onChange={() => onToggle(item.key)}
+              />
             </div>
-            <Switch
-              label={item.label}
-              checked={flags[item.key]}
-              onChange={() => onToggle(item.key)}
-            />
+            {item.key === "notify_on_playback_start" && flags.notify_on_playback_start && (
+              <div className="mt-3 space-y-3 rounded-field border border-line/80 bg-fill/40 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-ink">剧集连播通知</span>
+                  <Segmented
+                    size="sm"
+                    label="剧集连播通知"
+                    value={seriesMode}
+                    onChange={(v) => onChangeSeriesMode(v as PlaybackStartSeriesMode)}
+                    options={[
+                      { value: "series_once", label: "仅首集提醒" },
+                      { value: "every_episode", label: "每集都提醒" },
+                    ]}
+                  />
+                </div>
+                <p className="text-2xs leading-relaxed text-ink-faint">{seriesModeDesc}</p>
+
+                {seriesMode === "series_once" && (
+                  <div className="space-y-2 border-t border-line/70 pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-ink">停播后重播冷却</span>
+                      <Segmented
+                        size="sm"
+                        label="停播后重播冷却"
+                        value={String(seriesCooldownSeconds)}
+                        onChange={(v) =>
+                          onChangeSeriesCooldownSeconds(
+                            normalizeSeriesCooldownSeconds(v),
+                          )
+                        }
+                        options={[
+                          { value: "0", label: "无冷却" },
+                          { value: "7200", label: "2 小时" },
+                          { value: "10800", label: "3 小时" },
+                        ]}
+                      />
+                    </div>
+                    <p className="text-2xs leading-relaxed text-ink-faint">{seriesCooldownDesc}</p>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -275,7 +362,15 @@ export function NotificationSettingsModal({
     notify_on_playback_start: initial.notify_on_playback_start ?? false,
     notify_on_system_error: initial.notify_on_system_error ?? true,
     notify_on_ingest: Boolean(initial.notify_on_ingest),
+    notify_on_catalog_failure: Boolean(initial.notify_on_catalog_failure),
   });
+  const [seriesMode, setSeriesMode] = useState<PlaybackStartSeriesMode>(
+    normalizeSeriesMode(initial.playback_start_series_mode),
+  );
+  const [seriesCooldownSeconds, setSeriesCooldownSeconds] =
+    useState<PlaybackStartSeriesCooldownSeconds>(
+      normalizeSeriesCooldownSeconds(initial.playback_start_series_cooldown_seconds),
+    );
   const toggleFlag = (key: keyof NotificationTypeFlags) =>
     setTypeFlags((prev) => ({ ...prev, [key]: !prev[key] }));
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -295,6 +390,8 @@ export function NotificationSettingsModal({
           enabled: notifEnabled,
           channel_type: channelType,
           ...typeFlags,
+          playback_start_series_mode: seriesMode,
+          playback_start_series_cooldown_seconds: seriesCooldownSeconds,
           ...(webhookUrl.trim() ? { webhook_url: webhookUrl.trim() } : {}),
           ...(tgToken.trim() ? { telegram_bot_token: tgToken.trim() } : {}),
           ...(channelType === "telegram"
@@ -636,7 +733,14 @@ export function NotificationSettingsModal({
           </Field>
         )}
 
-        <NotificationTypeSwitches flags={typeFlags} onToggle={toggleFlag} />
+        <NotificationTypeSwitches
+          flags={typeFlags}
+          onToggle={toggleFlag}
+          seriesMode={seriesMode}
+          onChangeSeriesMode={setSeriesMode}
+          seriesCooldownSeconds={seriesCooldownSeconds}
+          onChangeSeriesCooldownSeconds={setSeriesCooldownSeconds}
+        />
 
         {initial.configuration_error && (
           <Alert tone="warning">已保存的通知配置无法读取，请重新填写后保存。</Alert>

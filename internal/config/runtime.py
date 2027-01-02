@@ -59,6 +59,8 @@ EDITABLE_KEYS = {
     "quark_share_candidate_concurrency",
     "catalog_supplement_batch_size",
     "search_index_prefetch_concurrency",
+    "seed_bundle_share_url",
+    "seed_bundle_share_password",
 }
 
 

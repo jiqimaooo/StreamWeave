@@ -918,14 +918,7 @@ async def op_quark_cache_cleanup() -> dict:
             if not isinstance(raw_config, dict):
                 raise ValueError("缓存清理配置必须为 JSON 对象")
             config_payload = raw_config
-            config = CacheCleanupConfig(
-                mode=config_payload.get("mode", "time"),
-                retention_hours=int(config_payload.get("retention_hours", 72)),
-                playback_grace_hours=int(
-                    config_payload.get("playback_grace_hours", 2)
-                ),
-            )
-            config.validate()
+            config = CacheCleanupConfig.from_dict(config_payload)
         except (TypeError, ValueError) as exc:
             # Fail closed: never guess default retention hours for a destructive cloud-file cleanup task.
             logger.error("Invalid quark_cache_cleanup task_config; aborting safely: %s", exc)
@@ -995,13 +988,22 @@ async def op_quark_cache_cleanup() -> dict:
         )
         await session.commit()
 
+    if result.failure_reasons.get("storage_info_unavailable"):
+        phase = "读取夸克实时容量失败，已安全跳过清理"
+    elif config.mode == "capacity" and result.target_release_bytes <= 0 and result.candidates == 0:
+        phase = "容量处于安全水位，无需清理"
+    elif dry_run:
+        phase = "dry-run 预览完成"
+    else:
+        phase = "缓存清理完成"
+
     return {
         **result.public_dict(),
         "completed": result.scanned,
         "total": result.scanned,
         "success": result.candidates if dry_run else result.deleted,
         "failed": result.failed,
-        "phase": "dry-run 预览完成" if dry_run else "缓存清理完成",
+        "phase": phase,
     }
 
 
@@ -1746,9 +1748,15 @@ async def reconcile_task_schedules(
     fingerprints: dict[str, tuple],
     published_next_runs: dict[str, datetime | None],
 ) -> None:
+    from internal.catalog.seed_bootstrap import (
+        COLD_START_HELD_TASK_KEYS,
+        is_seed_cold_start_hold_active,
+    )
+
     factory = get_session_factory()
     async with factory() as session:
         await ensure_task_states(session)
+        cold_start_hold = await is_seed_cold_start_hold_active(session)
         states = {
             state.key: state
             for state in (
@@ -1762,10 +1770,11 @@ async def reconcile_task_schedules(
                 scheduler.remove_job(key)
         for key in SCHEDULED_TASK_KEYS:
             state = states[key]
-            fingerprint = task_schedule_fingerprint(state)
+            held_for_seed = cold_start_hold and key in COLD_START_HELD_TASK_KEYS
+            fingerprint = (*task_schedule_fingerprint(state), held_for_seed)
             stored_next = _utc_timestamp(state.next_run_at)
             job = scheduler.get_job(key)
-            if state.paused:
+            if state.paused or held_for_seed:
                 if job is not None:
                     scheduler.remove_job(key)
                 state.next_run_at = None

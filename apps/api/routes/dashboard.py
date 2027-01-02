@@ -5,13 +5,15 @@ import json
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from adapters.quark.factory import get_quark_adapter
 from apps.api.deps import CurrentAdmin, DbSession
-from internal.common.logging import get_logger
+from internal.common.logging import get_logger, redact_text
 from internal.config.runtime import get_effective_settings
 from internal.emby.client import EmbyClient
 from internal.openlist.client import OpenListClient
@@ -30,15 +32,23 @@ CATEGORY_ORDER = (
 CATALOG_CACHE_TTL_SECONDS = 300
 CATALOG_CACHE_FILENAME = ".streamweave-dashboard.json"
 SERVICE_PROBE_CACHE_TTL_SECONDS = 20
+QUARK_STORAGE_CACHE_TTL_SECONDS = 300
 _catalog_cache: tuple[float, str, list[dict], int] | None = None
 _catalog_refresh_task: asyncio.Task[None] | None = None
 _service_probe_cache: tuple[float, tuple[str, ...], dict, dict] | None = None
 _service_probe_lock = asyncio.Lock()
+_quark_storage_cache: tuple[float, tuple[str, ...], dict] | None = None
+_quark_storage_lock = asyncio.Lock()
 
 
 def invalidate_service_probe_cache() -> None:
     global _service_probe_cache
     _service_probe_cache = None
+
+
+def invalidate_quark_storage_cache() -> None:
+    global _quark_storage_cache
+    _quark_storage_cache = None
 
 
 async def _probe_external_services(settings) -> tuple[dict, dict]:
@@ -318,6 +328,122 @@ async def global_summary(db: DbSession, admin: CurrentAdmin):
     }
 
 
+@router.get("/quark-storage")
+async def quark_storage_status(
+    db: DbSession,
+    admin: CurrentAdmin,
+    refresh: bool = False,
+):
+    """Return live Quark total/used/free storage alongside StreamWeave cache footprint."""
+    global _quark_storage_cache
+    from sqlalchemy import select
+    from internal.db.models import CopyStatus, PersonalCopy
+    from internal.transfer.cache_cleanup import _inside_cache_root
+
+    settings = await get_effective_settings(db)
+    cache_root = settings.quark_cache_root
+
+    rows = (
+        await db.execute(
+            select(
+                PersonalCopy.quark_file_id,
+                PersonalCopy.quark_path,
+                PersonalCopy.file_size,
+            ).where(PersonalCopy.status == CopyStatus.ready)
+        )
+    ).all()
+    seen_fids: set[str] = set()
+    cache_bytes = 0
+    cache_files = 0
+    for fid, path, size in rows:
+        if _inside_cache_root(cache_root, path):
+            cache_files += 1
+            if fid not in seen_fids:
+                seen_fids.add(fid)
+                cache_bytes += max(0, int(size or 0))
+
+    if settings.quark_adapter_mode == "direct" and not settings.quark_cookie:
+        return {
+            "available": False,
+            "adapter_mode": settings.quark_adapter_mode,
+            "member_type": None,
+            "cache_root": cache_root,
+            "total_bytes": 0,
+            "used_bytes": 0,
+            "free_bytes": 0,
+            "other_used_bytes": 0,
+            "cache_bytes": cache_bytes,
+            "cache_files": cache_files,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "error": "尚未配置夸克网盘凭据",
+        }
+
+    fingerprint = (
+        str(settings.quark_adapter_mode or ""),
+        str(settings.quark_cookie or ""),
+        str(settings.quark_api_base or ""),
+    )
+    now = time.monotonic()
+    remote: dict | None = None
+    if (
+        not refresh
+        and _quark_storage_cache is not None
+        and _quark_storage_cache[1] == fingerprint
+        and now - _quark_storage_cache[0] < QUARK_STORAGE_CACHE_TTL_SECONDS
+    ):
+        remote = _quark_storage_cache[2]
+
+    if remote is None:
+        async with _quark_storage_lock:
+            now = time.monotonic()
+            if (
+                not refresh
+                and _quark_storage_cache is not None
+                and _quark_storage_cache[1] == fingerprint
+                and now - _quark_storage_cache[0] < QUARK_STORAGE_CACHE_TTL_SECONDS
+            ):
+                remote = _quark_storage_cache[2]
+            else:
+                adapter = get_quark_adapter(settings)
+                try:
+                    info = await adapter.get_storage_info(None)
+                    total = max(0, int(info.total_bytes or 0))
+                    used = max(0, int(info.used_bytes or 0))
+                    free = max(0, int(info.free_bytes or 0))
+                    remote = {
+                        "available": total > 0,
+                        "member_type": info.member_type,
+                        "total_bytes": total,
+                        "used_bytes": used,
+                        "free_bytes": free,
+                        "checked_at": datetime.now(timezone.utc).isoformat(),
+                        "error": None if total > 0 else "夸克容量接口返回为空",
+                    }
+                    if total > 0:
+                        _quark_storage_cache = (time.monotonic(), fingerprint, remote)
+                except Exception as exc:  # noqa: BLE001
+                    remote = {
+                        "available": False,
+                        "member_type": None,
+                        "total_bytes": 0,
+                        "used_bytes": 0,
+                        "free_bytes": 0,
+                        "checked_at": datetime.now(timezone.utc).isoformat(),
+                        "error": redact_text(str(exc) or type(exc).__name__),
+                    }
+
+    used_bytes = int(remote["used_bytes"])
+    other_used_bytes = max(used_bytes - cache_bytes, 0) if remote["available"] else 0
+    return {
+        **remote,
+        "adapter_mode": settings.quark_adapter_mode,
+        "cache_root": cache_root,
+        "other_used_bytes": other_used_bytes,
+        "cache_bytes": cache_bytes,
+        "cache_files": cache_files,
+    }
+
+
 @router.get("/onboarding")
 async def onboarding_status(db: DbSession, admin: CurrentAdmin):
     from sqlalchemy import func, select
@@ -378,10 +504,22 @@ async def onboarding_status(db: DbSession, admin: CurrentAdmin):
         },
     ]
     completed = sum(1 for s in steps if s["ready"])
+    from internal.catalog.seed_bootstrap import seed_bootstrap_manager
+
+    seed_status = await seed_bootstrap_manager.get_status(db, include_quark_profile=False)
     return {
         "steps": steps,
         "completed": completed,
         "total": len(steps),
         "all_ready": completed == len(steps),
         "quark_adapter_mode": settings.quark_adapter_mode,
+        "seed_bootstrap": {
+            "decision": seed_status["decision"],
+            "cold_start_hold": seed_status["cold_start_hold"],
+            "show_onboarding_panel": seed_status["show_onboarding_panel"],
+            "metadata_imported": seed_status["metadata_imported"],
+            "artwork_imported": seed_status["artwork_imported"],
+            "needs_artwork": seed_status["needs_artwork"],
+            "busy": seed_status["busy"],
+        },
     }
